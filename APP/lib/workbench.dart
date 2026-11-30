@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
+import 'connection_store.dart';
 
 String statusLabel(dynamic value) {
   final type = value is Map ? value['type'] : value;
@@ -23,12 +24,18 @@ String statusLabel(dynamic value) {
 }
 
 /// 原生界面的唯一业务状态源：读请求使用世代号隔离，写请求使用持久化操作编号去重。
-/// 登录凭据只在 RemoteApi 内存里保存；本地仅记录主机地址、草稿和待确认操作。
+/// 登录 Token 保存在系统安全存储；普通本地设置仅记录地址、草稿和待确认操作。
 class Workbench extends ChangeNotifier {
   Workbench(this.prefs) {
     address = prefs.getString('server') ?? '';
   }
   final SharedPreferences prefs;
+  final ConnectionStore _connections = const ConnectionStore();
+  ConnectionCredentials? _remembered;
+  bool _initialized = false, _renewing = false;
+  bool restoring = false;
+  String get rememberedToken =>
+      _remembered?.address == address ? _remembered!.token : '';
   RemoteApi? api;
   String address = '', error = '', notice = '', detailError = '';
   bool ready = false,
@@ -78,10 +85,42 @@ class Workbench extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> login(String input, String password) async {
+  /// 启动只恢复最后一次成功连接；读取安全存储期间显示连接进度，避免闪过登录表单。
+  Future<void> initialize() async {
+    if (_initialized || ready || _disposed) return;
+    _initialized = true;
+    restoring = true;
+    emit();
+    final generation = _session;
+    try {
+      final saved = await _connections.read();
+      if (generation != _session || _disposed) return;
+      _remembered = saved;
+      if (saved != null) {
+        await login(saved.address, saved.token, automatic: true);
+        return;
+      }
+    } catch (_) {
+      if (generation == _session) error = '无法读取上次连接，请重新输入主机地址和 Token。';
+    }
+    if (generation == _session && !_disposed) {
+      restoring = false;
+      emit();
+    }
+  }
+
+  Future<void> login(
+    String input,
+    String password, {
+    bool automatic = false,
+    String? resumeThread,
+  }) async {
     if (loginBusy) return;
+    _initialized = true;
+    restoring = automatic;
     loginBusy = true;
     error = '';
+    notice = '';
     emit();
     final generation = ++_session;
     try {
@@ -90,17 +129,25 @@ class Workbench extends ChangeNotifier {
       final client = RemoteApi(base);
       api = client;
       client.onUnauthorized = () {
-        if (identical(api, client)) _expire();
+        if (identical(api, client)) _unauthorized();
       };
       address = base.toString();
       await client.json('/api/login', body: {'password': password});
+      if (generation != _session) return;
+      final saved = ConnectionCredentials(address, password);
+      _remembered = saved;
+      // 只记忆服务端已接受的凭据。输入错误的新地址或 Token 不覆盖此前成功的连接。
+      try {
+        await _connections.save(saved);
+      } catch (_) {
+        notice = '已连接，但无法保存登录信息，下次启动可能需要重新输入。';
+      }
       if (generation != _session) return;
       await prefs.setString('server', address);
       operations = objects(
         jsonDecode(prefs.getString('${_scope}operations') ?? '[]'),
       );
       ready = true;
-      notice = '';
       status = {};
       selected = null;
       turns = [];
@@ -111,14 +158,30 @@ class Workbench extends ChangeNotifier {
       await refreshAll();
       if (generation != _session) return;
       _openEvents();
+      if (resumeThread != null) await select(resumeThread);
     } catch (e) {
       if (generation == _session) {
         error = e is ApiException ? e.message : '连接失败，请检查主机地址、网络和访问口令。';
+        // 会话 Cookie 失效不代表 Token 失效；仅登录接口明确拒绝相同 Token 后才清除记忆。
+        if (e is ApiException &&
+            e.status == 401 &&
+            _remembered?.address == address &&
+            _remembered?.token == password) {
+          _remembered = null;
+          try {
+            await _connections.clear();
+          } catch (_) {
+            /* 当前页面仍保持未登录，允许手动更新。 */
+          }
+          if (generation != _session) return;
+          error = 'Token 已失效，请输入新的 Token。';
+        }
         ready = false;
       }
     } finally {
       if (generation == _session) {
         loginBusy = false;
+        restoring = false;
         emit();
       }
     }
@@ -136,6 +199,7 @@ class Workbench extends ChangeNotifier {
     ready = false;
     streamConnected = false;
     loginBusy = false;
+    restoring = false;
     loadingDetail = false;
     loadingThreads = false;
     selected = null;
@@ -148,14 +212,66 @@ class Workbench extends ChangeNotifier {
     emit();
   }
 
+  /// 后端重启或 Cookie 到期时先复用 Token 换取新会话，一次事件最多自动认证一次。
+  /// 同时废弃所有旧读请求；未知结果的写操作仍只查询，绝不在登录恢复时重发。
+  void _unauthorized() {
+    if (_disposed) return;
+    final saved = _remembered;
+    final thread = selected?['id']?.toString();
+    final retry =
+        !_renewing && saved != null && saved.address == api?.base.toString();
+    _expire();
+    if (!retry) return;
+    _renewing = true;
+    unawaited(() async {
+      try {
+        await login(
+          saved.address,
+          saved.token,
+          automatic: true,
+          resumeThread: thread,
+        );
+      } finally {
+        _renewing = false;
+      }
+    }());
+  }
+
+  /// 手动切换不依赖旧主机响应；保留最后成功的凭据，直到新连接验证通过才替换它。
+  void changeConnection() {
+    _expire();
+    api?.close();
+    api = null;
+    error = '';
+    emit();
+  }
+
   Future<void> logout() async {
-    // 服务端确认退出后才清除界面，离线失败时保留当前连接信息便于重试。
-    await guard(() async {
-      await api!.json('/api/logout', body: {});
-      _expire();
-      error = '';
-      api?.close();
-    });
+    final client = api;
+    try {
+      await _connections.clear();
+    } catch (_) {
+      notice = '无法清除已保存的 Token，请稍后重试。';
+      emit();
+      return;
+    }
+    _remembered = null;
+    if (_disposed) return;
+    if (client != null) client.onUnauthorized = null;
+    _expire();
+    api = null;
+    error = '';
+    emit();
+    // 本地退出即时生效；旧主机离线也不能阻挡清除记忆和更换连接。
+    try {
+      await client
+          ?.json('/api/logout', body: {})
+          .timeout(const Duration(seconds: 5));
+    } catch (_) {
+      /* 旧 Cookie 已不再被客户端使用。 */
+    } finally {
+      client?.close();
+    }
   }
 
   Future<void> guard(Future<void> Function() action) async {

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/api.dart';
 import 'package:codex_remote/conversation.dart';
@@ -22,6 +23,9 @@ void main() {
   var detailDelay = false;
   var cookieSeen = false;
   var operationId = '';
+  var loginCount = 0;
+  var rejectLogin = false, rejectNextStatus = false;
+  final loginTokens = <String>[];
   const thread = {
     'id': 'thread-a',
     'title': '测试会话',
@@ -53,6 +57,7 @@ void main() {
   }
 
   setUp(() async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({});
     prefs = await SharedPreferences.getInstance();
     writes.clear();
@@ -60,6 +65,10 @@ void main() {
     sendUnknown = false;
     detailDelay = false;
     cookieSeen = false;
+    loginCount = 0;
+    rejectLogin = false;
+    rejectNextStatus = false;
+    loginTokens.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       final path = request.uri.path;
@@ -74,6 +83,14 @@ void main() {
       request.response.headers.contentType = ContentType.json;
       Json result = {};
       if (path == '/api/login') {
+        loginCount++;
+        loginTokens.add(body['password']?.toString() ?? '');
+        if (rejectLogin) {
+          request.response.statusCode = 401;
+          request.response.write(jsonEncode({'error': 'Token 无效'}));
+          await request.response.close();
+          return;
+        }
         request.response.cookies.add(
           Cookie('session', 'test')..httpOnly = true,
         );
@@ -95,6 +112,13 @@ void main() {
         await request.response.flush();
         return;
       } else if (path == '/api/status') {
+        if (rejectNextStatus) {
+          rejectNextStatus = false;
+          request.response.statusCode = 401;
+          request.response.write(jsonEncode({'error': '会话过期'}));
+          await request.response.close();
+          return;
+        }
         result = {'connected': true};
       } else if (path == '/api/projects') {
         result = {
@@ -152,7 +176,7 @@ void main() {
     await server.close(force: true);
   });
 
-  test('登录链接只保存地址；后续 HTTP 和 SSE 使用登录 Cookie', () async {
+  test('普通设置只保存地址；后续 HTTP 和 SSE 使用登录 Cookie', () async {
     expect(prefs.getString('server'), 'http://127.0.0.1:${server.port}/');
     expect(
       prefs.getKeys().any(
@@ -162,6 +186,108 @@ void main() {
     );
     expect(cookieSeen, isTrue);
     expect(w.projects.single['id'], 'project');
+  });
+  test('成功登录后在安全存储保留最后一次连接供下次启动使用', () async {
+    final saved = await const FlutterSecureStorage().read(
+      key: 'last-connection',
+    );
+    expect(saved, isNotNull, reason: '重新启动前需要持久化上次成功使用的地址和 Token');
+    final connection = object(jsonDecode(saved!));
+    expect(connection['address'], w.address);
+    expect(connection['token'], 'secret');
+    expect(
+      prefs.getKeys().any(
+        (key) => prefs.get(key).toString().contains('secret'),
+      ),
+      isFalse,
+    );
+  });
+  test('重新启动自动使用上次连接，重复初始化不会再次登录', () async {
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.initialize();
+    await waitFor(() => reopened.connected);
+    expect(reopened.ready, isTrue);
+    expect(reopened.address, w.address);
+    expect(loginTokens, ['secret', 'secret']);
+    await reopened.initialize();
+    expect(loginCount, 2);
+    expect(writes, isEmpty);
+  });
+  test('普通会话过期自动复用 Token，保留当前会话和草稿', () async {
+    await w.select('thread-a');
+    w.setDraft('保留我的草稿');
+    rejectNextStatus = true;
+    await w.refreshAll();
+    await waitFor(
+      () => w.connected && !w.loginBusy && w.selected?['id'] == 'thread-a',
+    );
+    expect(loginCount, 2);
+    expect(loginTokens.last, 'secret');
+    expect(w.draft, '保留我的草稿');
+    expect(writes, isEmpty);
+  });
+  test('Token 明确失效才停止自动登录并要求重新输入', () async {
+    rejectLogin = true;
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.initialize();
+    expect(reopened.ready, isFalse);
+    expect(reopened.restoring, isFalse);
+    expect(reopened.error, contains('Token 已失效'));
+    expect(reopened.rememberedToken, isEmpty);
+    expect(
+      await const FlutterSecureStorage().read(key: 'last-connection'),
+      isNull,
+    );
+    expect(loginCount, 2);
+  });
+  test('手动切换可立即打开表单，错误的新 Token 不覆盖上次成功连接', () async {
+    w.changeConnection();
+    expect(w.ready, isFalse);
+    expect(w.restoring, isFalse);
+    expect(w.rememberedToken, 'secret');
+    rejectLogin = true;
+    await w.login(w.address, '输入错误的新 Token');
+    final saved = object(
+      jsonDecode(
+        (await const FlutterSecureStorage().read(key: 'last-connection'))!,
+      ),
+    );
+    expect(saved['token'], 'secret');
+  });
+  test('地址不可达时显示连接表单但保留 Token，便于网络恢复后重试', () async {
+    final offline = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final address = 'http://127.0.0.1:${offline.port}/';
+    await offline.close(force: true);
+    await const FlutterSecureStorage().write(
+      key: 'last-connection',
+      value: jsonEncode({'address': address, 'token': 'secret'}),
+    );
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.initialize();
+    expect(reopened.ready, isFalse);
+    expect(reopened.restoring, isFalse);
+    expect(reopened.error, isNotEmpty);
+    expect(reopened.rememberedToken, 'secret');
+    expect(
+      await const FlutterSecureStorage().read(key: 'last-connection'),
+      isNotNull,
+    );
+  });
+  test('主动退出清除 Token，之后启动不再自动连接', () async {
+    await w.logout();
+    expect(w.ready, isFalse);
+    expect(
+      await const FlutterSecureStorage().read(key: 'last-connection'),
+      isNull,
+    );
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.initialize();
+    expect(reopened.ready, isFalse);
+    expect(loginCount, 1);
   });
   test('未知结果保留草稿和编号，连续点击不会重发；查询确认后清除', () async {
     await w.select('thread-a');

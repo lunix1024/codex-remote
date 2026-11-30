@@ -5,11 +5,38 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/main.dart';
 import 'package:codex_remote/workbench.dart';
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+  testWidgets('会话顶部显示按工作目录匹配的项目名称', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final w = Workbench(await SharedPreferences.getInstance());
+    w.ready = true;
+    w.streamConnected = true;
+    w.status = {'connected': true};
+    w.projects = [
+      {'id': 'project', 'name': '远程开发项目', 'path': r'D:\work\repo'},
+    ];
+    w.selected = {
+      'id': 'thread-a',
+      'title': '一个会话',
+      'projectId': null,
+      'cwd': r'd:\work\repo',
+      'status': 'idle',
+    };
+    w.threads = [w.selected!];
+    await tester.pumpWidget(RemoteApp(workbench: w));
+    await tester.pumpAndSettle();
+    expect(find.text('远程开发项目'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.menu));
+    await tester.pumpAndSettle();
+    expect(find.text('远程开发项目 · 就绪'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   testWidgets('手机登录、会话、键盘和审批布局无溢出', (tester) async {
     // Flutter 测试默认使用方框字体；本机存在中文系统字体时加载它，仅用于人工看图。
     // 其他平台没有这些文件也可照常执行布局断言，不给应用打包系统字体。
@@ -69,6 +96,9 @@ void main() {
     w.ready = true;
     w.streamConnected = true;
     w.status = {'connected': true};
+    w.projects = [
+      {'id': 'project', 'name': '远程工作台', 'path': r'D:\work\repo'},
+    ];
     w.selected = {
       'id': 'thread-a',
       'title': '安卓客户端开发',

@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
 import 'workbench.dart';
 import 'conversation.dart';
+import 'projects.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -51,6 +54,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(w.initialize());
   }
 
   @override
@@ -92,7 +96,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       (p) => DropdownMenuItem(
                         value: p['id'].toString(),
                         child: Text(
-                          p['name'] ?? p['path'] ?? '未命名项目',
+                          projectName(p),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
@@ -125,6 +129,27 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: w,
     builder: (context, _) {
+      if (w.restoring) {
+        return Scaffold(
+          body: SafeArea(
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const CircularProgressIndicator(),
+                  const SizedBox(height: 24),
+                  const Text('正在使用上次的连接…'),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: w.changeConnection,
+                    child: const Text('更换地址或 Token'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
       if (!w.ready) return LoginPage(w: w);
       final selected = w.selected;
       final wide = MediaQuery.sizeOf(context).width >= 840;
@@ -162,9 +187,30 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
           : Conversation(w: w);
       return Scaffold(
         appBar: AppBar(
+          toolbarHeight: selected != null ? 80 : kToolbarHeight,
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (selected != null)
+                Tooltip(
+                  message:
+                      selected['cwd']?.toString() ??
+                      threadProjectName(selected, w.projects),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.folder_outlined, size: 13),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          threadProjectName(selected, w.projects),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               Text(
                 selected?['title'] ?? 'Codex Remote',
                 maxLines: 1,
@@ -206,10 +252,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               tooltip: '连接设置',
               onSelected: (value) {
                 if (value == 'logout') w.logout();
+                if (value == 'change') w.changeConnection();
               },
               itemBuilder: (_) => [
                 PopupMenuItem(enabled: false, child: Text(w.address)),
-                const PopupMenuItem(value: 'logout', child: Text('退出连接')),
+                const PopupMenuItem(
+                  value: 'change',
+                  child: Text('更换地址或 Token'),
+                ),
+                const PopupMenuItem(value: 'logout', child: Text('退出并清除登录信息')),
               ],
             ),
           ],
@@ -275,7 +326,7 @@ class _LoginPageState extends State<LoginPage> {
   late final TextEditingController server = TextEditingController(
     text: widget.w.address,
   );
-  final password = TextEditingController();
+  late final password = TextEditingController(text: widget.w.rememberedToken);
   bool hidden = true;
   @override
   void dispose() {
@@ -285,7 +336,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> submit() async {
-    // 主机生成的网页登录链接也能粘贴；凭据不会写入本地设置。
+    // 主机生成的网页登录链接也能粘贴；验证成功后只写入系统安全存储。
     var secret = password.text;
     final uri = Uri.tryParse(server.text.trim());
     final tokens = [...?uri?.queryParametersAll['token']];
@@ -341,7 +392,8 @@ class _LoginPageState extends State<LoginPage> {
                   autocorrect: false,
                   enableSuggestions: false,
                   decoration: InputDecoration(
-                    labelText: '访问口令',
+                    labelText: 'Token（访问口令）',
+                    helperText: '连接成功后自动记住，下次打开无需再次输入',
                     suffixIcon: IconButton(
                       tooltip: hidden ? '显示口令' : '隐藏口令',
                       onPressed: () => setState(() => hidden = !hidden),
@@ -443,10 +495,7 @@ class ThreadList extends StatelessWidget {
               ...w.projects.map(
                 (p) => DropdownMenuItem(
                   value: p['id'].toString(),
-                  child: Text(
-                    p['name'] ?? '未命名项目',
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                  child: Text(projectName(p), overflow: TextOverflow.ellipsis),
                 ),
               ),
             ],
@@ -496,7 +545,11 @@ class ThreadList extends StatelessWidget {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  subtitle: Text(statusLabel(thread['status']), maxLines: 1),
+                  subtitle: Text(
+                    '${threadProjectName(thread, w.projects)} · ${statusLabel(thread['status'])}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   onTap: () {
                     if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
                       Navigator.pop(context);
