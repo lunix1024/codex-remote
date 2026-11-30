@@ -1,0 +1,45 @@
+{
+  "date": "2026-11-30",
+  "result": "passed",
+  "frontend": "React 19 + TypeScript + shadcn/ui Radix + Tailwind CSS 4",
+  "frontendTests": 21,
+  "rustTests": 51,
+  "rustProcessFixturesIgnoredByDesign": 2,
+  "browser": "Ego Chromium, isolated HTTP/SSE fixture",
+  "viewports": [
+    {
+      "height": 900,
+      "width": 1440
+    },
+    {
+      "height": 844,
+      "width": 390
+    }
+  ],
+  "checks": [
+    "token_query_login_and_url_cleanup",
+    "login_error",
+    "new_chat_dialog_and_create",
+    "search",
+    "history_readonly",
+    "command_approval",
+    "question_answer",
+    "stop_turn",
+    "send_once_with_operation_id",
+    "mobile_sheet",
+    "mobile_composer_visible",
+    "no_horizontal_overflow",
+    "tool_expansion",
+    "self_hosted_fonts_loaded"
+  ],
+  "realCodexModelRequests": 0,
+  "rustHostRuntimeRequiresNode": false,
+  "browserTaskClosed": true,
+  "fixtureServerStopped": true,
+  "releaseBinarySha256": "8e93737a29a74a3d2e6c7e56274c98438c85303f262a2eea3bc288e6185f0301",
+  "assets": {
+    "styles.css": "34fa3d44fa4642f6e12437785471731cdbe131a9775f4ea7e84f1860f64e93d2",
+    "index.html": "b9fed96f927397d043c1932afa6712047c768b84e17fb840406b5819295c525f",
+    "app.js": "f8a04afd3aeb8860496c49666db5193c60041c922bc8c8b23a1efdc4282934d3"
+  }
+}

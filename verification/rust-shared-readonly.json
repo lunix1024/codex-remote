@@ -1,0 +1,21 @@
+{
+  "implementation": "rust",
+  "verifiedAtUnixMs": 1796046824355,
+  "modelRequests": 0,
+  "createdThreads": 0,
+  "existingDesktopTouched": false,
+  "realGuiStarted": false,
+  "bundledRuntime": "Codex Desktop/0.171.0-alpha.13.2 (Windows 10.0.26300; x86_64) dumb (rust_desktop_readonly; 0.2.0)",
+  "stdioInitialized": true,
+  "httpAuthenticated": true,
+  "sharedBackend": true,
+  "attachmentRead": {
+    "unicodeTextPreview": true,
+    "imagePreview": true,
+    "downloadDisabled": true,
+    "missingFile404": true
+  },
+  "backendReadableAfterGatewayExit": true,
+  "eofCleanup": true,
+  "temporaryFilesRemoved": true
+}

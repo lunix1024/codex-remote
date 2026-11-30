@@ -1,0 +1,47 @@
+[package]
+name = "remote-codex"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "仅使用 Codex App 后端的个人远程操作端"
+publish = false
+
+[dependencies]
+axum = "0.8"
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
+fs2 = "0.4"
+futures-util = "0.3"
+hostname = "0.4"
+quick-xml = "0.39"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ryu-js = "1"
+scrypt = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.28"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx",
+  "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_SystemInformation",
+  "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+

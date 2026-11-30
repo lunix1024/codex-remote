@@ -1,0 +1,51 @@
+{
+  "date": "2026-11-30",
+  "result": "passed",
+  "features": [
+    "手机项目下拉不因页面高度变化关闭",
+    "历史会话列表和页头恢复项目名称"
+  ],
+  "frontendTests": 63,
+  "regressionBefore": {
+    "viewportTestsFailed": 2,
+    "nullProjectTestsFailed": 2,
+    "width": 390,
+    "heightBefore": 844,
+    "heightAfter": 780,
+    "dropdownRemainedOpen": false,
+    "sheetRemainedOpen": true
+  },
+  "browserAfter": {
+    "dropdownRemainedOpen": true,
+    "newDialogDropdownRemainedOpen": true,
+    "selectionClosedNormally": true,
+    "popperWithinViewport": true,
+    "legacyThreadSidebarProjectVisible": true,
+    "legacyThreadHeaderProjectVisible": true
+  },
+  "regressionChecks": [
+    "重复同宽resize保持打开",
+    "父状态及项目列表更新保持打开",
+    "选项/Escape/外部点击/宽度变化/window blur仍正常关闭",
+    "明确ID优先与null目录回退",
+    "目录歧义隐藏且不改写真实项目ID"
+  ],
+  "readonlyMetadataEvidence": {
+    "projectCount": 52,
+    "inspectedThreadCount": 40,
+    "explicitProjectIds": 2,
+    "nullIdsMatchingProjectDirectory": 31
+  },
+  "browser": "Ego Chromium / 独立HTTP与SSE替身 / 手机视口模拟",
+  "realCodexModelRequests": 0,
+  "realCodexThreadsCreated": 0,
+  "backendSourceChanged": false,
+  "browserTaskClosed": true,
+  "fixtureServerStopped": true,
+  "releaseBinarySha256": "2252208e29883a2d4e61afe9f6e068ad9bfaf4c405e63cfd8d3dfc0ca2b0e3e8",
+  "assets": {
+    "index.html": "b9fed96f927397d043c1932afa6712047c768b84e17fb840406b5819295c525f",
+    "app.js": "f2a5a70f66d4c5a62b969c4c4bd48fda451c8cbb5129b3911fc41bec94d67932",
+    "styles.css": "c90d15a31d83e3230578deff72bc008f49e13b8220abc14552fd9dfa492923ef"
+  }
+}

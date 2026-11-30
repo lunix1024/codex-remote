@@ -1,0 +1,1220 @@
+//! 会话控制与网页事件的业务层。控制权只来自当前 app-server 的 loaded 快照，
+//! 历史可见不代表可写；审批与追加均绑定连接代次和目标轮次。
+use crate::{
+    attachments::{self, Attachment},
+    catalog::Catalog,
+    error::{AppError, Result},
+    rpc::{Rpc, RpcEvent},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::sync::{broadcast, oneshot, Mutex, Semaphore};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct Request {
+    id: String,
+    rpc_id: Value,
+    epoch: u64,
+    method: String,
+    thread_id: String,
+    turn_id: Value,
+    params: Value,
+    status: String,
+}
+impl Request {
+    fn public(&self) -> Value {
+        json!({"id":self.id,"method":self.method,"threadId":self.thread_id,"turnId":self.turn_id,"params":self.params,"status":self.status})
+    }
+}
+#[derive(Default)]
+struct State {
+    epoch: u64,
+    generation: u64,
+    loaded: HashSet<String>,
+    subscribed: HashSet<String>,
+    active: HashMap<String, String>,
+    reasons: HashMap<String, String>,
+    requests: HashMap<String, Request>,
+    arrived: Option<HashSet<String>>,
+    resolutions: HashMap<String, oneshot::Sender<Result<()>>>,
+}
+pub struct Bridge {
+    rpc: Arc<Rpc>,
+    catalog: Catalog,
+    state: Mutex<State>,
+    events: broadcast::Sender<Value>,
+    sync_lock: Mutex<()>,
+    sync_revision: AtomicU64,
+    watch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    attachment_reads: Semaphore,
+}
+
+impl Bridge {
+    pub fn new(rpc: Arc<Rpc>) -> Arc<Self> {
+        let mut input = rpc.subscribe();
+        let (events, _) = broadcast::channel(1024);
+        let result = Arc::new(Self {
+            catalog: Catalog::new(rpc.clone()),
+            state: Mutex::new(State {
+                epoch: rpc.epoch(),
+                ..State::default()
+            }),
+            rpc,
+            events,
+            sync_lock: Mutex::new(()),
+            sync_revision: AtomicU64::new(0),
+            watch_locks: Mutex::new(HashMap::new()),
+            attachment_reads: Semaphore::new(4),
+        });
+        let weak = Arc::downgrade(&result);
+        tokio::spawn(async move {
+            loop {
+                let event = input.recv().await;
+                let Some(bridge) = weak.upgrade() else {
+                    break;
+                };
+                match event {
+                    Ok(RpcEvent::Connected(epoch)) => {
+                        if bridge.rpc.epoch() != epoch {
+                            continue;
+                        }
+                        // HTTP 读取可能比广播接收任务先开始同步新连接，不能把已经建立的
+                        // 同代快照再清空；只有真正切换代次时才撤销旧状态。
+                        bridge.adopt_epoch(epoch).await;
+                        bridge.emit(json!({"kind":"status","data":bridge.status().await}));
+                        let pending = bridge.clone();
+                        tokio::spawn(async move {
+                            let _ = pending.sync_loaded().await;
+                            pending.emit(json!({"kind":"resync"}));
+                        });
+                    }
+                    Ok(RpcEvent::Disconnected(epoch)) => {
+                        if bridge.rpc.epoch() != epoch {
+                            continue;
+                        }
+                        bridge.reset(epoch).await;
+                        bridge.emit(json!({"kind":"status","data":bridge.status().await}));
+                        bridge.emit(json!({"kind":"resync"}));
+                    }
+                    Ok(RpcEvent::Message(epoch, message)) => bridge.receive(epoch, message).await,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // 请求消息被丢弃后不能继续沿用旧控制状态；清空并要求浏览器重新读取。
+                        bridge.reset(bridge.rpc.epoch()).await;
+                        bridge.emit(json!({"kind":"resync"}));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        result
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+    fn emit(&self, event: Value) {
+        let _ = self.events.send(event);
+    }
+    pub async fn status(&self) -> Value {
+        json!({"connected":self.rpc.connected(),"version":self.rpc.version(),"pendingCount":self.state.lock().await.requests.len()})
+    }
+    fn require_connected(&self) -> Result<()> {
+        if self.rpc.connected() {
+            Ok(())
+        } else {
+            Err(AppError::new(503, "Codex 已断开，等待连接恢复后再操作"))
+        }
+    }
+    /// 限制整文件 base64 读取的并发内存开销；不把任意 RPC 方法暴露给 HTTP 层。
+    pub async fn attachment(&self, path: &str) -> Result<Attachment> {
+        self.require_connected()?;
+        let _permit = self
+            .attachment_reads
+            .acquire()
+            .await
+            .map_err(|_| AppError::new(503, "附件读取服务已停止。"))?;
+        attachments::read(&self.rpc, path).await
+    }
+    async fn reset(&self, epoch: u64) {
+        let mut state = self.state.lock().await;
+        clear_state(&mut state, epoch);
+        drop(state);
+        self.watch_locks.lock().await.clear();
+    }
+    async fn adopt_epoch(&self, epoch: u64) {
+        let mut state = self.state.lock().await;
+        if state.epoch == epoch {
+            return;
+        }
+        clear_state(&mut state, epoch);
+        drop(state);
+        self.watch_locks.lock().await.clear();
+    }
+    async fn require_managed(&self, id: &str) -> Result<()> {
+        let state = self.state.lock().await;
+        if !self.rpc.connected()
+            || state.epoch != self.rpc.epoch()
+            || !state.loaded.contains(id)
+            || state.reasons.contains_key(id)
+        {
+            return Err(AppError::new(409, control_reason(&state, id)));
+        }
+        Ok(())
+    }
+    async fn receive(&self, epoch: u64, message: Value) {
+        if epoch != self.rpc.epoch() {
+            return;
+        }
+        let Some(method) = message["method"].as_str() else {
+            return;
+        };
+        let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mut state = self.state.lock().await;
+        if state.epoch != epoch {
+            return;
+        }
+        if let Some(rpc_id) = message.get("id") {
+            // 宿主认证等无 threadId 请求不会发送到浏览器，避免泄漏凭据或产生越权入口。
+            let Some(thread_id) = params["threadId"].as_str().filter(|id| !id.is_empty()) else {
+                return;
+            };
+            let id = format!("{epoch}:{}", id_text(rpc_id));
+            // resume 可重放仍未解决的审批。已在提交中的同一请求不能被重置成 pending，
+            // 否则另一 HTTP 请求可能在 resolved 到达前再次发送回答。
+            if state.requests.contains_key(&id) {
+                return;
+            }
+            let request = Request {
+                id: id.clone(),
+                rpc_id: rpc_id.clone(),
+                epoch,
+                method: method.into(),
+                thread_id: thread_id.into(),
+                turn_id: params.get("turnId").cloned().unwrap_or(Value::Null),
+                params: params.clone(),
+                status: "pending".into(),
+            };
+            let public = request.public();
+            state.requests.insert(id, request);
+            drop(state);
+            self.emit(json!({"kind":"request","request":public}));
+            return;
+        }
+        if method == "serverRequest/resolved" {
+            let id = format!("{epoch}:{}", id_text(&params["requestId"]));
+            if state.requests.get(&id).is_some_and(|request| {
+                Some(request.thread_id.as_str()) == params["threadId"].as_str()
+            }) {
+                state.requests.remove(&id);
+                if let Some(sender) = state.resolutions.remove(&id) {
+                    let _ = sender.send(Ok(()));
+                }
+                self.emit(json!({"kind":"request-resolved","id":id}));
+            }
+        }
+        if method == "thread/started" {
+            if let Some(id) = params["thread"]["id"].as_str() {
+                state.loaded.insert(id.into());
+                if let Some(arrived) = &mut state.arrived {
+                    arrived.insert(id.into());
+                }
+                state.reasons.remove(id);
+            }
+        }
+        if let (Some(thread_id), Some(turn_id)) =
+            (params["threadId"].as_str(), params["turn"]["id"].as_str())
+        {
+            if method == "turn/started" {
+                state.active.insert(thread_id.into(), turn_id.into());
+            }
+            if method == "turn/completed"
+                && state.active.get(thread_id).is_some_and(|id| id == turn_id)
+            {
+                state.active.remove(thread_id);
+            }
+        }
+        drop(state);
+        if is_notification(method) {
+            self.emit(json!({"kind":"protocol","method":method,"params":params}));
+        }
+    }
+
+    pub async fn sync_loaded(&self) -> Result<()> {
+        self.require_connected()?;
+        let revision = self.sync_revision.load(Ordering::SeqCst);
+        let _sync = self.sync_lock.lock().await;
+        self.require_connected()?;
+        // 并发请求等待的是同一份完整快照；成功后已排队的调用直接复用该结果。
+        if self.sync_revision.load(Ordering::SeqCst) != revision {
+            return Ok(());
+        }
+        let epoch = self.rpc.epoch();
+        self.adopt_epoch(epoch).await;
+        let generation = {
+            let mut state = self.state.lock().await;
+            state.arrived = Some(HashSet::new());
+            state.generation
+        };
+        let result = async {
+            let mut loaded = HashSet::new();
+            let mut cursor = None;
+            let mut visited = HashSet::new();
+            loop {
+                let mut params = json!({"limit":100});
+                if let Some(cursor) = &cursor {
+                    params["cursor"] = json!(cursor);
+                }
+                let page = self.rpc.call("thread/loaded/list", params).await?;
+                self.verify_generation(epoch, generation).await?;
+                let rows = page["data"]
+                    .as_array()
+                    .ok_or_else(|| AppError::new(502, "Codex 返回的加载列表格式无效"))?;
+                for row in rows {
+                    loaded.insert(
+                        row.as_str()
+                            .ok_or_else(|| AppError::new(502, "Codex 返回的加载列表格式无效"))?
+                            .to_owned(),
+                    );
+                }
+                cursor = next_cursor(&page, &mut visited)?;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            let mut state = self.state.lock().await;
+            if state.epoch != epoch || state.generation != generation || !self.rpc.connected() {
+                return Err(AppError::new(503, "连接已变化，请等待会话状态重新同步"));
+            }
+            if let Some(arrived) = state.arrived.take() {
+                loaded.extend(arrived);
+            }
+            state.subscribed.retain(|id| loaded.contains(id));
+            state.active.retain(|id, _| loaded.contains(id));
+            let vanished: Vec<_> = state
+                .requests
+                .iter()
+                .filter(|(_, request)| !loaded.contains(&request.thread_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in vanished {
+                state.requests.remove(&id);
+                if let Some(sender) = state.resolutions.remove(&id) {
+                    let _ = sender.send(Err(AppError::unknown(
+                        409,
+                        "会话已离开共享实例，请在桌面核对审批结果",
+                    )));
+                }
+            }
+            state.loaded = loaded;
+            self.sync_revision.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let mut state = self.state.lock().await;
+            if state.epoch == epoch && state.generation == generation {
+                state.arrived = None;
+            }
+        }
+        result
+    }
+    async fn verify_generation(&self, epoch: u64, generation: u64) -> Result<()> {
+        let state = self.state.lock().await;
+        if !self.rpc.connected()
+            || self.rpc.epoch() != epoch
+            || state.epoch != epoch
+            || state.generation != generation
+        {
+            return Err(AppError::new(503, "连接已变化，请等待会话状态重新同步"));
+        }
+        Ok(())
+    }
+    pub async fn projects(&self) -> Result<Value> {
+        self.require_connected()?;
+        let epoch = self.rpc.epoch();
+        let mut data = Vec::new();
+        let mut cursor = None;
+        let mut visited = HashSet::new();
+        loop {
+            let mut params = json!({"limit":100});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = self.rpc.call("project/list", params).await?;
+            if !self.rpc.connected() || self.rpc.epoch() != epoch {
+                return Err(AppError::new(503, "连接已变化，请刷新项目列表"));
+            }
+            for project in page["data"]
+                .as_array()
+                .ok_or_else(|| AppError::new(502, "Codex 返回的项目列表格式无效"))?
+            {
+                data.push(json!({"id":project["id"],"name":project["name"],"path":project["roots"][0]["path"].as_str().unwrap_or(""),"roots":project["roots"]}));
+            }
+            cursor = next_cursor(&page, &mut visited)?;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(json!({"data":data}))
+    }
+    async fn normalize(&self, thread: &Value) -> Value {
+        let state = self.state.lock().await;
+        let id = thread["id"].as_str().unwrap_or("");
+        let shared = self.rpc.connected()
+            && state.epoch == self.rpc.epoch()
+            && state.loaded.contains(id)
+            && !state.reasons.contains_key(id);
+        let active = if shared {
+            state.active.get(id).cloned()
+        } else {
+            None
+        };
+        let preview = thread["preview"].as_str().unwrap_or("");
+        let title = thread["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if preview.is_empty() {
+                    "新会话".into()
+                } else {
+                    preview.chars().take(80).collect()
+                }
+            });
+        let status = if !self.rpc.connected() {
+            "unknown"
+        } else if active.is_some() {
+            "active"
+        } else {
+            thread["status"]["type"].as_str().unwrap_or("notLoaded")
+        };
+        json!({"id":id,"title":title,"preview":thread["preview"],"cwd":thread["cwd"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"createdAt":thread["createdAt"],
+            "managed":shared,"controlTarget":if shared{Some("shared")}else{None},"capabilities":{"send":shared,"steer":shared,"interrupt":shared,"approvals":shared},
+            "controlReason":if shared{None}else{Some(control_reason(&state,id))},"activeTurnId":active,"status":status})
+    }
+    pub async fn list(&self, options: Value) -> Result<Value> {
+        self.require_connected()?;
+        self.sync_loaded().await?;
+        let project = if let Some(id) = options["projectId"].as_str().filter(|id| !id.is_empty()) {
+            self.projects().await?["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == id)
+                .cloned()
+        } else {
+            None
+        };
+        let page = self.catalog.list(options, project.as_ref()).await?;
+        let mut data = Vec::new();
+        for thread in page["data"].as_array().unwrap() {
+            data.push(self.normalize(thread).await);
+        }
+        Ok(json!({"data":data,"nextCursor":page["nextCursor"]}))
+    }
+    async fn watch(&self, id: &str) -> Result<()> {
+        {
+            let state = self.state.lock().await;
+            if !state.loaded.contains(id) || state.subscribed.contains(id) {
+                return Ok(());
+            }
+        }
+        let gate = {
+            let mut locks = self.watch_locks.lock().await;
+            locks
+                .entry(id.into())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _gate = gate.lock().await;
+        let (epoch, generation) = {
+            let state = self.state.lock().await;
+            if !state.loaded.contains(id) || state.subscribed.contains(id) {
+                return Ok(());
+            }
+            (self.rpc.epoch(), state.generation)
+        };
+        let result = self
+            .rpc
+            .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+            .await;
+        self.verify_generation(epoch, generation).await?;
+        let mut state = self.state.lock().await;
+        match result {
+            Ok(_) => {
+                if !state.loaded.contains(id) {
+                    return Err(AppError::new(409, "会话已离开共享实例，请刷新"));
+                }
+                state.subscribed.insert(id.into());
+                state.reasons.remove(id);
+            }
+            Err(error)
+                if error
+                    .message
+                    .to_lowercase()
+                    .contains("already has an active writer") =>
+            {
+                // writer 冲突只撤销控制权，历史仍可继续读；绝不尝试另开实例抢占写入。
+                state.loaded.remove(id);
+                state.subscribed.remove(id);
+                state.active.remove(id);
+                state.reasons.insert(
+                    id.into(),
+                    "当前仅查看：会话由其他 Codex 实例占用，请在通过本项目启动的桌面中打开。"
+                        .into(),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+    pub async fn turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+        self.require_connected()?;
+        let epoch = self.rpc.epoch();
+        let generation = self.state.lock().await.generation;
+        let mut params = json!({"threadId":id,"limit":20,"itemsView":"full"});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let page = self.rpc.call("thread/turns/list", params).await?;
+        let rows = page["data"]
+            .as_array()
+            .ok_or_else(|| AppError::new(502, "Codex 返回的历史格式无效"))?;
+        if cursor.is_none() {
+            let mut state = self.state.lock().await;
+            if state.loaded.contains(id)
+                && self.rpc.connected()
+                && self.rpc.epoch() == epoch
+                && state.generation == generation
+            {
+                if let Some(active) = rows
+                    .iter()
+                    .find(|turn| turn["status"] == "inProgress")
+                    .and_then(|turn| turn["id"].as_str())
+                {
+                    state.active.insert(id.into(), active.into());
+                } else {
+                    state.active.remove(id);
+                }
+            }
+        }
+        Ok(
+            json!({"data":rows.iter().rev().cloned().collect::<Vec<_>>(),"nextCursor":page["nextCursor"]}),
+        )
+    }
+    pub async fn detail(&self, id: &str) -> Result<Value> {
+        self.require_connected()?;
+        self.sync_loaded().await?;
+        let read = self
+            .rpc
+            .call("thread/read", json!({"threadId":id,"includeTurns":false}))
+            .await?;
+        self.watch(id).await?;
+        let page = match self.turns(id, None).await {
+            Ok(page) => page,
+            Err(error)
+                if self.state.lock().await.subscribed.contains(id)
+                    && empty_history(&error.message) =>
+            {
+                json!({"data":[],"nextCursor":null})
+            }
+            Err(error) => return Err(error),
+        };
+        let requests = self
+            .state
+            .lock()
+            .await
+            .requests
+            .values()
+            .filter(|request| request.thread_id == id)
+            .map(Request::public)
+            .collect::<Vec<_>>();
+        Ok(
+            json!({"thread":self.normalize(&read["thread"]).await,"turns":page["data"],"nextCursor":page["nextCursor"],"requests":requests}),
+        )
+    }
+    pub async fn create(&self, project_id: Option<&str>) -> Result<Value> {
+        self.require_connected()?;
+        // thread/start 的 projectId 与 cwd 都是可选字段。无项目时发送空对象，
+        // 由桌面 app-server 自己选择默认工作目录；不能替用户绑定本应用工程目录、
+        // 第一个项目或某个任意目录，也不要求该主机必须先存在项目。
+        // 指定项目时仍使用真实 project/list 结果，保留原来的项目与本机目录校验。
+        let params = if let Some(project_id) = project_id.filter(|id| !id.is_empty()) {
+            let projects = self.projects().await?;
+            let project = projects["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == project_id)
+                .filter(|p| p["path"].as_str().is_some_and(|s| !s.is_empty()))
+                .ok_or_else(|| AppError::new(400, "请选择有本机目录的项目"))?;
+            json!({"cwd":project["path"],"projectId":project_id})
+        } else {
+            json!({})
+        };
+        let epoch = self.rpc.epoch();
+        let result = self
+            .rpc
+            .call_timeout("thread/start", params, Duration::from_secs(60))
+            .await?;
+        if self.rpc.epoch() != epoch || !self.rpc.connected() {
+            return Err(AppError::unknown(503, "会话创建结果待确认，请刷新列表"));
+        }
+        let id = result["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| AppError::unknown(502, "会话创建响应缺少编号，请刷新列表核对"))?;
+        {
+            let mut state = self.state.lock().await;
+            state.loaded.insert(id.into());
+            state.subscribed.insert(id.into());
+            if let Some(arrived) = &mut state.arrived {
+                arrived.insert(id.into());
+            }
+        }
+        Ok(json!({"thread":self.normalize(&result["thread"]).await}))
+    }
+    pub async fn send(
+        &self,
+        id: &str,
+        text: &str,
+        expected_turn: Option<&str>,
+        target: &str,
+    ) -> Result<Value> {
+        if target == "desktop" {
+            return Err(AppError::new(
+                409,
+                "旧桌面连接已停用，请通过本项目入口启动桌面并刷新网页后确认发送",
+            ));
+        }
+        if target != "shared" {
+            return Err(AppError::new(400, "未知的会话控制目标"));
+        }
+        self.require_connected()?;
+        self.sync_loaded().await?;
+        if text.trim().is_empty() || text.chars().count() > 100000 {
+            return Err(AppError::new(400, "请输入 1 至 100000 个字符"));
+        }
+        self.require_managed(id).await?;
+        self.watch(id).await?;
+        self.require_managed(id).await?;
+        let input = json!([{"type":"text","text":text,"text_elements":[]}]);
+        let turn_id = if let Some(expected) = expected_turn.filter(|id| !id.is_empty()) {
+            self.rpc.call("turn/steer",json!({"threadId":id,"expectedTurnId":expected,"input":input,"clientUserMessageId":Uuid::new_v4().to_string()})).await?["turnId"].clone()
+        } else {
+            if let Err(error) = self.turns(id, None).await {
+                if !empty_history(&error.message) {
+                    return Err(error);
+                }
+            }
+            if self.state.lock().await.active.contains_key(id) {
+                return Err(AppError::new(409, "任务正在执行，请刷新状态后使用追加指令"));
+            }
+            self.rpc.call("turn/start",json!({"threadId":id,"input":input,"clientUserMessageId":Uuid::new_v4().to_string()})).await?["turn"]["id"].clone()
+        };
+        let turn = turn_id
+            .as_str()
+            .ok_or_else(|| AppError::unknown(502, "任务响应缺少轮次编号，请刷新会话核对"))?;
+        self.state
+            .lock()
+            .await
+            .active
+            .insert(id.into(), turn.into());
+        Ok(json!({"turnId":turn_id}))
+    }
+    pub async fn interrupt(&self, id: &str, turn_id: &str) -> Result<Value> {
+        self.require_connected()?;
+        self.sync_loaded().await?;
+        self.require_managed(id).await?;
+        if turn_id.is_empty() {
+            return Err(AppError::new(400, "缺少目标轮次"));
+        }
+        self.rpc
+            .call("turn/interrupt", json!({"threadId":id,"turnId":turn_id}))
+            .await?;
+        Ok(json!({"turnId":turn_id,"status":"stopping"}))
+    }
+    pub async fn respond(&self, id: &str, response: Value) -> Result<Value> {
+        self.require_connected()?;
+        let (request, result, receiver) = {
+            let mut state = self.state.lock().await;
+            let request = state
+                .requests
+                .get_mut(id)
+                .filter(|request| request.epoch == self.rpc.epoch() && request.status == "pending")
+                .ok_or_else(|| AppError::new(409, "请求已处理或已失效"))?;
+            let result = validate_response(&request.method, &request.params, &response)?;
+            request.status = "responding".into();
+            let request = request.clone();
+            let (sender, receiver) = oneshot::channel();
+            state.resolutions.insert(id.into(), sender);
+            (request, result, receiver)
+        };
+        if let Err(error) = self
+            .rpc
+            .respond_at(request.epoch, request.rpc_id, result)
+            .await
+        {
+            self.state.lock().await.resolutions.remove(id);
+            return Err(error);
+        }
+        // 服务端请求响应没有单独 ACK；先登记等待者再发送，防止 resolved 过快到达而丢失。
+        let result = tokio::time::timeout(Duration::from_secs(15), receiver)
+            .await
+            .map_err(|_| AppError::unknown(504, "响应已提交，但上游尚未确认，请在桌面核对"))
+            .and_then(|result| {
+                result.map_err(|_| AppError::unknown(503, "连接中断，审批结果待确认"))
+            })
+            .and_then(|result| result);
+        self.state.lock().await.resolutions.remove(id);
+        result?;
+        Ok(json!({"status":"resolved"}))
+    }
+}
+
+/// 清除连接派生状态时，先结束所有审批等待者；不能将“请求消失”误报为审批成功。
+fn clear_state(state: &mut State, epoch: u64) {
+    let generation = state.generation + 1;
+    for (_, sender) in state.resolutions.drain() {
+        let _ = sender.send(Err(AppError::unknown(503, "连接中断，审批结果待确认")));
+    }
+    *state = State {
+        epoch,
+        generation,
+        ..State::default()
+    };
+}
+
+fn control_reason(state: &State, id: &str) -> String {
+    state.reasons.get(id).cloned().unwrap_or_else(|| {
+        "当前仅查看：此会话未接入共享实例，请在通过本项目启动的 Codex 桌面中打开。".into()
+    })
+}
+fn id_text(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
+}
+fn empty_history(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "no rollout",
+        "not materialized",
+        "list_turns is not supported yet",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+fn next_cursor(page: &Value, visited: &mut HashSet<String>) -> Result<Option<String>> {
+    match page.get("nextCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if visited.insert(value.clone()) => Ok(Some(value.clone())),
+        _ => Err(AppError::new(502, "Codex 返回了重复或无效分页游标")),
+    }
+}
+fn is_notification(method: &str) -> bool {
+    [
+        "thread/started",
+        "thread/status/changed",
+        "thread/name/updated",
+        "thread/archived",
+        "thread/unarchived",
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+        "item/agentMessage/delta",
+        "item/commandExecution/outputDelta",
+        "item/fileChange/outputDelta",
+        "item/reasoning/summaryTextDelta",
+    ]
+    .iter()
+    .any(|prefix| method.starts_with(prefix))
+}
+
+/// 审批只允许单次已有决定；权限只接受原请求整体或空授权，绝不能删掉子路径限制。
+pub fn validate_response(method: &str, params: &Value, response: &Value) -> Result<Value> {
+    if !response.is_object() {
+        return Err(AppError::new(400, "响应格式不正确"));
+    }
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let simple = json!(["accept", "decline", "cancel"]);
+            let decision = &response["decision"];
+            let available = params.get("availableDecisions").unwrap_or(&simple);
+            if !simple.as_array().unwrap().contains(decision)
+                || !available
+                    .as_array()
+                    .is_some_and(|values| values.contains(decision))
+            {
+                return Err(AppError::new(400, "该请求不支持所选决定"));
+            }
+            Ok(json!({"decision":decision}))
+        }
+        "item/permissions/requestApproval" => {
+            let empty = json!({});
+            let permissions = &response["permissions"];
+            if response["scope"] != "turn"
+                || !permissions.is_object()
+                || (permissions != &empty
+                    && permissions != params.get("permissions").unwrap_or(&empty))
+            {
+                return Err(AppError::new(400, "仅允许本轮请求范围内的权限"));
+            }
+            Ok(json!({"permissions":permissions,"scope":"turn"}))
+        }
+        "item/tool/requestUserInput" => {
+            let mut answers = serde_json::Map::new();
+            for question in params["questions"]
+                .as_array()
+                .ok_or_else(|| AppError::new(400, "问题请求格式无效，请在桌面处理"))?
+            {
+                let id = question["id"]
+                    .as_str()
+                    .ok_or_else(|| AppError::new(400, "问题请求缺少编号"))?;
+                let values = response["answers"][id]["answers"]
+                    .as_array()
+                    .filter(|values| {
+                        !values.is_empty()
+                            && values.len() <= 20
+                            && values.iter().all(|value| {
+                                value.as_str().is_some_and(|s| s.chars().count() <= 20000)
+                            })
+                    })
+                    .ok_or_else(|| AppError::new(400, "请回答每一个问题"))?;
+                answers.insert(id.into(), json!({"answers":values}));
+            }
+            Ok(json!({"answers":answers}))
+        }
+        _ => Err(AppError::new(400, "此类请求请在 Codex 桌面中处理")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::test_support;
+    use std::sync::Mutex as StdMutex;
+    fn approval(method: &str, params: Value, response: Value) -> Result<Value> {
+        validate_response(method, &params, &response)
+    }
+    #[test]
+    fn command_and_file_approval_never_expand_to_persistent_permission() {
+        for method in [
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ] {
+            assert_eq!(
+                approval(
+                    method,
+                    json!({"availableDecisions":["accept","cancel"]}),
+                    json!({"decision":"accept"})
+                )
+                .unwrap(),
+                json!({"decision":"accept"})
+            );
+            for decision in ["acceptForSession", "decline", "always"] {
+                assert!(approval(
+                    method,
+                    json!({"availableDecisions":["accept","cancel"]}),
+                    json!({"decision":decision})
+                )
+                .is_err());
+            }
+        }
+    }
+    #[test]
+    fn permissions_preserve_original_subpath_restrictions() {
+        let requested = json!({"fileSystem":{"write":[{"path":"D:/project","subpath":"safe"}]}});
+        for permissions in [requested.clone(), json!({})] {
+            assert!(approval(
+                "item/permissions/requestApproval",
+                json!({"permissions":requested}),
+                json!({"scope":"turn","permissions":permissions})
+            )
+            .is_ok());
+        }
+        assert!(approval(
+            "item/permissions/requestApproval",
+            json!({"permissions":requested}),
+            json!({"scope":"turn","permissions":{"fileSystem":{"write":[{"path":"D:/project"}]}}})
+        )
+        .is_err());
+        assert!(approval(
+            "item/permissions/requestApproval",
+            json!({"permissions":requested}),
+            json!({"scope":"session","permissions":{}})
+        )
+        .is_err());
+    }
+    #[test]
+    fn questions_require_every_answer_and_strip_unrequested_fields() {
+        let params = json!({"questions":[{"id":"q1"},{"id":"q2"}]});
+        assert!(approval(
+            "item/tool/requestUserInput",
+            params.clone(),
+            json!({"answers":{"q1":{"answers":["a"]}}})
+        )
+        .is_err());
+        let answer=approval("item/tool/requestUserInput",params,json!({"answers":{"q1":{"answers":["a"]},"q2":{"answers":["b"]},"foreign":{"answers":["x"]}}})).unwrap();
+        assert!(answer["answers"].get("foreign").is_none());
+        assert!(approval("arbitrary/tool", json!({}), json!({})).is_err());
+    }
+    #[tokio::test]
+    async fn creation_without_project_omits_identity_and_directory() {
+        let (rpc, _, calls, task) = test_support::mock(|method, params| {
+            let result = match method {
+                "thread/start" => {
+                    // 这是模拟上游默认目录，不是测试或网页端注入的工作目录。
+                    assert_eq!(params, &json!({}));
+                    json!({"thread":{"id":"unassigned","projectId":null,"cwd":"D:/app-server-default","status":{"type":"idle"}}})
+                }
+                "thread/loaded/list" => json!({"data":[],"nextCursor":null}),
+                _ => panic!("无项目创建不应依赖项目列表：{method}"),
+            };
+            json!({"result":result})
+        })
+        .await;
+        let bridge = Bridge::new(rpc.clone());
+        for project_id in [None, Some("")] {
+            let result = bridge.create(project_id).await.unwrap();
+            assert_eq!(result["thread"]["projectId"], Value::Null);
+            assert_eq!(result["thread"]["cwd"], "D:/app-server-default");
+            assert_eq!(result["thread"]["managed"], true);
+            assert_eq!(result["thread"]["capabilities"]["send"], true);
+        }
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "thread/start")
+                .count(),
+            2
+        );
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn creation_with_project_keeps_directory_and_rejects_invalid_projects() {
+        let (rpc, _, calls, task) = test_support::mock(|method, params| {
+            let result = match method {
+                "project/list" => json!({"data":[
+                    {"id":"project","name":"项目","roots":[{"path":"D:/project"}]},
+                    {"id":"no-root","name":"无目录项目","roots":[]}
+                ],"nextCursor":null}),
+                "thread/start" => {
+                    assert_eq!(params, &json!({"cwd":"D:/project","projectId":"project"}));
+                    json!({"thread":{"id":"assigned","projectId":"project","cwd":"D:/project"}})
+                }
+                "thread/loaded/list" => json!({"data":[],"nextCursor":null}),
+                _ => panic!("意外的协议调用：{method}"),
+            };
+            json!({"result":result})
+        })
+        .await;
+        let bridge = Bridge::new(rpc.clone());
+        let result = bridge.create(Some("project")).await.unwrap();
+        assert_eq!(result["thread"]["projectId"], "project");
+        for project_id in ["missing", "no-root", " "] {
+            assert_eq!(
+                bridge.create(Some(project_id)).await.unwrap_err().status,
+                400
+            );
+        }
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "thread/start")
+                .count(),
+            1
+        );
+        rpc.close();
+        task.abort();
+    }
+    async fn setup(
+        loaded: bool,
+        conflict: bool,
+    ) -> (
+        Arc<Rpc>,
+        Arc<Bridge>,
+        broadcast::Sender<Value>,
+        test_support::Calls,
+        tokio::task::JoinHandle<()>,
+        Arc<StdMutex<Vec<Value>>>,
+    ) {
+        let turns = Arc::new(StdMutex::new(vec![
+            json!({"id":"running","status":"inProgress","items":[]}),
+        ]));
+        let history = turns.clone();
+        let(rpc,events,calls,task)=test_support::mock(move|method,params|{
+            let result=match method{
+                "thread/loaded/list"=>json!({"data":if loaded{vec!["thread"]}else{vec![]},"nextCursor":null}),
+                "thread/read"=>json!({"thread":{"id":"thread","name":"历史会话","status":{"type":"notLoaded"}}}),
+                "thread/turns/list"=>json!({"data":history.lock().unwrap().clone(),"nextCursor":null}),
+                "thread/resume" if conflict=>return json!({"error":{"code":-32600,"message":"thread already has an active writer"}}),
+                "thread/resume"=>json!({"thread":{"id":"thread"}}),
+                "turn/steer"=>json!({"turnId":params["expectedTurnId"]}),
+                "turn/start"=>json!({"turn":{"id":"new-turn"}}),
+                "turn/interrupt"=>json!({}),
+                _=>panic!("unexpected {method}"),
+            };json!({"result":result})
+        }).await;
+        let bridge = Bridge::new(rpc.clone());
+        (rpc, bridge, events, calls, task, turns)
+    }
+    #[tokio::test]
+    async fn external_history_never_acquires_writer_or_sends_tasks() {
+        let (rpc, bridge, _, calls, task, _) = setup(false, false).await;
+        let detail = bridge.detail("thread").await.unwrap();
+        assert_eq!(detail["thread"]["managed"], false);
+        assert_eq!(detail["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            bridge
+                .send("thread", "任务", None, "shared")
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        assert_eq!(
+            bridge
+                .interrupt("thread", "running")
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["method"] == "thread/resume"
+                || c["method"].as_str().is_some_and(|m| m.starts_with("turn/"))));
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn shared_active_thread_supports_steer_stop_and_clears_finished_state() {
+        let (rpc, bridge, _, calls, task, turns) = setup(true, false).await;
+        let detail = bridge.detail("thread").await.unwrap();
+        assert_eq!(detail["thread"]["activeTurnId"], "running");
+        assert_eq!(detail["thread"]["capabilities"]["approvals"], true);
+        assert_eq!(
+            bridge
+                .send("thread", "追加", Some("running"), "shared")
+                .await
+                .unwrap(),
+            json!({"turnId":"running"})
+        );
+        bridge.interrupt("thread", "running").await.unwrap();
+        *turns.lock().unwrap() = vec![json!({"id":"running","status":"completed","items":[]})];
+        bridge.turns("thread", None).await.unwrap();
+        assert!(bridge.state.lock().await.active.is_empty());
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["method"] == "turn/interrupt" && c["params"]["turnId"] == "running"));
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn writer_conflict_preserves_history_and_rejects_future_writes() {
+        let (rpc, bridge, _, calls, task, _) = setup(true, true).await;
+        let detail = bridge.detail("thread").await.unwrap();
+        assert_eq!(detail["thread"]["managed"], false);
+        assert!(bridge.send("thread", "任务", None, "shared").await.is_err());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["method"] == "turn/start"));
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn old_control_target_and_host_requests_cannot_be_routed_to_shared_backend() {
+        let (rpc, bridge, _, calls, task, _) = setup(true, false).await;
+        assert_eq!(
+            bridge
+                .send("thread", "任务", None, "desktop")
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        assert_eq!(
+            bridge
+                .send("thread", "任务", None, "unknown")
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+        bridge.receive(rpc.epoch(),json!({"id":42,"method":"account/chatgptAuthTokens/refresh","params":{"secret":"hidden"}})).await;
+        assert!(bridge.state.lock().await.requests.is_empty());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["method"] == "turn/start"));
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn approvals_are_once_only_and_wait_for_matching_resolved() {
+        let (rpc, bridge, events, calls, task, _) = setup(true, false).await;
+        bridge.sync_loaded().await.unwrap();
+        let epoch = rpc.epoch();
+        let id = format!("{epoch}:7");
+        bridge.receive(epoch,json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"running"}})).await;
+        let b = bridge.clone();
+        let key = id.clone();
+        let responding =
+            tokio::spawn(async move { b.respond(&key, json!({"decision":"cancel"})).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["id"] == 7 && c.get("result").is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // 同一请求在 resume 后重放，也不能把“提交中”恢复为可再次提交。
+        bridge.receive(epoch,json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"running"}})).await;
+        assert_eq!(
+            bridge
+                .respond(&id, json!({"decision":"cancel"}))
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        bridge.receive(epoch,json!({"method":"serverRequest/resolved","params":{"threadId":"wrong","requestId":7}})).await;
+        assert!(!responding.is_finished());
+        events.send(json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":7}})).unwrap();
+        assert_eq!(
+            responding.await.unwrap().unwrap(),
+            json!({"status":"resolved"})
+        );
+        assert_eq!(
+            bridge
+                .respond(&id, json!({"decision":"accept"}))
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn disconnect_invalidates_approval_and_clears_control() {
+        let (rpc, bridge, _, _, task, _) = setup(true, false).await;
+        bridge.sync_loaded().await.unwrap();
+        let epoch = rpc.epoch();
+        bridge.receive(epoch,json!({"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread"}})).await;
+        rpc.close();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            bridge.normalize(&json!({"id":"thread"})).await["managed"],
+            false
+        );
+        assert!(bridge.state.lock().await.requests.is_empty());
+        task.abort();
+    }
+    #[tokio::test]
+    async fn loaded_snapshot_revokes_control_subscriptions_and_requests() {
+        let loaded = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let source = loaded.clone();
+        let(rpc,_,_,task)=test_support::mock(move|method,_|json!({"result":match method{
+            "thread/loaded/list"=>json!({"data":if source.load(Ordering::SeqCst){vec!["thread"]}else{vec![]},"nextCursor":null}),
+            "thread/read"=>json!({"thread":{"id":"thread"}}),
+            "thread/resume"=>json!({"thread":{"id":"thread"}}),
+            "thread/turns/list"=>json!({"data":[{"id":"active","status":"inProgress","items":[]}],"nextCursor":null}),
+            _=>panic!("unexpected {method}"),
+        }})).await;
+        let bridge = Bridge::new(rpc.clone());
+        assert_eq!(
+            bridge.detail("thread").await.unwrap()["thread"]["managed"],
+            true
+        );
+        bridge.receive(rpc.epoch(),json!({"id":4,"method":"item/fileChange/requestApproval","params":{"threadId":"thread"}})).await;
+        loaded.store(false, Ordering::SeqCst);
+        let detail = bridge.detail("thread").await.unwrap();
+        assert_eq!(detail["thread"]["managed"], false);
+        assert_eq!(detail["requests"], json!([]));
+        let state = bridge.state.lock().await;
+        assert!(state.active.is_empty());
+        assert!(state.subscribed.is_empty());
+        drop(state);
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn desktop_resolved_request_and_wrong_epoch_are_not_actionable() {
+        let (rpc, bridge, _, _, task, _) = setup(true, false).await;
+        let epoch = rpc.epoch();
+        bridge.receive(epoch,json!({"id":4,"method":"item/fileChange/requestApproval","params":{"threadId":"thread"}})).await;
+        bridge.receive(epoch,json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":4}})).await;
+        assert_eq!(
+            bridge
+                .respond(&format!("{epoch}:4"), json!({"decision":"accept"}))
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        bridge.receive(epoch+1,json!({"id":4,"method":"item/fileChange/requestApproval","params":{"threadId":"thread"}})).await;
+        assert!(bridge.state.lock().await.requests.is_empty());
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn disconnect_during_approval_is_unknown_instead_of_success() {
+        let (rpc, bridge, _, calls, task, _) = setup(true, false).await;
+        let epoch = rpc.epoch();
+        let id = format!("{epoch}:4");
+        bridge.receive(epoch,json!({"id":4,"method":"item/fileChange/requestApproval","params":{"threadId":"thread"}})).await;
+        let submitter = bridge.clone();
+        let pending =
+            tokio::spawn(async move { submitter.respond(&id, json!({"decision":"cancel"})).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["id"] == 4 && c.get("result").is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        rpc.close();
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(error.uncertain);
+        task.abort();
+    }
+}

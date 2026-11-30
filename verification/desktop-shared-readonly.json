@@ -1,0 +1,23 @@
+{
+  "verifiedAt": "2026-11-30T07:37:26.649Z",
+  "modelRequests": 0,
+  "createdThreads": 0,
+  "existingDesktopTouched": false,
+  "realGuiStarted": false,
+  "nativeShim": true,
+  "stdioInitialized": true,
+  "bundledRuntimeVersion": "Codex Desktop/0.171.0-alpha.13.2 (Windows 10.0.26300; x86_64) dumb (remote_codex_desktop_stdio_fixture; 0.1.0)",
+  "environment": {
+    "pipeMarkerPreserved": true,
+    "realRuntimePathPreserved": true,
+    "wrapperPathRemoved": true,
+    "originalConfigPreserved": true,
+    "nativeListenAdded": true
+  },
+  "httpAuthenticated": true,
+  "httpMode": "desktop-shared",
+  "sameEnginePid": true,
+  "backendReadableAfterGatewayExit": true,
+  "eofCleanup": true,
+  "temporaryFilesRemoved": true
+}

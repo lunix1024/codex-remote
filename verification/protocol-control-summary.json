@@ -1,0 +1,100 @@
+{
+  "sourceOriginalName": "protocol-exercise.json",
+  "sourceSha256": "4e4f4cad54e875652d77019d60f9e9e2553f4827d528133e7bd362944dfe9eb7",
+  "summaryNote": "从早期真实协议验证结果提取；保留控制与同步检查的原始判定和结果，移除完整事件、个人路径、项目列表及进程端口快照。会话和轮次标识已替换为占位符，保留标识之间的相等关系。此记录不代表现行桌面 GUI 的模型任务已验收。",
+  "startedAt": "2026-11-30T04:35:46.169Z",
+  "finishedAt": "2026-11-30T04:36:14.723Z",
+  "mode": "exercise",
+  "testThreadId": "test-thread-1",
+  "checks": [
+    {
+      "name": "controller:initialize",
+      "ok": true
+    },
+    {
+      "name": "observer:initialize",
+      "ok": true
+    },
+    {
+      "name": "turn/start:accepted",
+      "ok": true,
+      "detail": {
+        "turnId": "test-turn-1",
+        "status": "inProgress"
+      }
+    },
+    {
+      "name": "turn/completed:real-model",
+      "ok": true,
+      "detail": {
+        "status": "completed",
+        "markerSeen": true,
+        "error": null
+      }
+    },
+    {
+      "name": "thread/resume:second-client",
+      "ok": true,
+      "detail": {
+        "threadId": "test-thread-1"
+      }
+    },
+    {
+      "name": "late-observer:initialize",
+      "ok": true
+    },
+    {
+      "name": "thread/resume:while-running",
+      "ok": false,
+      "detail": {
+        "statusBeforeResume": {
+          "type": "idle"
+        }
+      }
+    },
+    {
+      "name": "turn/steer:completed-marker",
+      "ok": true,
+      "detail": {
+        "requestedTurnId": "test-turn-2",
+        "acceptedTurnId": "test-turn-2",
+        "status": "completed",
+        "markerSeen": true
+      }
+    },
+    {
+      "name": "turn/steer:other-client",
+      "ok": true,
+      "detail": {
+        "requestedTurnId": "test-turn-3",
+        "response": {
+          "turnId": "test-turn-3"
+        }
+      }
+    },
+    {
+      "name": "turn/interrupt:other-client",
+      "ok": true,
+      "detail": {
+        "status": "interrupted"
+      }
+    },
+    {
+      "name": "events:two-clients",
+      "ok": true,
+      "detail": {
+        "observerResumed": true,
+        "sameTurnCompletionObserved": true
+      }
+    },
+    {
+      "name": "approval:manual-routing",
+      "ok": null,
+      "detail": {
+        "reason": "未收到人工审批请求；自动审核或工具能力差异需要分别验证",
+        "status": "completed"
+      }
+    }
+  ],
+  "temporaryServerStopped": true
+}

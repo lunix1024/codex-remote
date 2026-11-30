@@ -1,0 +1,9 @@
+# 本机口令、连接令牌、操作记录及编译产物不得进入版本库。
+.runtime/
+.env
+.env.local
+remote-codex.json
+target/
+remote-codex.exe
+web/node_modules/
+web/tsconfig.tsbuildinfo

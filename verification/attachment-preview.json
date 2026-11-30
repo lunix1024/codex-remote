@@ -1,0 +1,39 @@
+{
+  "feature": "conversation-attachment-preview",
+  "verifiedAt": "2026-11-30T14:04:58.9454188+00:00",
+  "scope": "preview-only",
+  "downloadEnabled": false,
+  "frontendTests": 99,
+  "rustTests": 62,
+  "ignoredProcessFixtures": 2,
+  "modelRequests": 0,
+  "createdThreads": 0,
+  "realAppFileProtocol": [
+    "fs/getMetadata",
+    "fs/readFile"
+  ],
+  "realAppEvidence": "verification/rust-shared-readonly.json",
+  "browserChecks": [
+    "local and inline raster images",
+    "mobile image zoom",
+    "UTF-8 Chinese text and line suffix links",
+    "SVG plain text",
+    "PDF unsupported",
+    "missing file error",
+    "fileId unavailable",
+    "external images opt in",
+    "imageView and imageGeneration",
+    "no download controls",
+    "no horizontal overflow at 390x844",
+    "delayed images stay at bottom",
+    "stable Markdown image requests"
+  ],
+  "mobileFollowBottomGapPx": -0.3333740234375,
+  "mainSha256": "A03CE943E759164D3CC0E8661D33BCF8D58E3982DD61DEFD7AA4E727382C2BB3",
+  "frontendSha256": "53952F42AAD8E12915BEF3BBD21FCEE8BD9EE18ACC3C481A5917F83E53BDF43A",
+  "images": [
+    ".runtime/attachment-image-mobile.png",
+    ".runtime/attachment-text-mobile.png"
+  ],
+  "existingDesktopStopped": false
+}

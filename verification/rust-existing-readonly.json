@@ -1,0 +1,12 @@
+{
+  "implementation": "rust",
+  "checkedAtUtc": "2026-11-30T08:19:54.5957322Z",
+  "modelRequests": 0,
+  "createdThreads": 0,
+  "desktopStopped": false,
+  "existingSharedBackend": true,
+  "projectCount": 52,
+  "currentProjectThreadCount": 4,
+  "historicalThreadReadable": true,
+  "connectionRecordUnchanged": true
+}

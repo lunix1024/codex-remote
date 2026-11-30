@@ -1,0 +1,11 @@
+pub mod adapter;
+pub mod attachments;
+pub mod auth;
+pub mod bridge;
+pub mod catalog;
+pub mod desktop;
+pub mod error;
+pub mod platform;
+pub mod rpc;
+pub mod server;
+pub mod storage;

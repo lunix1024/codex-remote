@@ -1,0 +1,410 @@
+use crate::{
+    error::{AppError, Result},
+    storage::now_ms,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use rand::{rngs::OsRng, RngCore};
+use scrypt::{scrypt, Params};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, path::Path, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
+
+const EXPIRES_MS: u64 = 12 * 60 * 60 * 1000;
+const COOKIE: &str = "remote_codex_session";
+struct Failure {
+    count: usize,
+    until: u64,
+}
+#[derive(Default)]
+struct State {
+    sessions: HashMap<String, u64>,
+    failures: HashMap<String, Failure>,
+}
+
+/// 服务只保留口令的 scrypt 派生值。Cookie 使用独立随机令牌，并仅在内存中保存其哈希；
+/// 每次未配置口令的启动都会生成新值，固定配置则按原文使用，Cookie 始终不跨进程复用。
+pub struct Auth {
+    salt: [u8; 16],
+    expected: [u8; 32],
+    state: Mutex<State>,
+}
+
+fn random_token(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut buffer);
+    URL_SAFE_NO_PAD.encode(buffer)
+}
+fn token_hash(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+fn read_token(cookie: &str) -> Option<&str> {
+    cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("remote_codex_session="))
+        .filter(|value| {
+            value.len() == 43
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+}
+fn derive(password: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
+    let mut output = [0; 32];
+    let params =
+        Params::new(14, 8, 1, output.len()).map_err(|_| AppError::internal("口令校验参数无效"))?;
+    scrypt(password.as_bytes(), salt, &params, &mut output)
+        .map_err(|_| AppError::internal("无法校验访问口令"))?;
+    Ok(output)
+}
+
+/// 启动入口可在打开桌面前先校验配置。长度按 UTF-16 计算，与浏览器及登录上限一致；
+/// 空格属于口令原文，不能 trim 后悄悄改变用户指定的认证信息。
+pub fn validate_password(password: &str) -> Result<()> {
+    if !(12..=512).contains(&password.encode_utf16().count()) {
+        return Err(AppError::new(
+            400,
+            "访问口令必须为 12 至 512 个字符，请检查固定口令配置。",
+        ));
+    }
+    Ok(())
+}
+
+/// 当前口令始终写入 access.txt，包括固定配置。先写同目录的唯一临时文件并同步，
+/// 再原子替换目标，读者只会看到完整旧值或完整新值；旧文件内容从不作为认证输入。
+async fn save_password(runtime: &Path, password: &str) -> Result<()> {
+    fs::create_dir_all(runtime).await?;
+    let temporary = runtime.join(format!(".access-{}.tmp", uuid::Uuid::new_v4()));
+    let result: Result<()> = async {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary).await?;
+        #[cfg(windows)]
+        {
+            // 此平台方法底层使用 SetFileSecurityW，也适用于文件。仅为本次新建的空
+            // 文件设置当前用户和 SYSTEM 权限，确认成功之后才写口令，不改变运行目录 ACL。
+            crate::platform::private_directory(&temporary)?;
+        }
+        file.write_all(format!("{password}\n").as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        fs::rename(&temporary, runtime.join("access.txt")).await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(AppError::internal(
+            "无法保存当前访问口令，请检查运行目录权限",
+        ));
+    }
+    Ok(())
+}
+
+impl Auth {
+    pub async fn open(runtime: &Path, configured: Option<String>) -> Result<Arc<Self>> {
+        // 保持不需要明文的调用方接口；临时返回的口令立即丢弃，Auth 内部只存派生值。
+        Ok(Self::open_with_password(runtime, configured).await?.0)
+    }
+
+    /// 明文只返回给本次启动流程构造浏览器入口，不放入 Auth 或登录会话状态。
+    /// configured 的 Some(空字符串) 也是明确配置错误，不能被解释成随机口令模式。
+    pub async fn open_with_password(
+        runtime: &Path,
+        configured: Option<String>,
+    ) -> Result<(Arc<Self>, String)> {
+        let password = configured.unwrap_or_else(|| random_token(18));
+        // 必须在任何落盘之前校验，保证无效固定配置不会覆盖上一份可找回的口令文件。
+        validate_password(&password)?;
+        let mut salt = [0; 16];
+        OsRng.fill_bytes(&mut salt);
+        let (expected, password) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let expected = derive(&password, &salt)?;
+            Ok((expected, password))
+        })
+        .await
+        .map_err(|_| AppError::internal("无法初始化口令校验"))??;
+        save_password(runtime, &password).await?;
+        Ok((
+            Arc::new(Self {
+                salt,
+                expected,
+                state: Mutex::new(State::default()),
+            }),
+            password,
+        ))
+    }
+
+    pub async fn authenticated(&self, cookie: &str) -> bool {
+        let Some(token) = read_token(cookie) else {
+            return false;
+        };
+        let hash = token_hash(token);
+        let now = now_ms();
+        let mut state = self.state.lock().await;
+        if state
+            .sessions
+            .get(&hash)
+            .is_some_and(|expiry| *expiry >= now)
+        {
+            return true;
+        }
+        state.sessions.remove(&hash);
+        false
+    }
+
+    pub async fn login(&self, ip: &str, password: Value, secure: bool) -> Result<String> {
+        // 同一校验锁保护检查与失败计数，避免大量并发请求同时越过十次限制。
+        // scrypt 放到阻塞任务池，等待期间不阻塞 Tokio 的事件线程。
+        let mut state = self.state.lock().await;
+        let now = now_ms();
+        state.failures.retain(|_, failure| failure.until > now);
+        if state
+            .failures
+            .get(ip)
+            .is_some_and(|failure| failure.count >= 10)
+        {
+            return Err(AppError::new(429, "尝试次数过多，请十分钟后再试"));
+        }
+        let valid = if let Some(password) = password
+            .as_str()
+            .filter(|value| value.encode_utf16().count() <= 512)
+        {
+            let password = password.to_owned();
+            let salt = self.salt;
+            let actual = tokio::task::spawn_blocking(move || derive(&password, &salt))
+                .await
+                .map_err(|_| AppError::internal("无法校验访问口令"))??;
+            bool::from(self.expected.ct_eq(&actual))
+        } else {
+            false
+        };
+        if !valid {
+            let count = state
+                .failures
+                .get(ip)
+                .map_or(1, |failure| failure.count + 1);
+            state.failures.insert(
+                ip.to_owned(),
+                Failure {
+                    count,
+                    until: now + 600_000,
+                },
+            );
+            return Err(AppError::new(401, "访问口令不正确"));
+        }
+        state.failures.remove(ip);
+        state.sessions.retain(|_, expiry| *expiry >= now);
+        let token = random_token(32);
+        state
+            .sessions
+            .insert(token_hash(&token), now_ms() + EXPIRES_MS);
+        Ok(format!(
+            "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{}",
+            if secure { "; Secure" } else { "" }
+        ))
+    }
+
+    pub async fn logout(&self, cookie: &str) -> String {
+        if let Some(token) = read_token(cookie) {
+            self.state.lock().await.sessions.remove(&token_hash(token));
+        }
+        format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const PASSWORD: &str = "only-for-local-unit-tests-2026";
+
+    #[tokio::test]
+    async fn login_cookie_flags_and_logout_are_enforced() {
+        let directory = tempfile::tempdir().unwrap();
+        let auth = Auth::open(directory.path(), Some(PASSWORD.into()))
+            .await
+            .unwrap();
+        assert!(!auth.authenticated("").await);
+        assert!(!auth.authenticated("remote_codex_session=forged").await);
+        assert_eq!(
+            auth.login("127.0.0.1", json!("wrong-password"), false)
+                .await
+                .unwrap_err()
+                .status,
+            401
+        );
+        let cookie = auth
+            .login("127.0.0.1", json!(PASSWORD), true)
+            .await
+            .unwrap();
+        for flag in [
+            "HttpOnly",
+            "SameSite=Strict",
+            "Path=/",
+            "Max-Age=43200",
+            "; Secure",
+        ] {
+            assert!(cookie.contains(flag));
+        }
+        assert!(!cookie.contains(PASSWORD));
+        assert!(auth.authenticated(&cookie).await);
+        assert!(auth.logout(&cookie).await.contains("Max-Age=0"));
+        assert!(!auth.authenticated(&cookie).await);
+    }
+
+    #[tokio::test]
+    async fn invalid_configured_password_never_overwrites_previous_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("access.txt");
+        let previous = "previous-password-must-remain\n";
+        fs::write(&path, previous).await.unwrap();
+        for value in [
+            String::new(),
+            "short".into(),
+            "a".repeat(513),
+            "😀".repeat(257),
+        ] {
+            let error = Auth::open(directory.path(), Some(value))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.status, 400);
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), previous);
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn random_password_changes_on_every_start_and_old_password_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let (first, password) = Auth::open_with_password(directory.path(), None)
+            .await
+            .unwrap();
+        let path = directory.path().join("access.txt");
+        assert_eq!(
+            fs::read_to_string(&path).await.unwrap(),
+            format!("{password}\n")
+        );
+        let cookie = first
+            .login("127.0.0.1", json!(password), false)
+            .await
+            .unwrap();
+        assert!(!cookie.contains("; Secure"));
+        let (second, changed) = Auth::open_with_password(directory.path(), None)
+            .await
+            .unwrap();
+        assert_ne!(password, changed);
+        assert_eq!(
+            fs::read_to_string(&path).await.unwrap(),
+            format!("{changed}\n")
+        );
+        assert!(!second.authenticated(&cookie).await);
+        assert_eq!(
+            second
+                .login("127.0.0.1", json!(password), false)
+                .await
+                .unwrap_err()
+                .status,
+            401
+        );
+        assert!(second
+            .login("127.0.0.1", json!(changed), false)
+            .await
+            .is_ok());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fixed_password_is_saved_verbatim_and_stays_stable_while_cookie_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixed = "  fixed-password-with-spaces  ";
+        let (first, returned) = Auth::open_with_password(directory.path(), Some(fixed.into()))
+            .await
+            .unwrap();
+        assert_eq!(returned, fixed);
+        let cookie = first.login("127.0.0.1", json!(fixed), false).await.unwrap();
+        let (second, returned) = Auth::open_with_password(directory.path(), Some(fixed.into()))
+            .await
+            .unwrap();
+        assert_eq!(returned, fixed);
+        assert_eq!(
+            fs::read_to_string(directory.path().join("access.txt"))
+                .await
+                .unwrap(),
+            format!("{fixed}\n")
+        );
+        assert!(!second.authenticated(&cookie).await);
+        assert!(second.login("127.0.0.1", json!(fixed), false).await.is_ok());
+        assert_eq!(
+            second
+                .login("127.0.0.1", json!(fixed.trim()), false)
+                .await
+                .unwrap_err()
+                .status,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_old_file_is_replaced_without_reading_or_reusing_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("access.txt");
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).await.unwrap();
+        let (auth, password) = Auth::open_with_password(directory.path(), None)
+            .await
+            .unwrap();
+        validate_password(&password).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).await.unwrap(),
+            format!("{password}\n")
+        );
+        assert!(auth
+            .login("127.0.0.1", json!(password), false)
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn password_length_uses_utf16_and_accepts_exact_boundaries() {
+        assert!(validate_password(&"a".repeat(12)).is_ok());
+        assert!(validate_password(&"a".repeat(512)).is_ok());
+        assert!(validate_password(&"😀".repeat(256)).is_ok());
+        assert!(validate_password(&"😀".repeat(257)).is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_attempts_are_rate_limited_per_ip_and_expired_sessions_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let auth = Auth::open(directory.path(), Some(PASSWORD.into()))
+            .await
+            .unwrap();
+        // 非字符串同样属于无效口令，能够快速验证限流边界而无需重复执行耗时哈希。
+        for _ in 0..10 {
+            assert_eq!(
+                auth.login("bad-ip", Value::Null, false)
+                    .await
+                    .unwrap_err()
+                    .status,
+                401
+            );
+        }
+        assert_eq!(
+            auth.login("bad-ip", json!(PASSWORD), false)
+                .await
+                .unwrap_err()
+                .status,
+            429
+        );
+        let cookie = auth
+            .login("other-ip", json!(PASSWORD), false)
+            .await
+            .unwrap();
+        let hash = token_hash(read_token(&cookie).unwrap());
+        auth.state.lock().await.sessions.insert(hash, 0);
+        assert!(!auth.authenticated(&cookie).await);
+    }
+}

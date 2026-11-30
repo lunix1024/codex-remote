@@ -1,0 +1,8 @@
+# 选择当前工具链可编译的依赖版本，锁文件随项目保存，避免安装时漂移。
+[resolver]
+incompatible-rust-versions = "fallback"
+
+# 发布程序静态链接 C 运行库，使用者不需要另装开发工具链。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+

@@ -1,0 +1,80 @@
+{
+  "testedAt": "2026-11-30T05:05:36.305Z",
+  "checks": [
+    {
+      "name": "unauthenticated-api",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "runtime-file-hidden",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "cross-origin-login-rejected",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "wrong-password",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "login",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "shared-runtime-connected",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "native-projects",
+      "passed": true,
+      "detail": {
+        "count": 52
+      }
+    },
+    {
+      "name": "duplicate-create",
+      "passed": true,
+      "detail": {
+        "threadId": "01a22ad8-0090-7ac1-b875-6f74f54cf33c"
+      }
+    },
+    {
+      "name": "empty-thread-readable",
+      "passed": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "name": "duplicate-send",
+      "passed": true,
+      "detail": {
+        "turnId": "01a22ad8-09e9-7623-96c2-c09429f3cbee"
+      }
+    },
+    {
+      "name": "single-persisted-user-message",
+      "passed": true,
+      "detail": {
+        "userMessages": 1
+      }
+    },
+    {
+      "name": "operation-query",
+      "passed": true,
+      "detail": {}
+    },
+    {
+      "name": "logout-invalidates-cookie",
+      "passed": true,
+      "detail": {}
+    }
+  ]
+}

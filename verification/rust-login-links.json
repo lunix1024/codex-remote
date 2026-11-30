@@ -1,0 +1,50 @@
+{
+  "startedAt": "2026-11-30T08:42:53.334762+00:00",
+  "finishedAt": "2026-11-30T08:42:56.467930+00:00",
+  "result": "passed",
+  "binary": "target/release/remote-codex.exe",
+  "binarySha256": "871d4ad07461457c6a42216f348b9ef0e66a1f866a1a7f99685d3ce324424c9f",
+  "mode": "isolated internal serve attached to existing desktop backend",
+  "checks": {
+    "existing_backend_is_alive_before_checks": true,
+    "terminal_prints_login_link": true,
+    "password_is_fragment_only": true,
+    "fragment_contains_one_decodable_token": true,
+    "temporary_access_file_matches_link": true,
+    "only_read_status_or_login_http": true,
+    "new_gateway_starts_unauthenticated": true,
+    "printed_token_can_post_login": true,
+    "session_cookie_has_security_flags": true,
+    "existing_backend_remains_connected": true,
+    "stop_targets_only_owned_gateway": true,
+    "random_password_changes_after_restart": true,
+    "old_random_password_is_rejected": true,
+    "old_random_cookie_is_rejected": true,
+    "environment_password_preserves_spaces_unicode_and_reserved_characters": true,
+    "environment_password_is_stable_across_restart": true,
+    "fixed_password_does_not_preserve_old_cookie": true,
+    "argument_password_overrides_environment_verbatim": true,
+    "overridden_environment_password_is_rejected": true,
+    "argument_password_is_stable_across_restart": true,
+    "argument_password_does_not_preserve_old_cookie": true,
+    "desktop_pointer_unchanged": true,
+    "backend_connection_record_unchanged": true,
+    "existing_backend_still_alive_after_all_gateways_stop": true,
+    "all_temporary_gateway_processes_stopped": true,
+    "cleanup_target_is_owned_temporary_runtime": true,
+    "temporary_runtime_removed": true
+  },
+  "counts": {
+    "gatewayStarts": 6,
+    "httpRequests": 23,
+    "modelRequests": 0
+  },
+  "safety": {
+    "desktopStartedOrStopped": false,
+    "threadsCreatedOrChanged": false,
+    "modelTaskSubmitted": false,
+    "mainRuntimeAccessFileTouched": false,
+    "credentialsIncludedInReport": false
+  },
+  "failure": null
+}

@@ -1,0 +1,1042 @@
+//! 使用独立本机 WebSocket 模拟 app-server，穿过真实 HTTP、SSE、鉴权、台账与 Bridge。
+//! 所有项目、会话和审批都是内存 fixture；不启动桌面、不读取用户运行目录、不请求模型。
+use base64::{engine::general_purpose::STANDARD, Engine};
+use futures_util::{SinkExt, StreamExt};
+use remote_codex::{desktop::AttachedConnection, server};
+use reqwest::{Client, Response, StatusCode};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener as AsyncListener,
+    sync::{broadcast, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    accept_hdr_async, connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+};
+
+const TOKEN: &str = "http-contract-fixture-private-token-123456789";
+const PASSWORD: &str = "only-for-rust-http-contract-2026";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachments_require_auth_and_read_only_safe_preview_through_rpc() {
+    let mut app = Harness::start().await;
+    let image = b"\x89PNG\r\n\x1a\nfixture-image";
+    let image_path = app.attachment_fixture("截图.png", b"local preflight only", image);
+    let url = app.attachment_url(&image_path);
+    assert_eq!(app.get(&url, "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.backend.count("fs/readFile"), 0);
+    let cookie = app.login().await;
+    for (header, value) in [
+        ("Origin", "http://untrusted.example"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ] {
+        let response = app
+            .client
+            .get(format!("{}{url}", app.base))
+            .header("Cookie", &cookie)
+            .header(header, value)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(app.backend.count("fs/getMetadata"), 0);
+
+    let response = app.get(&url, &cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert!(response.headers().get("content-disposition").is_none());
+    assert_eq!(response.bytes().await.unwrap().as_ref(), image);
+    let calls: Vec<String> = app
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter_map(|call| {
+            call["method"]
+                .as_str()
+                .filter(|method| method.starts_with("fs/"))
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(calls, ["fs/getMetadata", "fs/readFile"]);
+
+    // 扩展名和正文都不能让 HTML/SVG 获得主动 MIME；中文内容仍能按 UTF-8 原样读取。
+    let text = "<svg onload='alert(1)'>中文内容</svg>";
+    let text_path = app.attachment_fixture("中文 空格.svg", text.as_bytes(), text.as_bytes());
+    let response = app.get(&app.attachment_url(&text_path), &cookie).await;
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(response.text().await.unwrap(), text);
+    let binary = b"PK\x03\x04\x00\xffzip fixture";
+    let binary_path = app.attachment_fixture("archive.zip", binary, binary);
+    let unsupported = app.get(&app.attachment_url(&binary_path), &cookie).await;
+    assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(unsupported.json::<Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("主机"));
+    // 旧下载 URL 必须在读取前失败；不能把不支持预览的二进制作为下载正文返回。
+    let reads = app.backend.count("fs/readFile");
+    for value in ["1", "0", ""] {
+        let old_url = format!("{}&download={value}", app.attachment_url(&binary_path));
+        let response = app.get(&old_url, &cookie).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get("content-disposition").is_none());
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert!(response.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("仅支持预览"));
+    }
+    assert_eq!(app.backend.count("fs/readFile"), reads);
+
+    let text = vec![b'x'; remote_codex::attachments::MAX_TEXT_BYTES + 1];
+    let text_path = app.attachment_fixture("long-text.txt", &text, &text);
+    assert_eq!(
+        app.get(&app.attachment_url(&text_path), &cookie)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    // 附件路由没有暗中建立聊天或触发任何一轮模型任务。
+    assert_eq!(app.backend.count("thread/start"), 0);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachments_reject_paths_missing_files_and_size_before_rpc_and_map_upstream_errors() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    for path in [
+        "",
+        "relative.txt",
+        "C:relative.txt",
+        "file:///C:/file",
+        "\\\\host\\share\\file",
+        "//host/file",
+        "\\\\?\\C:\\file",
+        "\\\\.\\pipe\\file",
+        "C:\\file\0name",
+    ] {
+        assert_eq!(
+            app.get(&app.attachment_url(path), &cookie).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{path:?}"
+        );
+    }
+    let missing = app._directory.path().join("already-deleted.png");
+    let response = app
+        .get(&app.attachment_url(missing.to_str().unwrap()), &cookie)
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.json::<Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("删除"));
+    assert_eq!(
+        app.get(
+            &app.attachment_url(app._directory.path().to_str().unwrap()),
+            &cookie
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 稀疏 fixture 只改变长度，不分配/传输 20 MiB 正文；已知过大文件绝不进入共享 RPC。
+    let oversized = app._directory.path().join("oversized.bin");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(remote_codex::attachments::MAX_FILE_BYTES as u64 + 1)
+        .unwrap();
+    assert_eq!(
+        app.get(&app.attachment_url(oversized.to_str().unwrap()), &cookie)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(app.backend.count("fs/getMetadata"), 0);
+    assert_eq!(app.backend.count("fs/readFile"), 0);
+
+    // 本机预检通过后文件也可能消失或被撤销权限，必须归类上游错误而非统一误报冲突。
+    for (name, message, expected) in [
+        (
+            "upstream-missing.txt",
+            "No such file or directory (os error 2)",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "upstream-denied.txt",
+            "Access denied (os error 5)",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let path = app.attachment_fixture(name, b"exists locally", b"upstream");
+        app.backend
+            .state
+            .lock()
+            .unwrap()
+            .file_errors
+            .insert(name.into(), message.into());
+        let response = app.get(&app.attachment_url(&path), &cookie).await;
+        assert_eq!(response.status(), expected);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "REQUEST_FAILED"
+        );
+    }
+    assert_eq!(app.backend.count("fs/readFile"), 0);
+    app.shutdown().await;
+}
+
+#[derive(Default)]
+struct BackendState {
+    calls: Vec<Value>,
+    loaded: HashSet<String>,
+    created_threads: HashMap<String, Value>,
+    turns: HashMap<String, Vec<Value>>,
+    creates: usize,
+    starts: usize,
+    // 磁盘 fixture 仅用于网关 stat；正文单独放在模拟 RPC 中，保证测试能识别偷走本机读取的实现。
+    files: HashMap<String, Vec<u8>>,
+    file_errors: HashMap<String, String>,
+}
+
+struct Backend {
+    url: String,
+    state: Arc<Mutex<BackendState>>,
+    events: broadcast::Sender<Value>,
+    task: JoinHandle<()>,
+}
+
+impl Backend {
+    async fn start() -> Self {
+        let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(BackendState::default()));
+        let (events, _) = broadcast::channel::<Value>(128);
+        let shared = state.clone();
+        let notifications = events.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let state = shared.clone(); let events = notifications.clone();
+                        connections.spawn(async move {
+                            let handshake = accept_hdr_async(stream, |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                                // 验证网关确实通过认证头连接，不接受漏传令牌的测试替身。
+                                assert_eq!(request.headers().get("authorization").unwrap(), format!("Bearer {TOKEN}").as_str());
+                                Ok(response)
+                            });
+                            let mut socket = timeout(Duration::from_secs(5), handshake).await.unwrap().unwrap();
+                            let mut incoming = events.subscribe();
+                            loop {
+                                tokio::select! {
+                                    notification = incoming.recv() => {
+                                        let Ok(notification) = notification else { break; };
+                                        if socket.send(Message::Text(notification.to_string().into())).await.is_err() { break; }
+                                    }
+                                    frame = socket.next() => match frame {
+                                        Some(Ok(Message::Text(text))) => {
+                                            let message: Value = serde_json::from_str(&text).unwrap();
+                                            let response = handle_rpc(&state, &events, message);
+                                            if let Some(response) = response {
+                                                if socket.send(Message::Text(response.to_string().into())).await.is_err() { break; }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(bytes))) => { if socket.send(Message::Pong(bytes)).await.is_err() { break; } }
+                                        Some(Ok(Message::Pong(_))) => {},
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Self {
+            url,
+            state,
+            events,
+            task,
+        }
+    }
+
+    fn count(&self, method: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call["method"] == method)
+            .count()
+    }
+
+    async fn wait_for_response(&self, id: u64) {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .any(|call| call["id"] == id && call.get("result").is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("网关未转发审批响应");
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn thread(id: &str, updated: usize) -> Value {
+    json!({"id":id,"name":format!("会话 {id}"),"preview":"测试历史","cwd":"D:/fixture","projectId":"project","updatedAt":updated,"createdAt":1,"status":{"type":"notLoaded"}})
+}
+
+fn handle_rpc(
+    state: &Mutex<BackendState>,
+    events: &broadcast::Sender<Value>,
+    message: Value,
+) -> Option<Value> {
+    let mut state = state.lock().unwrap();
+    state.calls.push(message.clone());
+    let id = message.get("id")?.clone();
+    // 审批响应不自动确认，让集成测试证明 HTTP 必须等待真正的 resolved 通知。
+    let method = message["method"].as_str()?;
+    let params = &message["params"];
+    let result = match method {
+        "initialize" => json!({"userAgent":"http-contract-app-server"}),
+        "fs/getMetadata" | "fs/readFile" => {
+            let path = params["path"].as_str().unwrap();
+            let name = std::path::Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            if let Some(message) = state.file_errors.get(name) {
+                return Some(json!({"id":id,"error":{"code":-32000,"message":message}}));
+            }
+            let Some(bytes) = state.files.get(name) else {
+                return Some(
+                    json!({"id":id,"error":{"code":-32000,"message":"No such file or directory (os error 2)"}}),
+                );
+            };
+            if method == "fs/getMetadata" {
+                // 与安装版 schema 一致：metadata 没有 size，不能让测试意外依赖不存在的字段。
+                json!({"isFile":true,"isDirectory":false,"isSymlink":false,"createdAtMs":0,"modifiedAtMs":0})
+            } else {
+                json!({"dataBase64":STANDARD.encode(bytes)})
+            }
+        }
+        "project/list" => {
+            json!({"data":[{"id":"project","name":"fixture","roots":[{"path":"D:/fixture"}]}],"nextCursor":null})
+        }
+        "thread/loaded/list" => {
+            json!({"data":state.loaded.iter().collect::<Vec<_>>(),"nextCursor":null})
+        }
+        "thread/list" => {
+            let rows: Vec<Value> = (0..45)
+                .map(|index| thread(&format!("history-{index:02}"), 100 - index))
+                .collect();
+            if params["cursor"] == "backend-page-2" {
+                json!({"data":rows[40..].to_vec(),"nextCursor":null})
+            } else {
+                json!({"data":rows[..40].to_vec(),"nextCursor":"backend-page-2"})
+            }
+        }
+        "thread/read" => {
+            let id = params["threadId"].as_str().unwrap();
+            json!({"thread":state.created_threads.get(id).cloned().unwrap_or_else(|| thread(id, 101))})
+        }
+        "thread/resume" => {
+            if !state.loaded.contains(params["threadId"].as_str().unwrap()) {
+                return Some(
+                    json!({"id":id,"error":{"code":-32600,"message":"thread already has an active writer"}}),
+                );
+            }
+            let id = params["threadId"].as_str().unwrap();
+            json!({"thread":state.created_threads.get(id).cloned().unwrap_or_else(|| thread(id, 101))})
+        }
+        "thread/turns/list" => {
+            let thread_id = params["threadId"].as_str().unwrap();
+            let turns = state.turns.get(thread_id).cloned().unwrap_or_else(|| {
+                if thread_id.starts_with("history-") { vec![json!({"id":"historic-turn","status":"completed","items":[{"type":"agentMessage","id":"old-message","text":"已有历史可读"}]})] }
+                else { Vec::new() }
+            });
+            json!({"data":turns,"nextCursor":null})
+        }
+        "thread/start" => {
+            state.creates += 1;
+            let thread_id = format!("created-{}", state.creates);
+            state.loaded.insert(thread_id.clone());
+            let mut thread = thread(&thread_id, 200);
+            // 测试上游明确区分项目身份与默认 cwd：空请求不从目录自动分配项目。
+            thread["projectId"] = params["projectId"].clone();
+            thread["cwd"] = params
+                .get("cwd")
+                .cloned()
+                .unwrap_or_else(|| json!("D:/app-server-default"));
+            state.created_threads.insert(thread_id, thread.clone());
+            let _ = events.send(json!({"method":"thread/started","params":{"thread":thread}}));
+            json!({"thread":thread})
+        }
+        "turn/start" => {
+            state.starts += 1;
+            let turn_id = format!("turn-{}", state.starts);
+            let thread_id = params["threadId"].as_str().unwrap();
+            let turn = json!({"id":turn_id,"status":"inProgress","items":[{"id":"user-message","type":"userMessage","content":params["input"]}]});
+            state.turns.insert(thread_id.into(), vec![turn.clone()]);
+            let _ = events
+                .send(json!({"method":"turn/started","params":{"threadId":thread_id,"turn":turn}}));
+            json!({"turn":turn})
+        }
+        "turn/steer" => {
+            let actual = state
+                .turns
+                .get(params["threadId"].as_str().unwrap())
+                .and_then(|turns| turns.first())
+                .map(|turn| turn["id"].clone())
+                .unwrap_or(Value::Null);
+            if params["expectedTurnId"] != actual {
+                return Some(
+                    json!({"id":id,"error":{"code":-32600,"message":"expected turn does not match"}}),
+                );
+            }
+            json!({"turnId":actual})
+        }
+        "turn/interrupt" => {
+            let thread_id = params["threadId"].as_str().unwrap();
+            let Some(turn) = state
+                .turns
+                .get_mut(thread_id)
+                .and_then(|turns| turns.first_mut())
+            else {
+                return Some(json!({"id":id,"error":{"code":-32600,"message":"no active turn"}}));
+            };
+            if params["turnId"] != turn["id"] {
+                return Some(json!({"id":id,"error":{"code":-32600,"message":"turn id mismatch"}}));
+            }
+            turn["status"] = json!("interrupted");
+            let _ = events.send(
+                json!({"method":"turn/completed","params":{"threadId":thread_id,"turn":turn}}),
+            );
+            json!({})
+        }
+        // 测试替身不能吞掉新协议调用；遇到未知方法必须明确失败，防止测试无声挂起。
+        _ => {
+            return Some(
+                json!({"id":id,"error":{"code":-32601,"message":format!("unexpected method: {method}")}}),
+            )
+        }
+    };
+    Some(json!({"id":id,"result":result}))
+}
+
+struct Harness {
+    _directory: tempfile::TempDir,
+    backend: Backend,
+    task: Option<JoinHandle<remote_codex::error::Result<()>>>,
+    stop: Option<oneshot::Sender<()>>,
+    client: Client,
+    base: String,
+    password: String,
+}
+
+impl Harness {
+    async fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        // 直接传入测试口令，隔离用户环境变量与真实运行目录中的凭据。
+        let password = PASSWORD.to_owned();
+        let backend = Backend::start().await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = server::Config {
+            runtime: directory.path().to_owned(),
+            host: "127.0.0.1".into(),
+            port,
+            tls: None,
+            open_browser: false,
+            password: Some(password.clone()),
+        };
+        let attached = AttachedConnection {
+            url: backend.url.clone(),
+            token: TOKEN.into(),
+            binary: directory.path().join("unused-codex.exe"),
+            owner_pid: std::process::id(),
+            engine_pid: std::process::id(),
+            record_path: directory.path().join("fixture-record.json"),
+        };
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server::run(config, attached, listener, async {
+            let _ = stopped.await;
+        }));
+        let client = Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        timeout(Duration::from_secs(15), async {
+            loop {
+                assert!(!task.is_finished(), "HTTP 网关在就绪前退出");
+                if let Ok(response) = client.get(format!("{base}/api/session")).send().await {
+                    if response.status() == StatusCode::OK {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("HTTP 网关启动超时");
+        Self {
+            _directory: directory,
+            backend,
+            task: Some(task),
+            stop: Some(stop),
+            client,
+            base,
+            password,
+        }
+    }
+
+    async fn login(&self) -> String {
+        let response = self
+            .client
+            .post(format!("{}/api/login", self.base))
+            .header("Origin", &self.base)
+            .json(&json!({"password":self.password}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        cookie.split(';').next().unwrap().into()
+    }
+
+    async fn get(&self, path: &str, cookie: &str) -> Response {
+        self.client
+            .get(format!("{}{path}", self.base))
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+    fn attachment_fixture(&self, name: &str, local: &[u8], upstream: &[u8]) -> String {
+        let path = self._directory.path().join(name);
+        std::fs::write(&path, local).unwrap();
+        self.backend
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .insert(name.into(), upstream.to_vec());
+        path.to_str().unwrap().to_owned()
+    }
+    fn attachment_url(&self, path: &str) -> String {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("path", path);
+        format!("/api/files?{}", query.finish())
+    }
+    async fn post(&self, path: &str, cookie: &str, payload: Value) -> Response {
+        self.client
+            .post(format!("{}{path}", self.base))
+            .header("Cookie", cookie)
+            .header("Origin", &self.base)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn sse(&self, cookie: &str) -> SseReader {
+        // SSE 使用单独客户端，无整条响应的总超时；每次等待事件和断开都在读取器中限制。
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let response = timeout(
+            Duration::from_secs(3),
+            client
+                .get(format!("{}/api/events", self.base))
+                .header("Cookie", cookie)
+                .send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream"));
+        SseReader {
+            response,
+            buffer: Vec::new(),
+        }
+    }
+    async fn shutdown(&mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        timeout(Duration::from_secs(5), self.task.take().unwrap())
+            .await
+            .expect("网关未及时退出")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+struct SseReader {
+    response: Response,
+    buffer: Vec<u8>,
+}
+impl SseReader {
+    async fn matching(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+        timeout(Duration::from_secs(4), async {
+            loop {
+                while let Some(end) = self.buffer.windows(2).position(|bytes| bytes == b"\n\n") {
+                    let frame: Vec<u8> = self.buffer.drain(..end + 2).collect();
+                    let text = std::str::from_utf8(&frame).unwrap();
+                    let data = text
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim_start)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let event: Value = serde_json::from_str(&data).unwrap();
+                    if matches(&event) {
+                        return event;
+                    }
+                }
+                let chunk = self.response.chunk().await.unwrap().expect("SSE 意外断开");
+                self.buffer.extend_from_slice(&chunk);
+            }
+        })
+        .await
+        .expect("未收到预期 SSE 事件")
+    }
+    async fn closed(&mut self) {
+        timeout(Duration::from_secs(3), async {
+            while self.response.chunk().await.unwrap().is_some() {}
+        })
+        .await
+        .expect("登录失效或网关停止后 SSE 未关闭");
+    }
+}
+
+async fn ok_json(response: Response) -> Value {
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "HTTP 失败：{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_auth_static_limits_events_and_logout_contract() {
+    let mut app = Harness::start().await;
+    assert_eq!(
+        app.get("/api/projects", "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.get("/.runtime/access.txt", "").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let html = app.get("/", "").await;
+    assert_eq!(html.status(), StatusCode::OK);
+    assert_eq!(html.headers()["x-content-type-options"], "nosniff");
+    assert!(!html.text().await.unwrap().contains("local-handoff"));
+    let cross = app
+        .client
+        .post(format!("{}/api/login", app.base))
+        .header("Origin", "https://foreign.invalid")
+        .json(&json!({"password":app.password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    let malformed = app
+        .client
+        .post(format!("{}/api/login", app.base))
+        .header("Content-Type", "application/json")
+        .body("[]")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let oversized = app
+        .client
+        .post(format!("{}/api/login", app.base))
+        .header("Content-Type", "application/json")
+        .body("x".repeat(512 * 1024 + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let wrong = app
+        .post("/api/login", "", json!({"password":"wrong-test-value"}))
+        .await;
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert!(wrong.headers().get("set-cookie").is_none());
+    let cookie = app.login().await;
+    let status = ok_json(app.get("/api/status", &cookie).await).await;
+    assert_eq!(status["executionMode"], "desktop-shared");
+    assert_eq!(status["connected"], true);
+    let mut stream = app.sse(&cookie).await;
+    assert_eq!(
+        stream.matching(|event| event["kind"] == "status").await["data"]["connected"],
+        true
+    );
+    stream.matching(|event| event["kind"] == "resync").await;
+    app.backend.events.send(json!({"method":"item/agentMessage/delta","params":{"threadId":"history-00","turnId":"turn","itemId":"message","delta":"中文增量"}})).unwrap();
+    let event = stream
+        .matching(|event| {
+            event["kind"] == "protocol" && event["method"] == "item/agentMessage/delta"
+        })
+        .await;
+    assert_eq!(event["params"]["delta"], "中文增量");
+    ok_json(app.post("/api/logout", &cookie, json!({})).await).await;
+    assert_eq!(
+        app.get("/api/status", &cookie).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    stream.closed().await;
+    app.shutdown().await;
+
+    // 网关只拥有自己的 WS 连接；关闭后同一个后端仍能接受认证客户端并完成初始化。
+    let mut request = app.backend.url.clone().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    let (mut socket, _) = timeout(Duration::from_secs(3), connect_async(request))
+        .await
+        .unwrap()
+        .unwrap();
+    socket
+        .send(Message::Text(
+            json!({"id":"after-exit","method":"initialize","params":{}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let response = timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+    assert_eq!(response["result"]["userAgent"], "http-contract-app-server");
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_project_creation_normalizes_http_retries_and_preserves_default_cwd() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    // 同一操作的三种合法无项目写法必须合并为一次上游写入；不创建真实会话或模型任务。
+    let (omitted, null, empty) = tokio::join!(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"no-project-operation-001"})
+        ),
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"no-project-operation-001","projectId":null})
+        ),
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"no-project-operation-001","projectId":""})
+        )
+    );
+    let omitted = ok_json(omitted).await;
+    assert_eq!(omitted, ok_json(null).await);
+    assert_eq!(omitted, ok_json(empty).await);
+    assert_eq!(omitted["thread"]["projectId"], Value::Null);
+    assert_eq!(omitted["thread"]["cwd"], "D:/app-server-default");
+    assert_eq!(omitted["thread"]["managed"], true);
+    assert_eq!(app.backend.count("thread/start"), 1);
+    assert_eq!(app.backend.count("project/list"), 0);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    {
+        let backend = app.backend.state.lock().unwrap();
+        let start = backend
+            .calls
+            .iter()
+            .find(|call| call["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(start["params"], json!({}));
+    }
+    let id = omitted["thread"]["id"].as_str().unwrap();
+    let detail = ok_json(app.get(&format!("/api/threads/{id}"), &cookie).await).await;
+    assert_eq!(detail["thread"]["projectId"], Value::Null);
+    assert_eq!(detail["thread"]["cwd"], "D:/app-server-default");
+
+    // 真实更换项目仍然是不同意图，不能用同一个去重编号悄悄创建第二个会话。
+    let conflict = app
+        .post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"no-project-operation-001","projectId":"project"}),
+        )
+        .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    for (index, invalid) in [json!(false), json!(123), json!([]), json!({})]
+        .into_iter()
+        .enumerate()
+    {
+        let response = app
+            .post(
+                "/api/threads",
+                &cookie,
+                json!({"operationId":format!("invalid-project-{index:03}"),"projectId":invalid}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let unknown = app
+        .post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"unknown-project-001","projectId":"missing"}),
+        )
+        .await;
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(app.backend.count("thread/start"), 1);
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_session_pagination_deduplication_turns_and_approval_contract() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let projects = ok_json(app.get("/api/projects", &cookie).await).await;
+    assert_eq!(projects["data"][0]["path"], "D:/fixture");
+    let first = ok_json(app.get("/api/threads?projectId=project", &cookie).await).await;
+    assert_eq!(first["data"].as_array().unwrap().len(), 40);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let second = ok_json(
+        app.get(
+            &format!("/api/threads?projectId=project&cursor={cursor}"),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(second["data"].as_array().unwrap().len(), 5);
+    let repeated = ok_json(
+        app.get(
+            &format!("/api/threads?projectId=project&cursor={cursor}"),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(repeated, second);
+    let ids: HashSet<_> = first["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["data"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 45);
+    let history = ok_json(app.get("/api/threads/history-00", &cookie).await).await;
+    assert_eq!(history["thread"]["managed"], false);
+    assert_eq!(history["turns"][0]["items"][0]["text"], "已有历史可读");
+    assert_eq!(app.backend.count("thread/resume"), 0);
+    let external = app
+        .post(
+            "/api/threads/history-00/send",
+            &cookie,
+            json!({"operationId":"operation-external-001","text":"不能抢占"}),
+        )
+        .await;
+    assert_eq!(external.status(), StatusCode::CONFLICT);
+    assert_eq!(app.backend.count("turn/start"), 0);
+
+    let mut stream = app.sse(&cookie).await;
+    stream.matching(|event| event["kind"] == "resync").await;
+    let create = json!({"projectId":"project","operationId":"operation-create-001"});
+    let (left, right) = tokio::join!(
+        app.post("/api/threads", &cookie, create.clone()),
+        app.post("/api/threads", &cookie, create)
+    );
+    let left = ok_json(left).await;
+    assert_eq!(left, ok_json(right).await);
+    assert_eq!(app.backend.count("thread/start"), 1);
+    let thread_id = left["thread"]["id"].as_str().unwrap();
+    stream
+        .matching(|event| event["kind"] == "protocol" && event["method"] == "thread/started")
+        .await;
+    let send_path = format!("/api/threads/{thread_id}/send");
+    let send = json!({"operationId":"operation-send-0001","text":"固定测试任务","expectedTurnId":null,"expectedControlTarget":"shared"});
+    let (left, right) = tokio::join!(
+        app.post(&send_path, &cookie, send.clone()),
+        app.post(&send_path, &cookie, send)
+    );
+    let started = ok_json(left).await;
+    assert_eq!(started, ok_json(right).await);
+    assert_eq!(app.backend.count("turn/start"), 1);
+    let turn_id = started["turnId"].as_str().unwrap();
+    let operation = ok_json(
+        app.get("/api/operations/operation-send-0001", &cookie)
+            .await,
+    )
+    .await;
+    assert_eq!(operation["status"], "succeeded");
+    assert!(operation.get("fingerprint").is_none());
+    let wrong = app.post(&send_path, &cookie, json!({"operationId":"operation-wrong-turn","text":"过期追加","expectedTurnId":"stale"})).await;
+    assert_eq!(wrong.status(), StatusCode::CONFLICT);
+    let steered = ok_json(
+        app.post(
+            &send_path,
+            &cookie,
+            json!({"operationId":"operation-steer-001","text":"精确追加","expectedTurnId":turn_id}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(steered["turnId"], turn_id);
+    assert!(app
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|call| call["method"] == "turn/steer" && call["params"]["expectedTurnId"] == turn_id));
+
+    app.backend.events.send(json!({"id":701,"method":"item/commandExecution/requestApproval","params":{"threadId":thread_id,"turnId":turn_id,"command":["fixture"],"availableDecisions":["accept","cancel"]}})).unwrap();
+    let approval = stream
+        .matching(|event| {
+            event["kind"] == "request"
+                && event["request"]["method"] == "item/commandExecution/requestApproval"
+        })
+        .await;
+    let request_id = approval["request"]["id"].as_str().unwrap();
+    let encoded: String = url::form_urlencoded::byte_serialize(request_id.as_bytes()).collect();
+    let respond_path = format!("/api/requests/{encoded}/respond");
+    {
+        let future = app.post(
+            &respond_path,
+            &cookie,
+            json!({"operationId":"operation-approval-1","response":{"decision":"cancel"}}),
+        );
+        tokio::pin!(future);
+        // 首次响应需要已发送到 WS，HTTP 此时必须仍未成功返回。
+        tokio::select! {
+            _ = app.backend.wait_for_response(701) => {},
+            response = &mut future => panic!("未收到resolved就返回审批结果：{}", response.status()),
+        }
+        let duplicate = app
+            .post(
+                &respond_path,
+                &cookie,
+                json!({"operationId":"operation-approval-2","response":{"decision":"cancel"}}),
+            )
+            .await;
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        app.backend.events.send(json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":701}})).unwrap();
+        let resolved = ok_json(timeout(Duration::from_secs(3), &mut future).await.unwrap()).await;
+        assert_eq!(resolved["status"], "resolved");
+        stream
+            .matching(|event| event["kind"] == "request-resolved" && event["id"] == request_id)
+            .await;
+        let expired = app
+            .post(
+                &respond_path,
+                &cookie,
+                json!({"operationId":"operation-approval-3","response":{"decision":"accept"}}),
+            )
+            .await;
+        assert_eq!(expired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            app.backend
+                .state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|call| call["id"] == 701 && call.get("result").is_some())
+                .count(),
+            1
+        );
+    }
+
+    let interrupt_path = format!("/api/threads/{thread_id}/interrupt");
+    let wrong = app
+        .post(
+            &interrupt_path,
+            &cookie,
+            json!({"operationId":"operation-stop-wrong","turnId":"stale"}),
+        )
+        .await;
+    assert_eq!(wrong.status(), StatusCode::CONFLICT);
+    let stopped = ok_json(
+        app.post(
+            &interrupt_path,
+            &cookie,
+            json!({"operationId":"operation-stop-0001","turnId":turn_id}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(stopped, json!({"turnId":turn_id,"status":"stopping"}));
+    stream
+        .matching(|event| event["kind"] == "protocol" && event["method"] == "turn/completed")
+        .await;
+    let detail = ok_json(app.get(&format!("/api/threads/{thread_id}"), &cookie).await).await;
+    assert_eq!(detail["turns"][0]["status"], "interrupted");
+    assert!(detail["thread"]["activeTurnId"].is_null());
+    app.shutdown().await;
+    stream.closed().await;
+}

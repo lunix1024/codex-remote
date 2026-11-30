@@ -1,0 +1,657 @@
+use crate::{
+    auth::Auth,
+    bridge::Bridge,
+    desktop::AttachedConnection,
+    error::{AppError, Result},
+    rpc::Rpc,
+    storage::OperationStore,
+};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive},
+        IntoResponse, Response, Sse,
+    },
+    routing::any,
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    future::Future,
+    net::{SocketAddr, TcpListener},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
+use tokio_stream::wrappers::ReceiverStream;
+
+/// 网关只持有一条到桌面后端的连接，没有创建/结束 app-server 的权限。
+/// 监听器由启动入口提前绑定，确保端口冲突在打开桌面前被发现。
+pub struct Config {
+    pub runtime: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub tls: Option<(PathBuf, PathBuf)>,
+    pub open_browser: bool,
+    /// None 表示本次启动生成随机口令；固定值由入口解析，网关不再隐式读取环境。
+    pub password: Option<String>,
+}
+
+#[derive(Clone)]
+struct WebState {
+    auth: Arc<Auth>,
+    bridge: Arc<Bridge>,
+    operations: Arc<OperationStore>,
+    secure: bool,
+    host_name: String,
+    session_changed: Arc<Notify>,
+    stopping: watch::Receiver<bool>,
+}
+
+impl WebState {
+    async fn status(&self) -> Value {
+        let mut status = self.bridge.status().await;
+        status["hostName"] = Value::String(self.host_name.clone());
+        status["executionMode"] = Value::String("desktop-shared".into());
+        status
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(self.json()),
+        )
+            .into_response()
+    }
+}
+
+fn cookie(headers: &HeaderMap) -> String {
+    headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Cookie 鉴权的所有接口都校验浏览器来源；普通脚本仍须拥有有效登录态。
+fn verify_origin(headers: &HeaderMap, secure: bool) -> Result<()> {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value == "cross-site")
+    {
+        return Err(AppError::new(403, "不接受跨站请求"));
+    }
+    if let Some(origin) = headers.get("origin") {
+        let host = headers
+            .get("host")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| AppError::new(403, "请求来源不匹配"))?;
+        let expected = format!("{}://{}", if secure { "https" } else { "http" }, host);
+        if origin != expected.as_str() {
+            return Err(AppError::new(403, "请求来源不匹配"));
+        }
+    }
+    Ok(())
+}
+
+async fn body(request: Request) -> Result<Value> {
+    if !request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"))
+    {
+        return Err(AppError::new(415, "请求必须使用 JSON"));
+    }
+    let bytes = to_bytes(request.into_body(), 512 * 1024)
+        .await
+        .map_err(|_| AppError::new(413, "请求内容过大"))?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| AppError::new(400, "JSON 格式不正确"))?;
+    if !value.is_object() {
+        return Err(AppError::new(400, "JSON 格式不正确"));
+    }
+    Ok(value)
+}
+
+fn field(value: &Value, key: &str) -> Result<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| AppError::new(400, format!("缺少有效字段：{key}")))
+}
+
+fn json_response(value: Value) -> Response {
+    Json(value).into_response()
+}
+
+/// SSE 每个连接使用独立有界队列；失去事件时要求重新读取快照，不补发写操作。
+async fn events(state: WebState, session_cookie: String) -> Response {
+    let mut incoming = state.bridge.subscribe();
+    let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        let mut stopping = state.stopping.clone();
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        for value in [
+            json!({"kind":"status","data":state.status().await}),
+            json!({"kind":"resync"}),
+        ] {
+            if *stopping.borrow() || !state.auth.authenticated(&session_cookie).await {
+                return;
+            }
+            if sender
+                .send(Ok(Event::default().data(value.to_string())))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        loop {
+            // 先登记登出通知再检查 Cookie，避免鉴权结束与开始等待之间的丢唤醒窗口。
+            let session_changed = state.session_changed.notified();
+            tokio::pin!(session_changed);
+            session_changed.as_mut().enable();
+            if *stopping.borrow() || !state.auth.authenticated(&session_cookie).await {
+                break;
+            }
+            let value = tokio::select! {
+                _ = sender.closed() => break,
+                _ = stopping.changed() => break,
+                _ = &mut session_changed => continue,
+                _ = heartbeat.tick() => continue,
+                message = incoming.recv() => match message {
+                    Ok(mut event) => {
+                        if event["kind"] == "status" { event["data"] = state.status().await; }
+                        event
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => json!({"kind":"resync"}),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            };
+            // 等待协议事件期间也可能发生登出；进入发送队列前再核对授权。
+            if *stopping.borrow() || !state.auth.authenticated(&session_cookie).await {
+                break;
+            }
+            // 慢客户端不能无限占用内存；关闭流后浏览器会重新建立连接并校准历史。
+            if sender
+                .try_send(Ok(Event::default().data(value.to_string())))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(receiver))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result<Response> {
+    let path = request.uri().path().to_string();
+    let query: Value = Value::Object(
+        url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+            .map(|(key, value)| (key.into_owned(), Value::String(value.into_owned())))
+            .collect(),
+    );
+    let method = request.method().as_str().to_string();
+    if !path.starts_with("/api/") {
+        if method != "GET" && method != "HEAD" {
+            return Err(AppError::new(405, "不支持此请求方法"));
+        }
+        // 编译时嵌入固定三份静态资源，任何 URL 都无法读取运行记录、源码或主机文件。
+        let (bytes, content_type): (&'static [u8], &str) = match path.as_str() {
+            "/" | "/index.html" => (
+                include_bytes!("../public/index.html"),
+                "text/html; charset=utf-8",
+            ),
+            "/app.js" => (
+                include_bytes!("../public/app.js"),
+                "text/javascript; charset=utf-8",
+            ),
+            "/styles.css" => (
+                include_bytes!("../public/styles.css"),
+                "text/css; charset=utf-8",
+            ),
+            _ => return Err(AppError::new(404, "页面不存在")),
+        };
+        let mut response = Response::new(if method == "HEAD" {
+            Body::empty()
+        } else {
+            Body::from(bytes)
+        });
+        response
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_str(content_type).unwrap());
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-cache"));
+        return Ok(response);
+    }
+    verify_origin(request.headers(), state.secure)?;
+    let session_cookie = cookie(request.headers());
+    if path == "/api/session" && method == "GET" {
+        return Ok(json_response(
+            json!({"authenticated":state.auth.authenticated(&session_cookie).await}),
+        ));
+    }
+    if path == "/api/login" && method == "POST" {
+        let value = body(request).await?;
+        let set_cookie = state
+            .auth
+            .login(
+                &peer.ip().to_string(),
+                value["password"].clone(),
+                state.secure,
+            )
+            .await?;
+        let mut response = json_response(json!({"ok":true}));
+        response.headers_mut().insert(
+            "set-cookie",
+            HeaderValue::from_str(&set_cookie)
+                .map_err(|_| AppError::internal("登录会话生成失败"))?,
+        );
+        return Ok(response);
+    }
+    if !state.auth.authenticated(&session_cookie).await {
+        return Err(AppError::new(401, "请先输入访问口令"));
+    }
+    if path == "/api/logout" && method == "POST" {
+        body(request).await?;
+        let value = state.auth.logout(&session_cookie).await;
+        state.session_changed.notify_waiters();
+        let mut response = json_response(json!({"ok":true}));
+        response
+            .headers_mut()
+            .insert("set-cookie", HeaderValue::from_str(&value).unwrap());
+        return Ok(response);
+    }
+    if path == "/api/status" && method == "GET" {
+        return Ok(json_response(state.status().await));
+    }
+    if path == "/api/events" && method == "GET" {
+        return Ok(events(state, session_cookie).await);
+    }
+    if path == "/api/projects" && method == "GET" {
+        return Ok(json_response(state.bridge.projects().await?));
+    }
+    if path == "/api/files" && method == "GET" {
+        // 复用上面的来源与 Cookie 检查；不允许静态文件路由绕过鉴权访问主机目录。
+        // 明确拒绝旧下载参数，避免旧页面或手工构造的 URL 绕过预览类型和文本限额。
+        if query.get("download").is_some() {
+            return Err(AppError::new(400, "附件仅支持预览，不提供下载。"));
+        }
+        let requested_path = field(&query, "path")?;
+        let attachment = state.bridge.attachment(&requested_path).await?;
+        // 文件可能在并发限额中排队；退出登录后不再把排队完成的正文发给旧会话。
+        if !state.auth.authenticated(&session_cookie).await {
+            return Err(AppError::new(401, "登录已失效，请重新输入访问口令。"));
+        }
+        let mut response = Response::new(Body::from(attachment.bytes));
+        response.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static(attachment.content_type),
+        );
+        // handle 统一补充 no-store 与 nosniff，所有附件响应都禁止缓存和 MIME 猜测。
+        return Ok(response);
+    }
+    if path == "/api/threads" && method == "GET" {
+        return Ok(json_response(state.bridge.list(query).await?));
+    }
+    if path == "/api/threads" && method == "POST" {
+        let value = body(request).await?;
+        let operation = field(&value, "operationId")?;
+        // 省略、null 与空字符串都代表明确“不归属项目”，在进入台账前归一为 None。
+        // 三种写法重试同一 operationId 时因此命中同一记录，不会重复创建或误报冲突；
+        // 数字、布尔或对象不能悄悄降级为无项目，非空字符串仍交给 Bridge 校验项目。
+        let project_id = match value.get("projectId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if id.is_empty() => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            _ => return Err(AppError::new(400, "项目编号必须为字符串或 null")),
+        };
+        let payload = json!({"action":"create","projectId":project_id});
+        let bridge = state.bridge.clone();
+        return Ok(json_response(
+            state
+                .operations
+                .execute(&operation, payload, async move {
+                    bridge.create(project_id.as_deref()).await
+                })
+                .await?,
+        ));
+    }
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.len() >= 3 && segments[0] == "api" && segments[1] == "threads" {
+        let id = segments[2].to_string();
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(AppError::new(404, "接口不存在"));
+        }
+        if method == "GET" && segments.len() == 3 {
+            return Ok(json_response(state.bridge.detail(&id).await?));
+        }
+        if method == "GET" && segments.len() == 4 && segments[3] == "turns" {
+            return Ok(json_response(
+                state.bridge.turns(&id, query["cursor"].as_str()).await?,
+            ));
+        }
+        if method == "POST" && segments.len() == 4 && ["send", "interrupt"].contains(&segments[3]) {
+            let value = body(request).await?;
+            let operation = field(&value, "operationId")?;
+            let bridge = state.bridge.clone();
+            if segments[3] == "send" {
+                let text = field(&value, "text")?;
+                let expected_turn = value["expectedTurnId"].as_str().map(str::to_owned);
+                if !value["expectedTurnId"].is_null() && expected_turn.is_none() {
+                    return Err(AppError::new(400, "目标轮次格式无效"));
+                }
+                let target = match value.get("expectedControlTarget") {
+                    None | Some(Value::Null) => "shared".to_string(),
+                    Some(Value::String(target)) => target.clone(),
+                    _ => return Err(AppError::new(400, "会话控制目标格式无效")),
+                };
+                let payload = json!({"action":"send","id":id,"text":text,"expectedTurnId":expected_turn,"expectedControlTarget":target});
+                return Ok(json_response(
+                    state
+                        .operations
+                        .execute(&operation, payload, async move {
+                            bridge
+                                .send(&id, &text, expected_turn.as_deref(), &target)
+                                .await
+                        })
+                        .await?,
+                ));
+            }
+            let turn = field(&value, "turnId")?;
+            let payload = json!({"action":"interrupt","id":id,"turnId":turn});
+            return Ok(json_response(
+                state
+                    .operations
+                    .execute(&operation, payload, async move {
+                        bridge.interrupt(&id, &turn).await
+                    })
+                    .await?,
+            ));
+        }
+    }
+    if segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "requests"
+        && segments[3] == "respond"
+        && method == "POST"
+    {
+        // 审批 ID 由当前 RPC epoch 生成；百分号解码后只作为业务标识，不参与路径访问。
+        let id = percent_decode(segments[2])?;
+        let value = body(request).await?;
+        let operation = field(&value, "operationId")?;
+        let answer = value
+            .get("response")
+            .cloned()
+            .ok_or_else(|| AppError::new(400, "缺少审批响应"))?;
+        let payload = json!({"action":"respond","id":id,"response":answer});
+        let bridge = state.bridge.clone();
+        return Ok(json_response(
+            state
+                .operations
+                .execute(&operation, payload, async move {
+                    bridge.respond(&id, answer).await
+                })
+                .await?,
+        ));
+    }
+    if segments.len() == 3 && segments[0] == "api" && segments[1] == "operations" && method == "GET"
+    {
+        let mut value = state
+            .operations
+            .get(segments[2])
+            .await
+            .ok_or_else(|| AppError::new(404, "操作记录不存在，请核对会话后决定是否重试"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("fingerprint");
+        }
+        return Ok(json_response(value));
+    }
+    Err(AppError::new(404, "接口不存在"))
+}
+
+fn percent_decode(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut result = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| u8::from_str_radix(value, 16).ok())
+                .ok_or_else(|| AppError::new(400, "请求编号格式无效"))?;
+            result.push(hex);
+            index += 3;
+        } else {
+            result.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(result).map_err(|_| AppError::new(400, "请求编号格式无效"))
+}
+
+async fn handle(
+    State(state): State<WebState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    let mut response = match dispatch(state, peer, request).await {
+        Ok(value) => value,
+        Err(error) => error.into_response(),
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    // Radix 浮层定位、滚动锁定和 ScrollArea 会写入动态样式，自托管字体内嵌为 data URI。
+    // 仅允许内联样式；脚本与接口继续限于本机来源，Markdown 不接收原始 HTML。
+    headers.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; img-src 'self' data: blob: http: https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    if !headers.contains_key("cache-control") {
+        headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// 启动附加网关。停止信号只断开本客户端，绝不结束桌面及其后端。
+pub async fn run(
+    config: Config,
+    attached: AttachedConnection,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tls = if let Some((certificate, key)) = &config.tls {
+        Some(
+            axum_server::tls_rustls::RustlsConfig::from_pem_file(certificate, key)
+                .await
+                .map_err(|_| AppError::internal("无法读取 HTTPS 证书或私钥，请检查 PEM 文件。"))?,
+        )
+    } else {
+        None
+    };
+    let (auth, password) = Auth::open_with_password(&config.runtime, config.password).await?;
+    // 地址也在创建连接和后台任务前检查，配置错误不会留下轮询或关闭等待任务。
+    let address = login_address(&config.host, config.port, tls.is_some(), &password)?;
+    drop(password);
+    let operations = OperationStore::open(config.runtime.join("operations.json")).await?;
+    let rpc = Rpc::new(attached.url.clone(), attached.token.clone());
+    let bridge = Bridge::new(rpc.clone());
+    if let Err(error) = rpc.connect().await {
+        rpc.close();
+        return Err(error);
+    }
+    let (stopping_tx, stopping_rx) = watch::channel(false);
+    let state = WebState {
+        auth,
+        bridge: bridge.clone(),
+        operations,
+        secure: tls.is_some(),
+        host_name: hostname::get()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        session_changed: Arc::new(Notify::new()),
+        stopping: stopping_rx.clone(),
+    };
+    let app = Router::new().fallback(any(handle)).with_state(state);
+    let handle = axum_server::Handle::new();
+    let shutdown_handle = handle.clone();
+    let shutdown_rpc = rpc.clone();
+    let shutdown_task = tokio::spawn(async move {
+        shutdown.await;
+        let _ = stopping_tx.send(true);
+        shutdown_rpc.close();
+        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(3)));
+    });
+    let polling = tokio::spawn(async move {
+        let mut stopping = stopping_rx;
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                _ = stopping.changed() => break,
+                _ = interval.tick() => { let _ = bridge.sync_loaded().await; }
+            }
+        }
+    });
+    println!("\n  ✨ Codex Remote · 已就绪，开工吧！\n");
+    println!("  🌐 点击下面的链接，直接进入工作台：\n     {address}\n");
+    println!("  💡 保持这个窗口开启，就能随时远程操作。");
+    println!("     按 Ctrl+C 结束网页服务，桌面任务会继续运行。\n");
+    if config.open_browser {
+        open_browser(&address);
+    }
+    // 启动链接只用于终端与打开浏览器，长期运行的鉴权状态不持有该明文链接。
+    drop(address);
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let result = if let Some(tls) = tls {
+        axum_server::from_tcp_rustls(listener, tls)
+            .handle(handle)
+            .serve(service)
+            .await
+    } else {
+        axum_server::from_tcp(listener)
+            .handle(handle)
+            .serve(service)
+            .await
+    };
+    rpc.close();
+    polling.abort();
+    shutdown_task.abort();
+    result.map_err(|_| AppError::internal("网页服务已停止：监听或连接处理失败。"))
+}
+
+/// 自动登录口令放入 URL 片段，浏览器不会把它随静态页面请求发送给服务器。
+/// 表单编码必须与浏览器 URLSearchParams 对称，保证中文、空格和 & + # 等字符不被改写。
+fn login_address(host: &str, port: u16, secure: bool, password: &str) -> Result<String> {
+    let host = match host {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        other => other,
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let address = format!(
+        "{}://{}:{}",
+        if secure { "https" } else { "http" },
+        host,
+        port
+    );
+    let mut address = url::Url::parse(&address)
+        .map_err(|_| AppError::new(400, "网页地址格式不正确，请检查 --host 和 --port。"))?;
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", password)
+        .finish();
+    address.set_fragment(Some(&fragment));
+    Ok(address.into())
+}
+
+fn open_browser(address: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        // 通过系统 URL 关联打开默认浏览器，目标始终是上方生成的 HTTP(S) 链接。
+        // 不启动 explorer.exe，也不传目录或 shell 命令，避免资源管理器解释失败后弹出文件夹。
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = address.encode_utf16().chain(Some(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            eprintln!("请手动打开网页：{address}");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("请手动打开网页：{address}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn login_link_round_trips_special_passwords_without_query_secrets() {
+        let password = "青春出发 密码&+?#%= /2026";
+        for (host, secure, expected_host) in [
+            ("0.0.0.0", false, "127.0.0.1"),
+            ("::", true, "[::1]"),
+            ("192.168.1.10", false, "192.168.1.10"),
+        ] {
+            let address = login_address(host, 3210, secure, password).unwrap();
+            let parsed = url::Url::parse(&address).unwrap();
+            assert_eq!(parsed.host_str(), Some(expected_host));
+            assert_eq!(parsed.scheme(), if secure { "https" } else { "http" });
+            assert_eq!(parsed.port(), Some(3210));
+            assert!(parsed.query().is_none());
+            let pairs: Vec<_> =
+                url::form_urlencoded::parse(parsed.fragment().unwrap().as_bytes()).collect();
+            assert_eq!(pairs, vec![("token".into(), password.into())]);
+        }
+    }
+
+    #[test]
+    fn origin_requires_matching_scheme_and_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:3210".parse().unwrap());
+        headers.insert("origin", "http://127.0.0.1:3210".parse().unwrap());
+        assert!(verify_origin(&headers, false).is_ok());
+        assert_eq!(verify_origin(&headers, true).unwrap_err().status, 403);
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert_eq!(verify_origin(&headers, false).unwrap_err().status, 403);
+    }
+    #[test]
+    fn approval_identifier_decoding_is_literal_and_checked() {
+        assert_eq!(percent_decode("3%3Arequest-1").unwrap(), "3:request-1");
+        assert_eq!(percent_decode("a+b").unwrap(), "a+b");
+        assert!(percent_decode("%FF").is_err());
+        assert!(percent_decode("%1").is_err());
+    }
+}

@@ -1,0 +1,4 @@
+# 主机端由 Rust 源码编译，网页为内嵌静态资源；源码统一使用文本换行。
+* text=auto
+*.rs text eol=lf
+*.md text eol=lf
