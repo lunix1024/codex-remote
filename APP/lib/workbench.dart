@@ -1,0 +1,759 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'api.dart';
+
+String statusLabel(dynamic value) {
+  final type = value is Map ? value['type'] : value;
+  return const {
+        'idle': '就绪',
+        'active': '执行中',
+        'inProgress': '执行中',
+        'completed': '已完成',
+        'interrupted': '已停止',
+        'failed': '失败',
+        'systemError': '执行异常',
+        'notLoaded': '历史会话',
+      }[type] ??
+      '状态待确认';
+}
+
+/// 原生界面的唯一业务状态源：读请求使用世代号隔离，写请求使用持久化操作编号去重。
+/// 登录凭据只在 RemoteApi 内存里保存；本地仅记录主机地址、草稿和待确认操作。
+class Workbench extends ChangeNotifier {
+  Workbench(this.prefs) {
+    address = prefs.getString('server') ?? '';
+  }
+  final SharedPreferences prefs;
+  RemoteApi? api;
+  String address = '', error = '', notice = '', detailError = '';
+  bool ready = false,
+      loginBusy = false,
+      streamConnected = false,
+      foreground = true;
+  bool loadingThreads = false, loadingDetail = false, loadingOlder = false;
+  Json status = {};
+  List<Json> projects = [],
+      threads = [],
+      turns = [],
+      requests = [],
+      operations = [];
+  Json? selected;
+  String projectId = '', search = '', draft = '';
+  bool archived = false;
+  String? threadCursor, turnCursor;
+  int _session = 0, _list = 0, _detail = 0, _stream = 0;
+  int _liveRevision = 0;
+  int _olderRequest = 0;
+  bool _disposed = false, _detailQueued = false;
+  Timer? _searchTimer, _detailTimer, _listTimer, _reconnect;
+  final Set<String> _writing = {}, _querying = {};
+  String get _scope => 'host:${api?.base.toString() ?? address}:';
+  String get _draftKey => '${_scope}draft:${selected?['id']}';
+  bool get connected =>
+      ready && foreground && streamConnected && status['connected'] == true;
+  bool get active => selected?['activeTurnId'] != null;
+  bool capable(String name) =>
+      selected?['managed'] == true &&
+      selected?['controlTarget'] == 'shared' &&
+      object(selected?['capabilities'])[name] == true;
+  Json? pending(String id) =>
+      operations.where((op) => op['threadId'] == id).firstOrNull;
+  bool get canWrite =>
+      connected &&
+      !loadingDetail &&
+      detailError.isEmpty &&
+      selected != null &&
+      pending(selected!['id']) == null;
+  bool get canSend =>
+      canWrite &&
+      capable('send') &&
+      (!active || capable('steer')) &&
+      draft.trim().isNotEmpty;
+  void emit() {
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> login(String input, String password) async {
+    if (loginBusy) return;
+    loginBusy = true;
+    error = '';
+    emit();
+    final generation = ++_session;
+    try {
+      final base = serverAddress(input);
+      api?.close();
+      final client = RemoteApi(base);
+      api = client;
+      client.onUnauthorized = () {
+        if (identical(api, client)) _expire();
+      };
+      address = base.toString();
+      await client.json('/api/login', body: {'password': password});
+      if (generation != _session) return;
+      await prefs.setString('server', address);
+      operations = objects(
+        jsonDecode(prefs.getString('${_scope}operations') ?? '[]'),
+      );
+      ready = true;
+      notice = '';
+      status = {};
+      selected = null;
+      turns = [];
+      requests = [];
+      projectId = '';
+      search = '';
+      archived = false;
+      await refreshAll();
+      if (generation != _session) return;
+      _openEvents();
+    } catch (e) {
+      if (generation == _session) {
+        error = e is ApiException ? e.message : '连接失败，请检查主机地址、网络和访问口令。';
+        ready = false;
+      }
+    } finally {
+      if (generation == _session) {
+        loginBusy = false;
+        emit();
+      }
+    }
+  }
+
+  void _expire() {
+    _olderRequest++;
+    _session++;
+    _list++;
+    _detail++;
+    _stopEvents();
+    _detailTimer?.cancel();
+    _listTimer?.cancel();
+    _searchTimer?.cancel();
+    ready = false;
+    streamConnected = false;
+    loginBusy = false;
+    loadingDetail = false;
+    loadingThreads = false;
+    selected = null;
+    threads = [];
+    turns = [];
+    requests = [];
+    projects = [];
+    draft = '';
+    error = '登录已过期，请重新输入主机访问口令。';
+    emit();
+  }
+
+  Future<void> logout() async {
+    // 服务端确认退出后才清除界面，离线失败时保留当前连接信息便于重试。
+    await guard(() async {
+      await api!.json('/api/logout', body: {});
+      _expire();
+      error = '';
+      api?.close();
+    });
+  }
+
+  Future<void> guard(Future<void> Function() action) async {
+    final session = _session;
+    try {
+      await action();
+    } catch (e) {
+      if (session == _session) {
+        notice = e is ApiException ? e.message : '网络请求未完成，请检查主机连接后重试。';
+        emit();
+      }
+    }
+  }
+
+  Future<void> refreshAll() async {
+    if (!ready) return;
+    final generation = _session;
+    await Future.wait([
+      guard(() async {
+        final result = await api!.json('/api/status');
+        if (generation == _session) {
+          status = result;
+          emit();
+        }
+      }),
+      guard(() async {
+        final result = await api!.json('/api/projects');
+        if (generation == _session) {
+          projects = objects(result['data']);
+          emit();
+        }
+      }),
+      loadThreads(),
+    ]);
+  }
+
+  void filter({String? project, String? query, bool? archive}) {
+    if (project != null) projectId = project;
+    if (query != null) search = query;
+    if (archive != null) archived = archive;
+    _list++;
+    threadCursor = null;
+    _searchTimer?.cancel();
+    _searchTimer = Timer(
+      Duration(milliseconds: query != null ? 350 : 0),
+      () => unawaited(loadThreads()),
+    );
+    emit();
+  }
+
+  Future<void> loadThreads({bool more = false}) async {
+    if (!ready || (more && (loadingThreads || threadCursor == null))) return;
+    final generation = ++_list, session = _session;
+    loadingThreads = true;
+    emit();
+    final params = <String, String>{
+      if (projectId.isNotEmpty) 'projectId': projectId,
+      if (search.trim().isNotEmpty) 'search': search.trim(),
+      if (archived) 'archived': 'true',
+      if (more) 'cursor': threadCursor!,
+    };
+    await guard(() async {
+      try {
+        final result = await api!.json(
+          '/api/threads?${Uri(queryParameters: params).query}',
+        );
+        if (generation != _list || session != _session) return;
+        threads = _merge([if (more) ...threads, ...objects(result['data'])]);
+        threadCursor = result['nextCursor'];
+      } finally {
+        if (generation == _list && session == _session) {
+          loadingThreads = false;
+          emit();
+        }
+      }
+    });
+  }
+
+  Future<void> select(String id) async {
+    _olderRequest++;
+    _detail++;
+    loadingDetail = false;
+    _detailQueued = false;
+    loadingOlder = false;
+    selected = {...?threads.where((t) => t['id'] == id).firstOrNull, 'id': id};
+    draft = prefs.getString(_draftKey) ?? '';
+    turns = [];
+    requests = [];
+    turnCursor = null;
+    detailError = '';
+    notice = '';
+    emit();
+    await refreshDetail();
+  }
+
+  Future<void> refreshDetail() async {
+    if (!ready || selected == null) return;
+    if (loadingDetail) {
+      _detailQueued = true;
+      return;
+    }
+    final id = selected!['id'], session = _session, generation = ++_detail;
+    final revision = _liveRevision;
+    loadingDetail = true;
+    emit();
+    try {
+      final result = await api!.json('/api/threads/${Uri.encodeComponent(id)}');
+      if (session != _session || generation != _detail) return;
+      // HTTP 快照发出后若收到增量，不能用较旧的快照抹掉刚显示的流式文字。
+      if (revision == _liveRevision || turns.isEmpty) {
+        selected = {...selected!, ...object(result['thread'])};
+        turns = objects(result['turns']);
+      } else {
+        // 首次打开会话时也可能已经收到新文字；补齐历史轮次，同时保留本地较新的项目输出。
+        final snapshot = objects(result['turns']);
+        turns = _merge([
+          ...snapshot,
+          for (final live in turns)
+            {
+              ...live,
+              'items': _merge([
+                ...objects(
+                  snapshot
+                      .where((turn) => turn['id'] == live['id'])
+                      .firstOrNull?['items'],
+                ),
+                ...objects(live['items']),
+              ]),
+            },
+        ]);
+        selected = {
+          ...selected!,
+          ...object(result['thread']),
+          'activeTurnId': selected!['activeTurnId'],
+          'status': selected!['status'],
+        };
+      }
+      requests = objects(result['requests']);
+      turnCursor = result['nextCursor'];
+      detailError = '';
+    } catch (e) {
+      if (session == _session && generation == _detail) {
+        detailError = '读取会话失败，请刷新后重试。';
+      }
+    } finally {
+      if (session == _session && generation == _detail) {
+        loadingDetail = false;
+        emit();
+        if (_detailQueued) {
+          _detailQueued = false;
+          _scheduleDetail();
+        }
+      }
+    }
+  }
+
+  Future<void> older() async {
+    if (turnCursor == null ||
+        loadingOlder ||
+        loadingDetail ||
+        selected == null) {
+      return;
+    }
+    final id = selected!['id'], generation = _detail;
+    final request = ++_olderRequest;
+    loadingOlder = true;
+    emit();
+    await guard(() async {
+      try {
+        final result = await api!.json(
+          '/api/threads/$id/turns?${Uri(queryParameters: {'cursor': turnCursor!}).query}',
+        );
+        if (generation != _detail || selected?['id'] != id) return;
+        turns = _merge([...objects(result['data']), ...turns]);
+        turnCursor = result['nextCursor'];
+      } finally {
+        // 同步快照会使分页结果过期，但不能让“正在读取”标记永远停留在界面上。
+        if (request == _olderRequest) {
+          loadingOlder = false;
+          emit();
+        }
+      }
+    });
+  }
+
+  void setDraft(String value) {
+    draft = value;
+    unawaited(prefs.setString(_draftKey, value));
+    emit();
+  }
+
+  Future<void> _saveOperations() async {
+    await prefs.setString('${_scope}operations', jsonEncode(operations));
+    emit();
+  }
+
+  String _id() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
+  /// 发出 POST 前先落盘；结果未知时保留操作编号，恢复网络与重新打开 App 均不会自动重发。
+  Future<Json?> _write(String path, Json body, Json op) async {
+    if (pending(op['threadId']) != null) return null;
+    final generation = _session, client = api!;
+    operations = [...operations, op];
+    _writing.add(op['id']);
+    emit();
+    try {
+      await _saveOperations();
+      if (generation != _session) return null;
+      final result = await client.json(
+        path,
+        body: {...body, 'operationId': op['id']},
+      );
+      if (generation != _session) return null;
+      if (['unknown', 'pending'].contains(result['status'])) {
+        notice = '操作结果待确认，请查询结果后继续。';
+        return null;
+      }
+      operations.removeWhere((item) => item['id'] == op['id']);
+      await _saveOperations();
+      return result;
+    } catch (e) {
+      if (generation != _session) return null;
+      if (e is ApiException &&
+          e.status != null &&
+          e.status! >= 400 &&
+          e.status! < 500 &&
+          !['operation_unknown', 'RESULT_UNKNOWN'].contains(e.code)) {
+        operations.removeWhere((item) => item['id'] == op['id']);
+        await _saveOperations();
+        notice = e.message;
+      } else {
+        notice = '操作结果待确认，草稿已保留。请查询结果，避免重复执行。';
+      }
+      return null;
+    } finally {
+      _writing.remove(op['id']);
+      if (generation == _session) emit();
+    }
+  }
+
+  void _finishDraft(Json op) {
+    final key = '${_scope}draft:${op['threadId']}';
+    if (prefs.getString(key)?.trim() == op['text']) {
+      unawaited(prefs.remove(key));
+    }
+    if (selected?['id'] == op['threadId'] && draft.trim() == op['text']) {
+      draft = '';
+    }
+  }
+
+  Future<void> send() async {
+    if (!canSend) return;
+    final thread = selected!, generation = _session;
+    final op = {
+      'id': _id(),
+      'threadId': thread['id'],
+      'kind': 'send',
+      'text': draft.trim(),
+    };
+    final result = await _write('/api/threads/${thread['id']}/send', {
+      'text': op['text'],
+      'expectedControlTarget': thread['controlTarget'],
+      'expectedTurnId': thread['activeTurnId'],
+    }, op);
+    if (result == null || generation != _session) return;
+    _finishDraft(op);
+    // POST 回执可能先于 turn/started 到达；立即带入轮次，下一条指令才能正确追加。
+    if (selected?['id'] == thread['id'] && result['turnId'] != null) {
+      selected = {
+        ...selected!,
+        'activeTurnId': result['turnId'],
+        'status': 'active',
+      };
+    }
+    notice = '';
+    _scheduleDetail();
+    _scheduleList();
+    emit();
+  }
+
+  Future<void> stop() async {
+    if (!canWrite || !active || !capable('interrupt')) return;
+    final thread = selected!;
+    await _write(
+      '/api/threads/${thread['id']}/interrupt',
+      {'turnId': thread['activeTurnId']},
+      {'id': _id(), 'threadId': thread['id'], 'kind': 'interrupt'},
+    );
+    _scheduleDetail();
+  }
+
+  Future<void> create(String project) async {
+    if (!connected || pending('__new__') != null) return;
+    if (project.isNotEmpty && !projects.any((p) => p['id'] == project)) {
+      notice = '所选项目已不可用，请重新选择。';
+      emit();
+      return;
+    }
+    final generation = _session;
+    final result = await _write(
+      '/api/threads',
+      {if (project.isNotEmpty) 'projectId': project},
+      {'id': _id(), 'threadId': '__new__', 'kind': 'create'},
+    );
+    if (result != null && generation == _session) {
+      await _created(object(result['thread']));
+    }
+  }
+
+  Future<void> _created(Json thread) async {
+    if (thread['id'] == null) return;
+    projectId = thread['projectId'] ?? '';
+    search = '';
+    archived = false;
+    _searchTimer?.cancel();
+    await loadThreads();
+    if (ready) await select(thread['id']);
+  }
+
+  bool requestEnabled(Json request) =>
+      canWrite &&
+      capable('approvals') &&
+      request['threadId'] == selected?['id'] &&
+      ![
+        'submitting',
+        'responding',
+        'resolved',
+        'unknown',
+      ].contains(request['status']);
+  Future<void> respond(Json stale, Json response) async {
+    final current = requests
+        .where((r) => r['id'].toString() == stale['id'].toString())
+        .firstOrNull;
+    if (current == null || !requestEnabled(current)) return;
+    final generation = _session;
+    current['status'] = 'submitting';
+    emit();
+    final result = await _write(
+      '/api/requests/${Uri.encodeComponent(current['id'].toString())}/respond',
+      {'response': response},
+      {'id': _id(), 'threadId': current['threadId'], 'kind': 'response'},
+    );
+    if (generation != _session) return;
+    // HTTP 已接受后也要等待请求快照校准，避免审批卡片在确认窗口内再次变为可点击。
+    current['status'] = result != null
+        ? 'responding'
+        : pending(current['threadId']) != null
+        ? 'unknown'
+        : 'pending';
+    _scheduleDetail();
+    emit();
+  }
+
+  Future<void> query(Json op) async {
+    if (_writing.contains(op['id']) || !_querying.add(op['id'])) return;
+    final generation = _session;
+    await guard(() async {
+      try {
+        final result = await api!.json('/api/operations/${op['id']}');
+        if (generation != _session) return;
+        if ([
+          'accepted',
+          'completed',
+          'succeeded',
+          'success',
+          'failed',
+          'rejected',
+        ].contains(result['status'])) {
+          operations.removeWhere((item) => item['id'] == op['id']);
+          await _saveOperations();
+          final success = !['failed', 'rejected'].contains(result['status']);
+          notice = success
+              ? '已确认：操作已被接受。'
+              : '操作未成功：${readable(result['error'])}';
+          if (success && op['kind'] == 'send') _finishDraft(op);
+          if (success && op['kind'] == 'create') {
+            await _created(object(object(result['result'])['thread']));
+          } else {
+            await refreshDetail();
+          }
+        } else {
+          notice = '结果仍待确认。请核对历史后决定是否解除等待。';
+        }
+      } on ApiException catch (e) {
+        if (generation == _session) {
+          notice = e.status == 404 ? '操作记录不存在，请核对会话历史后再解除等待。' : e.message;
+        }
+      } finally {
+        _querying.remove(op['id']);
+        emit();
+      }
+    });
+  }
+
+  Future<void> release(Json op) async {
+    if (_writing.contains(op['id'])) return;
+    operations.removeWhere((item) => item['id'] == op['id']);
+    await _saveOperations();
+    notice = '已解除等待，请根据实际历史决定下一步。';
+    emit();
+  }
+
+  bool isWriting(Json op) => _writing.contains(op['id']);
+  void dismissNotice() {
+    notice = '';
+    emit();
+  }
+
+  void _scheduleDetail() {
+    // 节流而非防抖：持续的输出也会定期读取，避免一直等到流式回复结束。
+    if (_detailTimer?.isActive == true) return;
+    _detailTimer = Timer(
+      const Duration(milliseconds: 500),
+      () => unawaited(refreshDetail()),
+    );
+  }
+
+  void _scheduleList() {
+    if (_listTimer?.isActive == true) return;
+    _listTimer = Timer(
+      const Duration(milliseconds: 800),
+      () => unawaited(loadThreads()),
+    );
+  }
+
+  void _stopEvents() {
+    _stream++;
+    _reconnect?.cancel();
+    api?.closeEvents();
+    streamConnected = false;
+  }
+
+  void setForeground(bool value) {
+    foreground = value;
+    if (!value) {
+      _stopEvents();
+    } else if (ready) {
+      unawaited(refreshAll());
+      unawaited(refreshDetail());
+      _openEvents();
+    }
+    emit();
+  }
+
+  void _openEvents() {
+    _stopEvents();
+    if (!ready || !foreground) return;
+    final generation = _stream, client = api!;
+    unawaited(() async {
+      try {
+        await for (final event in client.events()) {
+          if (generation != _stream || !ready) return;
+          streamConnected = true;
+          final kind = event['kind'];
+          if (kind == 'status') status = object(event['data']);
+          if (kind == 'resync') {
+            _scheduleDetail();
+            _scheduleList();
+          }
+          if (kind == 'request' || kind == 'request-resolved') {
+            _scheduleDetail();
+          }
+          if (kind == 'protocol') {
+            _protocol(
+              event['method']?.toString() ?? '',
+              object(event['params']),
+            );
+            if (event['method'].toString().startsWith('thread/') ||
+                event['method'] == 'turn/completed') {
+              _scheduleList();
+            }
+          }
+          emit();
+        }
+      } catch (_) {
+        /* 只重连只读事件流，所有写操作必须由用户主动发起。 */
+      } finally {
+        if (generation == _stream && ready && foreground) {
+          streamConnected = false;
+          emit();
+          _reconnect = Timer(const Duration(seconds: 3), _openEvents);
+        }
+      }
+    }());
+  }
+
+  List<Json> _merge(List<Json> values) =>
+      {for (final value in values) value['id']: value}.values.toList();
+
+  /// 流式文字直接在本地合并，完整轮次结束再用 HTTP 快照校准，减少主机 RPC 负担。
+  void _protocol(String method, Json params) {
+    final threadId = params['threadId'] ?? object(params['thread'])['id'];
+    if (selected == null || selected!['id'] != threadId) return;
+    if (method == 'thread/name/updated') {
+      _scheduleDetail();
+      return;
+    }
+    if (method == 'thread/status/changed') {
+      selected = {...selected!, 'status': params['status']};
+      _liveRevision++;
+      return;
+    }
+    if (method == 'turn/started' || method == 'turn/completed') {
+      final turn = object(params['turn']);
+      final id = turn['id'] ?? params['turnId'];
+      if (id == null) return;
+      final previous =
+          turns.where((t) => t['id'] == id).firstOrNull ??
+          <String, dynamic>{'id': id, 'items': []};
+      turns = _merge([
+        ...turns,
+        {
+          ...previous,
+          ...turn,
+          'id': id,
+          'items': _merge([
+            ...objects(previous['items']),
+            ...objects(turn['items']),
+          ]),
+        },
+      ]);
+      // 旧轮次的延迟完成事件不能清掉刚开始的新轮次。
+      if (method == 'turn/started' || selected!['activeTurnId'] == id) {
+        selected = {
+          ...selected!,
+          'activeTurnId': method == 'turn/started' ? id : null,
+          'status': method == 'turn/started'
+              ? 'active'
+              : turn['status'] == 'failed'
+              ? 'systemError'
+              : 'idle',
+        };
+      }
+      _liveRevision++;
+      if (method == 'turn/completed') _scheduleDetail();
+      return;
+    }
+    final turnId = params['turnId'] ?? selected!['activeTurnId'];
+    if (turnId == null) return;
+    final turn =
+        turns.where((t) => t['id'] == turnId).firstOrNull ??
+        <String, dynamic>{'id': turnId, 'items': [], 'status': 'inProgress'};
+    final items = objects(turn['items']);
+    Json? incoming;
+    if (method == 'item/started' || method == 'item/completed') {
+      incoming = object(params['item']);
+    } else if (method == 'item/agentMessage/delta' ||
+        method == 'item/commandExecution/outputDelta') {
+      final id = params['itemId'];
+      if (id == null) return;
+      final agent = method == 'item/agentMessage/delta';
+      final item =
+          items.where((i) => i['id'] == id).firstOrNull ??
+          {
+            'id': id,
+            'type': agent ? 'agentMessage' : 'commandExecution',
+            'status': 'inProgress',
+          };
+      final field = agent ? 'text' : 'aggregatedOutput';
+      final text = '${item[field] ?? ''}${params['delta'] ?? ''}';
+      incoming = {
+        ...item,
+        field: text.length > 1000000
+            ? text.substring(text.length - 1000000)
+            : text,
+      };
+    }
+    if (incoming == null || incoming['id'] == null) return;
+    final previous =
+        items.where((i) => i['id'] == incoming!['id']).firstOrNull ?? {};
+    turns = _merge([
+      ...turns,
+      {
+        ...turn,
+        'items': _merge([
+          ...items,
+          {...previous, ...incoming},
+        ]),
+      },
+    ]);
+    _liveRevision++;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _session++;
+    _stopEvents();
+    _searchTimer?.cancel();
+    _detailTimer?.cancel();
+    _listTimer?.cancel();
+    api?.close();
+    super.dispose();
+  }
+}

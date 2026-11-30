@@ -1,0 +1,145 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:codex_remote/main.dart';
+import 'package:codex_remote/workbench.dart';
+
+void main() {
+  testWidgets('手机登录、会话、键盘和审批布局无溢出', (tester) async {
+    // Flutter 测试默认使用方框字体；本机存在中文系统字体时加载它，仅用于人工看图。
+    // 其他平台没有这些文件也可照常执行布局断言，不给应用打包系统字体。
+    await tester.runAsync(() async {
+      final chinese = File('C:/Windows/Fonts/msyh.ttc');
+      if (await chinese.exists()) {
+        final data = ByteData.sublistView(await chinese.readAsBytes());
+        for (final family in ['Roboto', 'monospace']) {
+          await (FontLoader(family)..addFont(Future.value(data))).load();
+        }
+      }
+      final flutterRoot = Platform.environment['FLUTTER_ROOT'];
+      if (flutterRoot != null) {
+        final icons = File(
+          '$flutterRoot/bin/cache/artifacts/material_fonts/materialicons-regular.otf',
+        );
+        if (await icons.exists()) {
+          await (FontLoader('MaterialIcons')..addFont(
+                Future.value(ByteData.sublistView(await icons.readAsBytes())),
+              ))
+              .load();
+        }
+      }
+    });
+    SharedPreferences.setMockInitialValues({});
+    final w = Workbench(await SharedPreferences.getInstance());
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final boundary = GlobalKey();
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: RemoteApp(workbench: w),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('连接主机'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    // 将真实 Flutter 渲染结果输出到忽略目录，便于人工检查手机排版。
+    Future<void> capture(String name) async {
+      await tester.runAsync(() async {
+        final image =
+            await (boundary.currentContext!.findRenderObject()
+                    as RenderRepaintBoundary)
+                .toImage();
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        final file = File('build/verification/$name.png');
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(bytes!.buffer.asUint8List());
+        image.dispose();
+      });
+    }
+
+    await capture('login');
+    w.ready = true;
+    w.streamConnected = true;
+    w.status = {'connected': true};
+    w.selected = {
+      'id': 'thread-a',
+      'title': '安卓客户端开发',
+      'cwd': r'D:\work\repo',
+      'managed': true,
+      'controlTarget': 'shared',
+      'capabilities': {'send': true, 'approvals': true},
+    };
+    w.turns = [
+      {
+        'id': 'turn',
+        'items': [
+          {
+            'id': 'u',
+            'type': 'userMessage',
+            'content': [
+              {'type': 'text', 'text': '帮我查看当前项目的运行状态。'},
+            ],
+          },
+          {
+            'id': 'cmd',
+            'type': 'commandExecution',
+            'command': 'git status',
+            'status': 'completed',
+            'exitCode': 0,
+            'aggregatedOutput': '工作区干净',
+          },
+          {
+            'id': 'a',
+            'type': 'agentMessage',
+            'text':
+                '项目已就绪。\n\n- 会话正常\n- 可以继续开发\n\n```dart\nprint("你好，安卓");\n```',
+          },
+        ],
+      },
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(find.text('Codex'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await capture('conversation');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    addTearDown(tester.view.resetViewInsets);
+    w.requests = [
+      {
+        'id': 'r',
+        'threadId': 'thread-a',
+        'method': 'item/tool/requestUserInput',
+        'params': {
+          'questions': [
+            {
+              'id': 'q',
+              'question': '使用哪种方案？',
+              'isOther': true,
+              'options': [
+                {'label': 'Flutter', 'description': '跨平台客户端'},
+                {'label': '原生安卓'},
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(find.text('需要你的回答'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    // 再覆盖小屏安卓手机：键盘占用一半屏幕时，审批区和输入框仍不能溢出。
+    tester.view.physicalSize = const Size(360, 640);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+}

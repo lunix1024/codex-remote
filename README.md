@@ -4,7 +4,7 @@
 
 这是一个非官方的个人工具，与 OpenAI 无隶属关系。当前仅支持 Windows 主机，依赖 Codex App 的实验性 app-server 能力；桌面更新后可能需要适配，已验证范围见[验收记录](docs/首版验收记录.md)。
 
-主机端使用 Rust，网页由 React + TypeScript 构建并内嵌到 EXE。日常运行无需安装 Node.js 或独立 Codex CLI，手机端只需浏览器。
+主机端使用 Rust，网页由 React + TypeScript 构建并内嵌到 EXE。日常运行无需安装 Node.js 或独立 Codex CLI。手机可使用浏览器，也可安装 [APP 安卓客户端](APP/README.md)，直接连接同一个主机服务。
 
 ## 功能
 
@@ -143,6 +143,7 @@ copy /Y target\release\remote-codex.exe remote-codex.exe
 | --- | --- |
 | `src/` | Rust 启动入口、桌面适配、网页网关及鉴权等逻辑 |
 | `web/` | React + TypeScript 前端源码、组件与测试 |
+| `APP/` | Flutter 安卓客户端、构建说明与协议测试 |
 | `public/` | 前端构建产物，供 Rust 内嵌，不应直接手改 |
 | `tests/` | HTTP 等集成测试 |
 | `examples/` | 共享后端和桌面连接验证程序 |

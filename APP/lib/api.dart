@@ -1,0 +1,194 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+typedef Json = Map<String, dynamic>;
+
+/// 将协议中的扩展字段留给具体界面处理，公共入口只接受 JSON 对象。
+Json object(dynamic value) =>
+    value is Map ? Map<String, dynamic>.from(value) : {};
+List<Json> objects(dynamic value) =>
+    value is List ? value.map(object).toList() : [];
+String readable(dynamic value) => value == null
+    ? ''
+    : value is String
+    ? value
+    : const JsonEncoder.withIndent('  ').convert(value);
+
+class ApiException implements Exception {
+  ApiException(this.message, [this.status, this.code]);
+  final String message;
+  final int? status;
+  final String? code;
+  @override
+  String toString() => message;
+}
+
+/// 只接收服务根地址；粘贴网页登录链接时剥离 token，防止口令进入持久化设置。
+Uri serverAddress(String input) {
+  final uri = Uri.tryParse(input.trim());
+  if (uri == null ||
+      !['http', 'https'].contains(uri.scheme) ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    throw ApiException('请输入完整的 HTTP 或 HTTPS 主机地址。');
+  }
+  if (uri.path.isNotEmpty && uri.path != '/' && uri.path != '/index.html') {
+    throw ApiException('请输入服务根地址，例如 http://192.168.1.100:3210');
+  }
+  return Uri(
+    scheme: uri.scheme,
+    host: uri.host,
+    port: uri.hasPort ? uri.port : null,
+    path: '/',
+  );
+}
+
+/// Cookie 仅保存在当前进程内存中。地址切换会创建新实例，不向另一台主机泄露登录态。
+/// 普通请求与 SSE 使用独立连接池，避免长连接占用普通接口的连接名额。
+class RemoteApi {
+  RemoteApi(this.base);
+  final Uri base;
+  final HttpClient _http = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15);
+  HttpClient? _events;
+  final Map<String, Cookie> _cookies = {};
+  void Function()? onUnauthorized;
+
+  Future<HttpClientResponse> _open(
+    HttpClient client,
+    String path, {
+    Json? body,
+  }) async {
+    final request = await client.openUrl(
+      body == null ? 'GET' : 'POST',
+      base.resolve(path),
+    );
+    // 不跟随重定向，避免网关把登录口令或带 Cookie 的请求转发到其他来源。
+    request.followRedirects = false;
+    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    request.cookies.addAll(_cookies.values);
+    if (body != null) {
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode(body));
+    }
+    final response = await request.close();
+    for (final cookie in response.cookies) {
+      if (cookie.maxAge == 0) {
+        _cookies.remove(cookie.name);
+      } else {
+        _cookies[cookie.name] = cookie;
+      }
+    }
+    return response;
+  }
+
+  Future<Json> json(String path, {Json? body}) async {
+    // 超时不会重试 POST；调用方通过 operationId 查询是否已经执行。
+    return (() async {
+      final response = await _open(_http, path, body: body);
+      final text = await utf8.decoder.bind(response).join();
+      Json result = {};
+      try {
+        result = object(jsonDecode(text));
+      } on FormatException {
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          throw ApiException('主机响应格式无法识别，请检查服务地址。');
+        }
+        /* 网关可能返回 HTML 错误。 */
+      }
+      _check(response.statusCode, result, path);
+      return result;
+    })().timeout(Duration(seconds: body == null ? 25 : 60));
+  }
+
+  void _check(int status, Json data, String path) {
+    if (status >= 200 && status < 300) return;
+    if (status == 401 && path != '/api/login') onUnauthorized?.call();
+    final error = data['error'];
+    throw ApiException(
+      error is String
+          ? error
+          : object(error)['message']?.toString() ?? '请求失败（$status）',
+      status,
+      data['code']?.toString(),
+    );
+  }
+
+  /// 按 SSE 空行边界组装事件，支持分块、多行 data、注释心跳与 UTF-8 跨块字符。
+  Stream<Json> events() async* {
+    closeEvents();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    _events = client;
+    try {
+      final response = await _open(
+        client,
+        '/api/events',
+      ).timeout(const Duration(seconds: 25));
+      _check(response.statusCode, {}, '/api/events');
+      final data = <String>[];
+      await for (final line
+          in response
+              .timeout(const Duration(seconds: 45))
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())) {
+        if (line.isEmpty) {
+          if (data.isNotEmpty) {
+            try {
+              yield object(jsonDecode(data.join('\n')));
+            } on FormatException {
+              /* 单条坏事件不影响后续同步。 */
+            }
+            data.clear();
+          }
+        } else if (line.startsWith('data:')) {
+          data.add(line.substring(5).replaceFirst(RegExp(r'^ '), ''));
+        }
+      }
+    } finally {
+      client.close(force: true);
+      if (identical(_events, client)) _events = null;
+    }
+  }
+
+  Future<({Uint8List bytes, String mime})> file(String path) async {
+    return (() async {
+      final response = await _open(
+        _http,
+        '/api/files?${Uri(queryParameters: {'path': path}).query}',
+      );
+      final bytes = await response.fold<List<int>>(
+        [],
+        (all, chunk) => all..addAll(chunk),
+      );
+      if (response.statusCode != 200) {
+        Json error = {};
+        try {
+          error = object(jsonDecode(utf8.decode(bytes)));
+        } catch (_) {
+          /* 使用通用错误。 */
+        }
+        _check(response.statusCode, error, '/api/files');
+      }
+      return (
+        bytes: Uint8List.fromList(bytes),
+        mime:
+            response.headers.contentType?.mimeType ??
+            'application/octet-stream',
+      );
+    })().timeout(const Duration(seconds: 30));
+  }
+
+  void closeEvents() {
+    _events?.close(force: true);
+    _events = null;
+  }
+
+  void close() {
+    closeEvents();
+    _http.close(force: true);
+    _cookies.clear();
+  }
+}

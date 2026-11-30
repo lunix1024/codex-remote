@@ -1,0 +1,338 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:codex_remote/api.dart';
+import 'package:codex_remote/conversation.dart';
+import 'package:codex_remote/workbench.dart';
+
+/// 使用真实本地 HTTP 和 SSE 验证移动端协议，不依赖个人 Codex 会话和真实任务。
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  // 使用真实本地 HTTP 服务，解除 widget 测试默认返回 400 的网络替身。
+  HttpOverrides.global = null;
+  late HttpServer server;
+  late Workbench w;
+  late SharedPreferences prefs;
+  final writes = <Json>[];
+  final streams = <HttpResponse>[];
+  var sendUnknown = false;
+  var detailDelay = false;
+  var cookieSeen = false;
+  var operationId = '';
+  const thread = {
+    'id': 'thread-a',
+    'title': '测试会话',
+    'managed': true,
+    'controlTarget': 'shared',
+    'capabilities': {
+      'send': true,
+      'steer': true,
+      'interrupt': true,
+      'approvals': true,
+    },
+  };
+
+  Future<void> event(Json value) async {
+    for (final response in streams) {
+      response.write('data: ${jsonEncode(value)}\n\n');
+      await response.flush();
+    }
+  }
+
+  Future<void> waitFor(bool Function() condition) async {
+    for (var i = 0; i < 100; i++) {
+      if (condition()) return;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    fail(
+      '等待状态超时：ready=${w.ready}, error=${w.error}, status=${w.status}, notice=${w.notice}',
+    );
+  }
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    prefs = await SharedPreferences.getInstance();
+    writes.clear();
+    streams.clear();
+    sendUnknown = false;
+    detailDelay = false;
+    cookieSeen = false;
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      final path = request.uri.path;
+      final body = request.method == 'POST'
+          ? object(jsonDecode(await utf8.decoder.bind(request).join()))
+          : <String, dynamic>{};
+      if (path != '/api/login') {
+        cookieSeen = request.cookies.any(
+          (c) => c.name == 'session' && c.value == 'test',
+        );
+      }
+      request.response.headers.contentType = ContentType.json;
+      Json result = {};
+      if (path == '/api/login') {
+        request.response.cookies.add(
+          Cookie('session', 'test')..httpOnly = true,
+        );
+        result = {'authenticated': true};
+      } else if (path == '/api/events') {
+        request.response.bufferOutput = false;
+        request.response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+          charset: 'utf-8',
+        );
+        streams.add(request.response);
+        request.response.write(
+          ': 心跳\n\ndata: ${jsonEncode({
+            'kind': 'status',
+            'data': {'connected': true},
+          })}\n\n',
+        );
+        await request.response.flush();
+        return;
+      } else if (path == '/api/status') {
+        result = {'connected': true};
+      } else if (path == '/api/projects') {
+        result = {
+          'data': [
+            {'id': 'project', 'name': '测试项目'},
+          ],
+        };
+      } else if (path == '/api/threads' && request.method == 'GET') {
+        result = {
+          'data': [thread],
+        };
+      } else if (path == '/api/threads' && request.method == 'POST') {
+        writes.add(body);
+        result = {
+          'thread': {...thread, 'id': 'created'},
+        };
+      } else if (path.endsWith('/send')) {
+        writes.add(body);
+        operationId = body['operationId'];
+        if (sendUnknown) {
+          request.response.statusCode = 502;
+          result = {'error': '上游超时'};
+        } else {
+          result = {'turnId': 'turn'};
+        }
+      } else if (path.startsWith('/api/operations/')) {
+        result = {'status': 'accepted'};
+      } else if (path.startsWith('/api/requests/')) {
+        writes.add(body);
+        result = {'status': 'accepted'};
+      } else if (path.startsWith('/api/threads/')) {
+        if (detailDelay && path.endsWith('thread-a')) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+        }
+        result = {
+          'thread': {...thread, 'id': path.split('/').last},
+          'turns': [
+            {'id': 'turn', 'items': []},
+          ],
+          'requests': [],
+        };
+      }
+      request.response.write(jsonEncode(result));
+      await request.response.close();
+    });
+    w = Workbench(prefs);
+    await w.login('http://127.0.0.1:${server.port}/#token=secret', 'secret');
+    await waitFor(() => w.connected);
+  });
+  tearDown(() async {
+    w.dispose();
+    for (final response in streams) {
+      unawaited(response.close().catchError((_) {}));
+    }
+    await server.close(force: true);
+  });
+
+  test('登录链接只保存地址；后续 HTTP 和 SSE 使用登录 Cookie', () async {
+    expect(prefs.getString('server'), 'http://127.0.0.1:${server.port}/');
+    expect(
+      prefs.getKeys().any(
+        (key) => prefs.get(key).toString().contains('secret'),
+      ),
+      isFalse,
+    );
+    expect(cookieSeen, isTrue);
+    expect(w.projects.single['id'], 'project');
+  });
+  test('未知结果保留草稿和编号，连续点击不会重发；查询确认后清除', () async {
+    await w.select('thread-a');
+    w.setDraft('修改代码');
+    sendUnknown = true;
+    await w.send();
+    await w.send();
+    expect(writes.length, 1);
+    expect(w.draft, '修改代码');
+    expect(w.pending('thread-a')?['id'], operationId);
+    expect(
+      prefs.getKeys().any(
+        (k) =>
+            k.endsWith('operations') &&
+            prefs.getString(k)!.contains(operationId),
+      ),
+      isTrue,
+    );
+    await w.query(w.operations.single);
+    expect(w.operations, isEmpty);
+    expect(w.draft, isEmpty);
+    expect(writes.length, 1);
+  });
+  test('旧会话慢响应不会覆盖切换后的会话或草稿', () async {
+    detailDelay = true;
+    final previous = w.select('thread-a');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await w.select('thread-b');
+    w.setDraft('会话 B 草稿');
+    await previous;
+    expect(w.selected?['id'], 'thread-b');
+    expect(w.draft, '会话 B 草稿');
+  });
+
+  test('首次详情返回时保留正在生成的文字并补齐历史', () async {
+    detailDelay = true;
+    final loading = w.select('thread-a');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await event({
+      'kind': 'protocol',
+      'method': 'item/agentMessage/delta',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'live',
+        'itemId': 'message',
+        'delta': '正在生成',
+      },
+    });
+    await waitFor(() => w.turns.any((t) => t['id'] == 'live'));
+    await loading;
+    expect(w.turns.map((turn) => turn['id']), containsAll(['turn', 'live']));
+    expect(objects(w.turns.last['items']).single['text'], '正在生成');
+  });
+
+  test('发送回执先到时，紧接着发送的消息使用当前轮次', () async {
+    await w.select('thread-a');
+    w.setDraft('开始执行');
+    await w.send();
+    w.setDraft('补充一条要求');
+    await w.send();
+    expect(writes.length, 2);
+    expect(writes.first['expectedTurnId'], isNull);
+    expect(writes.last['expectedTurnId'], 'turn');
+  });
+
+  test('审批确认前重复点击不会再次提交，私密答案不落盘', () async {
+    await w.select('thread-a');
+    final request = <String, dynamic>{
+      'id': 'approval',
+      'threadId': 'thread-a',
+      'method': 'item/tool/requestUserInput',
+    };
+    w.requests = [request];
+    const answer = {
+      'answers': {
+        'q': {
+          'answers': ['私密测试答案'],
+        },
+      },
+    };
+    await w.respond(request, answer);
+    await w.respond(request, answer);
+    expect(writes.length, 1);
+    expect(w.requestEnabled(request), isFalse);
+    expect(
+      prefs.getKeys().any(
+        (key) => prefs.get(key).toString().contains('私密测试答案'),
+      ),
+      isFalse,
+    );
+  });
+
+  test('重新打开客户端恢复待确认操作，登录本身不会补发任务', () async {
+    await w.select('thread-a');
+    w.setDraft('需要确认的任务');
+    sendUnknown = true;
+    await w.send();
+    final previousId = w.operations.single['id'];
+    final reopened = Workbench(prefs);
+    await reopened.login(w.address, 'secret');
+    expect(reopened.operations.single['id'], previousId);
+    expect(writes.length, 1);
+    reopened.dispose();
+  });
+  test('无项目创建不发送占位字段；只读会话不可发送或审批', () async {
+    await w.create('');
+    expect(writes.single.containsKey('projectId'), isFalse);
+    expect(w.selected?['id'], 'created');
+    w.selected = {...thread, 'managed': false};
+    w.setDraft('不能发送');
+    await w.send();
+    expect(writes.length, 1);
+    expect(w.canSend, isFalse);
+    expect(w.requestEnabled({'threadId': 'thread-a'}), isFalse);
+  });
+  test('实时 SSE 合并多段中文回复，切到后台立即禁用写入', () async {
+    await w.select('thread-a');
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/started',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'live'},
+      },
+    });
+    for (final delta in ['你好', '，安卓']) {
+      await event({
+        'kind': 'protocol',
+        'method': 'item/agentMessage/delta',
+        'params': {
+          'threadId': 'thread-a',
+          'turnId': 'live',
+          'itemId': 'message',
+          'delta': delta,
+        },
+      });
+    }
+    await waitFor(
+      () => w.turns.any(
+        (t) => objects(t['items']).any((i) => i['text'] == '你好，安卓'),
+      ),
+    );
+    expect(w.active, isTrue);
+    w.setForeground(false);
+    expect(w.connected, isFalse);
+  });
+  test('不同主机和不同会话的草稿分开保存', () async {
+    await w.select('thread-a');
+    w.setDraft('A 草稿');
+    await w.select('thread-b');
+    w.setDraft('B 草稿');
+    await w.select('thread-a');
+    expect(w.draft, 'A 草稿');
+    final other = Workbench(prefs)
+      ..api = RemoteApi(Uri.parse('http://other-host:3210/'));
+    other.ready = true;
+    other.selected = {'id': 'thread-a'};
+    expect(other.draft, isEmpty);
+    other.dispose();
+  });
+  test('主机路径解析保留 Windows 和 POSIX 目录，拒绝任意协议', () {
+    expect(
+      hostPath('docs/readme.md', r'D:\work\repo'),
+      r'D:\work\repo\docs\readme.md',
+    );
+    expect(hostPath('../a.png', '/home/user/repo'), '/home/user/a.png');
+    expect(hostPath('javascript:alert(1)', r'D:\repo'), isNull);
+    expect(() => serverAddress('ftp://host/'), throwsA(isA<ApiException>()));
+    expect(
+      () => serverAddress('http://user:pass@host/'),
+      throwsA(isA<ApiException>()),
+    );
+  });
+}
