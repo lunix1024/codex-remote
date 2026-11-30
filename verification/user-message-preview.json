@@ -1,0 +1,22 @@
+{
+  "feature": "user-message-attachment-envelope",
+  "verifiedAt": "2026-11-30T14:30:14.1090112+00:00",
+  "frontendTests": 113,
+  "initialRegression": "3 failed / 5 passed before the fix",
+  "modelRequests": 0,
+  "createdThreads": 0,
+  "displayOnly": true,
+  "mobileViewport": "390x844",
+  "wrappersHidden": true,
+  "requestBodyPreserved": true,
+  "imageCountsPerMessage": [
+    1,
+    1
+  ],
+  "extractedTextFilePreview": true,
+  "horizontalOverflow": false,
+  "mainSha256": "9477AE6FB29724A96E3BA2795AF9B20C96ADDB6C59811ABC4A82E2ADBE3365E0",
+  "frontendSha256": "FCBB99D3F153D29D3E0AC8B2923D76F74C592F517EBA0DD541B87BCAA1B62025",
+  "screenshot": ".runtime/user-message-preview-20261130/mobile.png",
+  "existingDesktopStopped": false
+}

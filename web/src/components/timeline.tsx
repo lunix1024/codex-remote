@@ -8,6 +8,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Skeleton } from '@/components/ui/skeleton';
 import { Attachment } from '@/components/attachments';
 import { fileSource, imageSource, resolveLocalPath, toolAttachments, userAttachment } from '@/lib/attachments';
+import { userMessageParts } from '@/lib/user-message';
 import { actions, isThreadActive, threadCapabilities } from '@/lib/controller';
 import type { RecordData, WorkbenchState } from '@/lib/types';
 
@@ -233,8 +234,8 @@ function TimelineItem({ item, cwd }: { item: RecordData; cwd?: string }) {
     <div className={'mb-2 flex items-center gap-2 text-xs font-medium ' + (user ? 'text-muted-foreground' : 'text-foreground')}>
       {!user && <SquareTerminal className="size-4 text-primary" aria-hidden="true" />}<span>{user ? '你' : 'Codex'}</span>
     </div>
-    {user && Array.isArray(item.content) ? item.content.map((part: RecordData, index: number) => {
-      // 保留文本和附件在 UserInput 中的原始顺序，图片引用不可用时也显示明确占位。
+    {user && Array.isArray(item.content) ? userMessageParts(item.content, cwd).map((part: RecordData, index: number) => {
+      // 只清理已知的桌面附件包装，正文与原有附件仍按顺序展示；不改写原始 UserInput。
       const source = userAttachment(part, cwd);
       return source ? <Attachment key={index} source={source} /> : part.text ? <MessageBody key={index} text={readable(part.text)} cwd={cwd} /> : null;
     }) : <MessageBody text={contentText(item)} cwd={cwd} />}
