@@ -36,6 +36,7 @@ class _ConversationState extends State<Conversation> {
   bool _userScrolling = false;
   int _threadGeneration = 0;
   bool _scrollSyncPending = false;
+  bool _readCheckPending = false;
   double _dockHeight = 0;
   final _showLatest = ValueNotifier(false);
   final _timelineKey = GlobalKey();
@@ -47,6 +48,7 @@ class _ConversationState extends State<Conversation> {
       // 此处只更新“回到最新”入口。跟随意图由下方的真实手势通知控制，
       // 不能在离底不足 120dp 时继续自动跳转，否则小步拖动永远离不开底部。
       _showLatest.value = scroll.position.extentAfter >= 120;
+      _scheduleReadCheck();
     });
   }
 
@@ -73,9 +75,39 @@ class _ConversationState extends State<Conversation> {
         scroll.jumpTo(scroll.position.maxScrollExtent);
       }
       _showLatest.value = scroll.position.extentAfter >= 120;
+      _markLatestVisible();
     });
     // 尺寸通知本身也可能在帧末送达，显式安排下一帧以保证回调不会悬空。
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// 仅在真实视口到达末尾、内容读取成功、且没有抽屉或弹层遮挡时确认已读。
+  /// 阅读旧消息、应用后台和滚动动画途中都不会提前清除侧栏的未读蓝点。
+  void _markLatestVisible() {
+    if (!mounted ||
+        !scroll.hasClients ||
+        scroll.position.extentAfter > 1 ||
+        scroll.position.isScrollingNotifier.value ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        Scaffold.maybeOf(context)?.isDrawerOpen == true) {
+      return;
+    }
+    final w = widget.w;
+    final last = w.turns.lastOrNull;
+    if (last?['status'] == 'completed' &&
+        threadId != null &&
+        last?['id'] is String) {
+      w.markResultVisible(threadId!, last!['id']);
+    }
+  }
+
+  void _scheduleReadCheck() {
+    if (_readCheckPending) return;
+    _readCheckPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readCheckPending = false;
+      _markLatestVisible();
+    });
   }
 
   /// 手指开始拖动即暂停跟随，等拖动和惯性结束后再判断是否回到了底部。
@@ -93,6 +125,7 @@ class _ConversationState extends State<Conversation> {
       _userScrolling = false;
       follow = scroll.hasClients && scroll.position.extentAfter < 120;
     }
+    if (notification is ScrollEndNotification) _scheduleReadCheck();
     return false;
   }
 
@@ -188,7 +221,11 @@ class _ConversationState extends State<Conversation> {
         selection: TextSelection.collapsed(offset: w.draft.length),
       );
     }
-    if (follow) _scheduleScrollSync();
+    if (follow) {
+      _scheduleScrollSync();
+    } else {
+      _scheduleReadCheck();
+    }
     final children = <Widget>[
       if (w.turnCursor != null)
         Center(

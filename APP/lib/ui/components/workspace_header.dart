@@ -1,14 +1,13 @@
 import 'package:flutter/material.dart';
 
-import '../../host_management.dart';
-
 import '../../projects.dart';
 import '../../workbench.dart';
 import '../theme/remote_theme.dart';
 import 'press_feedback.dart';
+import 'thread_details_sheet.dart';
 
 /// 顶栏覆盖在消息上方。只监听调用方传入的工作台，不缓存模型设置或任务状态。
-/// 连接操作收进标题详情，右侧留给直接可达的新建按钮，与左侧抽屉按钮镜像。
+/// 标题详情聚焦会话与项目；原有连接小点继续显示，右侧保留刷新和新建入口。
 class WorkspaceHeader extends StatelessWidget {
   const WorkspaceHeader({
     super.key,
@@ -89,8 +88,11 @@ class WorkspaceHeader extends StatelessWidget {
                         child: Material(
                           type: MaterialType.transparency,
                           child: InkWell(
+                            key: const ValueKey('workspace-title'),
                             borderRadius: BorderRadius.circular(26),
-                            onTap: () => _showDetails(context, status),
+                            onTap: selected == null
+                                ? null
+                                : () => showThreadDetails(context, w),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 13,
@@ -218,52 +220,6 @@ class WorkspaceHeader extends StatelessWidget {
         ),
         chrome,
       ],
-    );
-  }
-
-  /// 完整标题、真实状态与连接管理保留在详情面板，避免主屏堆积低频操作。
-  void _showDetails(BuildContext context, String status) {
-    // 详情面板关闭后仍使用页面上下文打开管理面板，避免访问已销毁的路由。
-    final pageContext = context;
-    showRemoteSheet<void>(
-      context: context,
-      builder: (context) => SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SelectableText(
-              w.selected?['title'] ?? 'Codex Remote',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: 16),
-            if (w.selected != null)
-              Text(threadProjectName(w.selected!, w.projects)),
-            const SizedBox(height: 8),
-            Text(status),
-            const SizedBox(height: 8),
-            SelectableText(w.address),
-            const SizedBox(height: 20),
-            ListTile(
-              leading: const Icon(Icons.dns_outlined),
-              title: const Text('主机管理'),
-              onTap: () {
-                Navigator.pop(context);
-                showHostManagement(pageContext, w);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.logout),
-              title: const Text('退出并清除全部登录信息'),
-              onTap: () {
-                Navigator.pop(context);
-                w.logout();
-              },
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

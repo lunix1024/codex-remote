@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/api.dart';
 import 'package:codex_remote/connection_store.dart';
+import 'package:codex_remote/thread_activity.dart';
 import 'package:codex_remote/conversation.dart';
 import 'package:codex_remote/workbench.dart';
 
@@ -205,6 +206,64 @@ void main() {
     expect(cookieSeen, isTrue);
     expect(w.projects.single['id'], 'project');
   });
+
+  test('未打开会话的完成事件更新侧栏和未读，重新打开不自动清除', () async {
+    final record = ThreadReadStore(prefs);
+    record.observe(w.address, 'thread-a', 'old-completion');
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/started',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'new-completion', 'status': 'inProgress'},
+      },
+    });
+    await waitFor(() => w.threads.single['activeTurnId'] == 'new-completion');
+    expect(w.indicatorFor(w.threads.single).phase, ThreadPhase.running);
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/completed',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'new-completion', 'status': 'completed'},
+      },
+    });
+    await waitFor(() => w.unread({'id': 'thread-a'}));
+    expect(w.indicatorFor(w.threads.single).phase, ThreadPhase.completed);
+    await w.select('thread-a');
+    expect(w.unread({'id': 'thread-a'}), isTrue);
+    w.markResultVisible('thread-a', 'new-completion');
+    expect(
+      w.unread({'id': 'thread-a'}),
+      isTrue,
+      reason: '尚未读到对应轮次的正文，不能仅凭选中消除蓝点',
+    );
+    expect(record.unread('another-host', 'thread-a'), isFalse);
+  });
+
+  test('旧完成事件不能覆盖新一轮的执行状态', () async {
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/started',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'new-running', 'status': 'inProgress'},
+      },
+    });
+    await waitFor(() => w.threads.single['activeTurnId'] == 'new-running');
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/completed',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'old-finished', 'status': 'completed'},
+      },
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(w.threads.single['activeTurnId'], 'new-running');
+    expect(w.indicatorFor(w.threads.single).phase, ThreadPhase.running);
+    expect(w.unread(w.threads.single), isFalse);
+  });
   test('带 Token 的链接优先于旧口令，登录与安全存储使用提取结果', () async {
     const token = ' 中文 &+?#%= /2026 ';
     final encoded = Uri(queryParameters: {'token': token}).query;
@@ -312,9 +371,18 @@ void main() {
       isNotNull,
     );
   });
-  test('主动退出清除 Token，之后启动不再自动连接', () async {
+  test('主动退出保留全部主机信息，重启不自动登录，手动选择仍可重连', () async {
+    await const ConnectionStore().save(
+      const ConnectionCredentials(
+        'http://company:3210/',
+        'company-token',
+        name: '公司电脑',
+      ),
+    );
     await w.logout();
     expect(w.ready, isFalse);
+    expect(w.rememberedToken, isEmpty);
+    expect(w.hosts, hasLength(2));
     expect(
       await const FlutterSecureStorage().read(key: 'last-connection'),
       isNull,
@@ -323,7 +391,14 @@ void main() {
     addTearDown(reopened.dispose);
     await reopened.initialize();
     expect(reopened.ready, isFalse);
+    expect(reopened.hosts, hasLength(2));
+    expect(reopened.hosts.last.name, '公司电脑');
+    expect(reopened.hosts.last.token, 'company-token');
     expect(loginCount, 1);
+    await reopened.connectHost(reopened.hosts.first);
+    expect(reopened.ready, isTrue);
+    expect(reopened.rememberedToken, 'secret');
+    expect(loginCount, 2);
   });
 
   test('主机验证失败保留当前连接、会话与草稿，也不写入错误口令', () async {
@@ -342,6 +417,37 @@ void main() {
     expect(w.hostBusy, isFalse);
     expect((await const ConnectionStore().read())!.token, 'secret');
     expect(writes, isEmpty);
+  });
+
+  test('旧主机不返回注销响应时，本机退出立即完成且列表仍保留', () async {
+    final received = Completer<void>(),
+        release = Completer<void>(),
+        finished = Completer<void>();
+    final blocked = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    blocked.listen((request) async {
+      received.complete();
+      await release.future;
+      request.response.write('{}');
+      await request.response.close();
+      finished.complete();
+    });
+    final exiting = Workbench(prefs)
+      ..ready = true
+      ..address = w.address
+      ..api = RemoteApi(Uri.parse('http://127.0.0.1:${blocked.port}/'));
+    addTearDown(() async {
+      if (!release.isCompleted) release.complete();
+      exiting.dispose();
+      await blocked.close(force: true);
+    });
+    await exiting.logout().timeout(const Duration(seconds: 1));
+    await received.future.timeout(const Duration(seconds: 1));
+    expect(exiting.ready, isFalse);
+    expect(exiting.api, isNull);
+    expect(exiting.hosts.single.token, 'secret');
+    expect(release.isCompleted, isFalse, reason: '注销尚未响应时，退出操作已经返回');
+    release.complete();
+    await finished.future.timeout(const Duration(seconds: 1));
   });
 
   test('保存备注复用验证 Cookie，删除当前主机后不再自动登录', () async {

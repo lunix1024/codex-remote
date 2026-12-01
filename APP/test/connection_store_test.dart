@@ -46,7 +46,7 @@ void main() {
     expect(hosts.single.token, 'new');
   });
 
-  test('失效仅清理指定口令；删除与退出不会让旧记录重新出现', () async {
+  test('失效仅清理指定口令；删除不会让旧记录重新出现', () async {
     await store.save(
       const ConnectionCredentials('http://a/', 'a', name: '家里电脑'),
     );
@@ -59,7 +59,22 @@ void main() {
     await store.remove('http://a/');
     hosts = await store.readAll();
     expect(hosts.single.address, 'http://b/');
-    await store.clear();
+    await store.remove('http://b/');
     expect(await store.readAll(), isEmpty);
+  });
+
+  test('旧版单条连接退出时先迁移，保留名称地址口令但停止自动登录', () async {
+    FlutterSecureStorage.setMockInitialValues({
+      'last-connection': jsonEncode({
+        'address': 'http://home:3210/',
+        'token': 'secret',
+        'name': '家里电脑',
+      }),
+    });
+    final hosts = await store.stopAutoLogin();
+    expect(await store.read(), isNull);
+    expect(hosts.single.name, '家里电脑');
+    expect((await store.readAll()).single.address, 'http://home:3210/');
+    expect((await store.readAll()).single.token, 'secret');
   });
 }

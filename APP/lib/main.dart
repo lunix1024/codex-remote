@@ -12,6 +12,7 @@ import 'projects.dart';
 import 'ui/theme/remote_theme.dart';
 import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
+import 'ui/components/thread_status_icon.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -216,6 +217,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             );
       return Scaffold(
         drawer: wide ? null : Drawer(child: RemoteBackdrop(child: sidebar)),
+        // 抽屉收起后重新检查聊天视口，只有此时实际露出的最新结果才可清除未读。
+        onDrawerChanged: (_) => w.emit(),
         body: SafeArea(
           top: false,
           child: Row(
@@ -537,38 +540,62 @@ class ThreadList extends StatelessWidget {
                   );
                 }
                 final thread = w.threads[i];
+                final indicator = w.indicatorFor(thread);
                 return Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
-                    vertical: 3,
+                    vertical: 1,
                   ),
-                  child: ListTile(
-                    selected: thread['id'] == w.selected?['id'],
-                    selectedTileColor: Theme.of(context)
-                        .colorScheme
-                        .secondaryContainer,
-                    leading: const Icon(Icons.chat_bubble_outline, size: 20),
-                    title: Text(
-                      thread['title'] ?? thread['preview'] ?? '新会话',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text(
-                      '${threadProjectName(thread, w.projects)} · ${statusLabel(thread['status'])}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onTap: () {
-                      if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
-                        Navigator.pop(context);
-                      }
-                      // 选择成功后预取只读模型目录，顶栏才能显示名称而非协议编号。
-                      w.select(thread['id']).then((_) {
-                        if (w.capable('send')) {
-                          unawaited(w.guard(w.loadSessionOptions));
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 64),
+                    child: ListTile(
+                      key: ValueKey('thread:${thread['id']}'),
+                      // 仅收紧列表留白，不缩小字体；两行标题和系统大字号仍能自然增高。
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                      ),
+                      minTileHeight: 64,
+                      visualDensity: VisualDensity.standard,
+                      minVerticalPadding: 6,
+                      minLeadingWidth: 16,
+                      horizontalTitleGap: 10,
+                      selected: thread['id'] == w.selected?['id'],
+                      selectedTileColor: Theme.of(context)
+                          .colorScheme
+                          .secondaryContainer,
+                      leading: ThreadStatusIcon(indicator: indicator),
+                      title: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              thread['title'] ?? thread['preview'] ?? '新会话',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (w.unread(thread)) ...[
+                            const SizedBox(width: 8),
+                            const ThreadUnreadDot(),
+                          ],
+                        ],
+                      ),
+                      subtitle: Text(
+                        '${threadProjectName(thread, w.projects)} · ${indicator.label}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: () {
+                        if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
+                          Navigator.pop(context);
                         }
-                      });
-                    },
+                        // 选择成功后预取只读模型目录，顶栏才能显示名称而非协议编号。
+                        w.select(thread['id']).then((_) {
+                          if (w.capable('send')) {
+                            unawaited(w.guard(w.loadSessionOptions));
+                          }
+                        });
+                      },
+                    ),
                   ),
                 );
               },

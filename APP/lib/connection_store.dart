@@ -103,9 +103,12 @@ class ConnectionStore {
     return updated;
   }
 
-  /// 明确选择“清除登录信息”时清理全部主机凭据，避免退出后仍能复用旧口令。
-  Future<void> clear() async {
+  /// 退出仅撤销自动登录记录。先迁移可能仅存在于旧版单条记录中的主机，
+  /// 再删除最后连接，确保名称、地址与 Token 都保留在可手动选择的主机列表中。
+  Future<List<ConnectionCredentials>> stopAutoLogin() async {
+    final hosts = await readAll();
+    await _writeAll(hosts);
     await _storage.delete(key: _key);
-    await _storage.delete(key: _hostsKey);
+    return hosts;
   }
 }

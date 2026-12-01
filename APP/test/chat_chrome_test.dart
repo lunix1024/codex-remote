@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/main.dart';
 import 'package:codex_remote/workbench.dart';
+import 'package:codex_remote/thread_activity.dart';
 
 /// 使用实际工作台与页面验证覆盖式布局，避免只检查控件颜色而遗漏交互回归。
 void main() {
@@ -176,6 +177,34 @@ void main() {
     await tester.pumpAndSettle();
     expect(position.pixels, lessThan(before - 200));
     expect(find.byTooltip('回到最新消息'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('阅读历史时新完成结果保持未读，回到最新并展示后才清除', (tester) async {
+    final w = await mount(tester);
+    final read = ThreadReadStore(w.prefs);
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    await tester.drag(timeline, const Offset(0, 420));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('回到最新消息'), findsOneWidget);
+    read.observe(w.address, 'chat', 'new-completion', event: true);
+    w.turns = [
+      ...w.turns,
+      {
+        'id': 'new-completion',
+        'status': 'completed',
+        'items': [
+          {'id': 'new-reply', 'type': 'agentMessage', 'text': '这是刚完成的新回复。'},
+        ],
+      },
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(w.unread({'id': 'chat'}), isTrue);
+    await tester.tap(find.byTooltip('回到最新消息'));
+    await tester.pumpAndSettle();
+    expect(w.unread({'id': 'chat'}), isFalse);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

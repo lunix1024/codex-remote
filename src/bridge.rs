@@ -7,6 +7,7 @@ use crate::{
     rpc::{Rpc, RpcEvent},
     session_settings,
 };
+use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -42,12 +43,48 @@ struct State {
     loaded: HashSet<String>,
     subscribed: HashSet<String>,
     active: HashMap<String, String>,
+    activity: HashMap<String, Activity>,
     reasons: HashMap<String, String>,
     settings: HashMap<String, Value>,
     settings_revision: u64,
     requests: HashMap<String, Request>,
     arrived: Option<HashSet<String>>,
     resolutions: HashMap<String, oneshot::Sender<Result<()>>>,
+}
+
+/// 仅缓存最后一轮的编号和状态，不保存回复、工具输出或私密问题内容。
+/// fingerprint 对应列表快照；实时事件清空它，使下次读取重新核对上游。
+#[derive(Default)]
+struct Activity {
+    fingerprint: Option<String>,
+    last_turn: Value,
+    revision: u64,
+    live: bool,
+}
+
+fn activity_fingerprint(thread: &Value) -> String {
+    json!([thread["updatedAt"], thread["status"]]).to_string()
+}
+
+fn turn_stamp(turn: &Value) -> Value {
+    match (turn["id"].as_str(), turn["status"].as_str()) {
+        (Some(id), Some(status)) => json!({"id":id,"status":status}),
+        _ => Value::Null,
+    }
+}
+
+/// 摘要缓存有界增长，逐项淘汰旧条目，避免浏览新历史时清空所有活动会话的状态。
+fn trim_activity(state: &mut State, id: &str) {
+    if state.activity.len() >= 512 && !state.activity.contains_key(id) {
+        let oldest = state
+            .activity
+            .iter()
+            .min_by_key(|(_, value)| value.revision)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            state.activity.remove(&oldest);
+        }
+    }
 }
 pub struct Bridge {
     rpc: Arc<Rpc>,
@@ -269,6 +306,18 @@ impl Bridge {
             if method == "turn/started" {
                 state.active.insert(thread_id.into(), turn_id.into());
             }
+            // 延迟到达的旧轮次结束事件不能覆盖正在执行的新轮次。
+            if method == "turn/started"
+                || (method == "turn/completed"
+                    && state.active.get(thread_id).is_none_or(|id| id == turn_id))
+            {
+                trim_activity(&mut state, thread_id);
+                let activity = state.activity.entry(thread_id.into()).or_default();
+                activity.last_turn = turn_stamp(&params["turn"]);
+                activity.fingerprint = None;
+                activity.revision += 1;
+                activity.live = true;
+            }
             if method == "turn/completed"
                 && state.active.get(thread_id).is_some_and(|id| id == turn_id)
             {
@@ -437,14 +486,119 @@ impl Bridge {
         } else {
             thread["status"]["type"].as_str().unwrap_or("notLoaded")
         };
+        // 列表只暴露待处理类型与编号，完整表单继续由会话详情按需读取。
+        let pending = state
+            .requests
+            .values()
+            .filter(|request| request.thread_id == id)
+            .map(|request| {
+                json!({"id":request.id,"kind":match request.method.as_str() {
+                    "item/tool/requestUserInput" => "input",
+                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+                        | "item/permissions/requestApproval" => "approval",
+                    _ => "other",
+                }})
+            })
+            .collect::<Vec<_>>();
+        let last_turn = state
+            .activity
+            .get(id)
+            .filter(|activity| {
+                activity
+                    .fingerprint
+                    .as_ref()
+                    .is_none_or(|value| *value == activity_fingerprint(thread))
+            })
+            .map(|activity| activity.last_turn.clone())
+            .unwrap_or(Value::Null);
         json!({"id":id,"title":title,"preview":thread["preview"],"cwd":thread["cwd"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"createdAt":thread["createdAt"],
             "managed":shared,"controlTarget":if shared{Some("shared")}else{None},"capabilities":{"send":shared,"steer":shared,"interrupt":shared,"approvals":shared},
             "controlReason":if shared{None}else{Some(control_reason(&state,id))},"activeTurnId":active,"status":status,
-            "settings":state.settings.get(id)})
+            "settings":state.settings.get(id),"activity":{"lastTurn":last_turn,"pendingRequests":pending}})
+    }
+
+    /// 首次读取或列表版本变化时，仅取最新一轮；同一会话串行去重，整个列表并发限制为 4。
+    /// 不遍历历史、不从更新时间推断完成；失败时允许列表继续展示原有基础状态。
+    async fn refresh_activity(&self, thread: &Value) {
+        let Some(id) = thread["id"].as_str() else {
+            return;
+        };
+        // 仅恢复已属于共享实例的订阅，以便收到/重放未解决的审批；不接管外部历史。
+        if self.watch(id).await.is_err() {
+            return;
+        }
+        let gate = {
+            let mut locks = self.watch_locks.lock().await;
+            locks
+                .entry(id.into())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _gate = gate.lock().await;
+        let fingerprint = activity_fingerprint(thread);
+        let (epoch, generation, revision) = {
+            let state = self.state.lock().await;
+            if state
+                .activity
+                .get(id)
+                .and_then(|value| value.fingerprint.as_ref())
+                == Some(&fingerprint)
+            {
+                return;
+            }
+            (
+                state.epoch,
+                state.generation,
+                state.activity.get(id).map_or(0, |value| value.revision),
+            )
+        };
+        let Ok(page) = self
+            .rpc
+            .call(
+                "thread/turns/list",
+                json!({"threadId":id,"limit":1,"itemsView":"full"}),
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(rows) = page["data"].as_array() else {
+            return;
+        };
+        // 上游按最新到最早返回，详情接口也使用同一顺序再反转成时间正序。
+        let last_turn = rows.first().map(turn_stamp).unwrap_or(Value::Null);
+        let mut state = self.state.lock().await;
+        if state.epoch != epoch
+            || state.generation != generation
+            || !self.rpc.connected()
+            || state.activity.get(id).map_or(0, |value| value.revision) != revision
+        {
+            return;
+        }
+        // 上游列表可能尚未落盘到刚收到的完成事件；不同编号的旧快照不能回退实时摘要。
+        if state
+            .activity
+            .get(id)
+            .is_some_and(|value| value.live && value.last_turn["id"] != last_turn["id"])
+        {
+            return;
+        }
+        trim_activity(&mut state, id);
+        state.activity.insert(
+            id.into(),
+            Activity {
+                fingerprint: Some(fingerprint),
+                last_turn,
+                revision,
+                live: false,
+            },
+        );
     }
     pub async fn list(&self, options: Value) -> Result<Value> {
         self.require_connected()?;
         self.sync_loaded().await?;
+        let epoch = self.rpc.epoch();
+        let generation = self.state.lock().await.generation;
         let project = if let Some(id) = options["projectId"].as_str().filter(|id| !id.is_empty()) {
             self.projects().await?["data"]
                 .as_array()
@@ -455,11 +609,22 @@ impl Bridge {
         } else {
             None
         };
+        // 新客户端显式请求增强摘要，旧网页与旧客户端保持原来的列表读取成本。
+        let activity = options["activity"] == "1" || options["activity"] == true;
         let page = self.catalog.list(options, project.as_ref()).await?;
-        let mut data = Vec::new();
-        for thread in page["data"].as_array().unwrap() {
-            data.push(self.normalize(thread).await);
-        }
+        // 整页共享补充读取预算；慢主机仍先返回列表，下次刷新再补齐尚未取得的摘要。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let data = stream::iter(page["data"].as_array().unwrap().clone())
+            .map(|thread| async move {
+                if activity {
+                    let _ = tokio::time::timeout_at(deadline, self.refresh_activity(&thread)).await;
+                }
+                self.normalize(&thread).await
+            })
+            .buffered(4)
+            .collect::<Vec<_>>()
+            .await;
+        self.verify_generation(epoch, generation).await?;
         Ok(json!({"data":data,"nextCursor":page["nextCursor"]}))
     }
     async fn watch(&self, id: &str) -> Result<()> {
@@ -527,7 +692,13 @@ impl Bridge {
     pub async fn turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
         self.require_connected()?;
         let epoch = self.rpc.epoch();
-        let generation = self.state.lock().await.generation;
+        let (generation, activity_revision) = {
+            let state = self.state.lock().await;
+            (
+                state.generation,
+                state.activity.get(id).map_or(0, |value| value.revision),
+            )
+        };
         let mut params = json!({"threadId":id,"limit":20,"itemsView":"full"});
         if let Some(cursor) = cursor {
             params["cursor"] = json!(cursor);
@@ -538,6 +709,25 @@ impl Bridge {
             .ok_or_else(|| AppError::new(502, "Codex 返回的历史格式无效"))?;
         if cursor.is_none() {
             let mut state = self.state.lock().await;
+            // 完整详情的首屏也能校准摘要，但不能用跨连接或旧并发读取覆盖实时轮次。
+            if state.epoch == epoch
+                && state.generation == generation
+                && self.rpc.connected()
+                && state.activity.get(id).map_or(0, |value| value.revision) == activity_revision
+            {
+                let latest = rows.first().map(turn_stamp).unwrap_or(Value::Null);
+                let active = state.active.get(id);
+                if active.is_none() || latest["id"].as_str() == active.map(String::as_str) {
+                    trim_activity(&mut state, id);
+                    let activity = state.activity.entry(id.into()).or_default();
+                    if !activity.live || activity.last_turn["id"] == latest["id"] {
+                        activity.last_turn = latest;
+                        activity.fingerprint = None;
+                        activity.revision += 1;
+                        activity.live = false;
+                    }
+                }
+            }
             if state.loaded.contains(id)
                 && self.rpc.connected()
                 && self.rpc.epoch() == epoch
@@ -1125,6 +1315,104 @@ mod tests {
     use super::*;
     use crate::rpc::test_support;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn list_activity_is_cached_private_and_does_not_take_over_external_history() {
+        let (rpc, _, calls, task) = test_support::mock(|method, params| {
+            let result = match method {
+                "thread/loaded/list" => json!({"data":["thread"],"nextCursor":null}),
+                "thread/list" => json!({"data":[
+                    {"id":"thread","name":"共享","updatedAt":2,"status":{"type":"idle"}},
+                    {"id":"external","name":"外部","updatedAt":1,"status":{"type":"notLoaded"}}
+                ],"nextCursor":null}),
+                "thread/resume" => {
+                    assert_eq!(params["threadId"], "thread");
+                    json!({"thread":{"id":"thread"}})
+                }
+                "thread/turns/list" => {
+                    assert_eq!(params["limit"], 1);
+                    json!({"data":[{"id":"done","status":"completed","items":[{"text":"不应进入列表的正文"}]}],"nextCursor":null})
+                }
+                _ => panic!("列表摘要不应产生其他调用：{method}"),
+            };
+            json!({"result":result})
+        }).await;
+        let bridge = Bridge::new(rpc.clone());
+        bridge
+            .receive(
+                rpc.epoch(),
+                json!({"id":7,"method":"item/tool/requestUserInput",
+            "params":{"threadId":"thread","questions":[{"text":"私密问题内容"}]}}),
+            )
+            .await;
+        let page = bridge.list(json!({"activity":"1"})).await.unwrap();
+        assert_eq!(
+            page["data"][0]["activity"]["lastTurn"],
+            json!({"id":"done","status":"completed"})
+        );
+        assert_eq!(
+            page["data"][0]["activity"]["pendingRequests"][0]["kind"],
+            "input"
+        );
+        assert!(!page.to_string().contains("私密问题内容"));
+        assert!(!page.to_string().contains("不应进入列表的正文"));
+        assert_eq!(page["data"][1]["managed"], false);
+        bridge.list(json!({"activity":"1"})).await.unwrap();
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "thread/turns/list")
+                .count(),
+            2
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "thread/resume")
+                .count(),
+            1
+        );
+
+        bridge.receive(rpc.epoch(), json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":7}})).await;
+        let resolved = bridge.list(json!({"activity":"1"})).await.unwrap();
+        assert!(resolved["data"][0]["activity"]["pendingRequests"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // 事件比上游列表快照先到时，仍应保留新轮次，不能被缓存中的旧编号回退。
+        bridge.receive(rpc.epoch(), json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"new","status":"inProgress"}}})).await;
+        bridge.receive(rpc.epoch(), json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"new","status":"completed"}}})).await;
+        let recent = bridge.list(json!({"activity":"1"})).await.unwrap();
+        assert_eq!(recent["data"][0]["activity"]["lastTurn"]["id"], "new");
+        rpc.close();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn old_clients_do_not_fetch_turn_summaries_for_every_list_row() {
+        let (rpc, _, calls, task) = test_support::mock(|method, _| {
+            let result = match method {
+                "thread/loaded/list" => json!({"data":[],"nextCursor":null}),
+                "thread/list" => json!({"data":[{"id":"thread","updatedAt":1,"status":{"type":"idle"}}],"nextCursor":null}),
+                _ => panic!("未请求摘要时不应读取历史：{method}"),
+            };
+            json!({"result":result})
+        }).await;
+        let bridge = Bridge::new(rpc.clone());
+        let page = bridge.list(json!({})).await.unwrap();
+        assert!(page["data"][0]["activity"]["lastTurn"].is_null());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call["method"] == "thread/turns/list"));
+        rpc.close();
+        task.abort();
+    }
     fn approval(method: &str, params: Value, response: Value) -> Result<Value> {
         validate_response(method, &params, &response)
     }

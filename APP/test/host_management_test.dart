@@ -101,8 +101,9 @@ void main() {
     await mount(tester, w);
     await tester.tap(find.byTooltip('主机管理'));
     await tester.pumpAndSettle();
-    expect(find.text('当前使用'), findsNothing); // 名称存在时状态与地址位于同一段副标题。
-    expect(find.textContaining('当前使用'), findsOneWidget);
+    expect(find.textContaining('当前使用'), findsNothing);
+    expect(find.byTooltip('当前主机'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
     expect(find.textContaining('home-secret'), findsNothing);
     await tester.tap(find.byTooltip('管理 家里电脑'));
     await tester.pumpAndSettle();
@@ -201,6 +202,40 @@ void main() {
     await tester.pumpAndSettle();
     await capture('host-editor-large-text-keyboard');
     expect(find.text('保存并连接').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('主机管理直接退出且保留主机列表，再次打开仍可选择原主机', (tester) async {
+    final w = await create();
+    for (final host in w.hosts) {
+      await const ConnectionStore().save(host);
+    }
+    await mount(tester, w);
+    await tester.tap(find.byTooltip('主机管理'));
+    await tester.pumpAndSettle();
+    // 检查真实布局位置：退出和其余按钮处于同一行，并位于最左侧。
+    final exitRect = tester.getRect(find.widgetWithText(TextButton, '退出登录'));
+    final closeRect = tester.getRect(find.widgetWithText(TextButton, '关闭'));
+    final addRect = tester.getRect(find.widgetWithText(FilledButton, '添加主机'));
+    expect(exitRect.center.dy, closeTo(closeRect.center.dy, 1));
+    expect(exitRect.center.dy, closeTo(addRect.center.dy, 1));
+    expect(exitRect.left, lessThan(closeRect.left));
+    expect(closeRect.left, lessThan(addRect.left));
+    await tester.tap(find.text('退出登录'));
+    await tester.pumpAndSettle();
+    expect(w.ready, isFalse);
+    expect(w.hosts, hasLength(2));
+    expect(
+      (await const ConnectionStore().readAll()).first.token,
+      'home-secret',
+    );
+    expect(await const ConnectionStore().read(), isNull);
+    expect(find.text('主机管理'), findsNothing);
+    await tester.tap(find.byTooltip('主机管理'));
+    await tester.pumpAndSettle();
+    expect(find.text('公司电脑'), findsOneWidget);
+    expect(find.text('退出登录'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

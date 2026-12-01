@@ -85,6 +85,18 @@ class _HostManagementState extends State<_HostManagement> {
   String error = '';
   Workbench get w => widget.w;
 
+  /// 直接退出当前登录，保留列表与口令；成功后返回连接页，失败时面板内保留重试提示。
+  Future<void> logout() async {
+    setState(() => error = '');
+    await w.logout();
+    if (!mounted) return;
+    if (!w.canLogout) {
+      Navigator.pop(context);
+    } else {
+      setState(() => error = w.notice);
+    }
+  }
+
   Future<void> edit([ConnectionCredentials? host]) async {
     final connected = await showRemoteSheet<bool>(
       context: context,
@@ -158,7 +170,10 @@ class _HostManagementState extends State<_HostManagement> {
                 if (w.hosts.isEmpty) const Text('还没有保存的主机，添加后即可快速切换。'),
                 for (final host in w.hosts)
                   ListTile(
-                    contentPadding: EdgeInsets.zero,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                    selected: w.ready && w.address == host.address,
+                    selectedTileColor: Theme.of(context).colorScheme.primary
+                        .withValues(alpha: .08),
                     title: Text(
                       host.label,
                       maxLines: 1,
@@ -167,20 +182,38 @@ class _HostManagementState extends State<_HostManagement> {
                     subtitle: Text(
                       [
                         if (host.name.isNotEmpty) host.address,
-                        if (w.ready && w.address == host.address) '当前使用',
                         if (host.token.isEmpty) '请更新 Token',
                       ].join('\n'),
                     ),
                     onTap: busy ? null : () => connect(host),
-                    trailing: PopupMenuButton<String>(
-                      tooltip: '管理 ${host.label}',
-                      enabled: !busy,
-                      icon: Icon(Icons.more_horiz, size: iconSize),
-                      onSelected: (action) =>
-                          action == 'edit' ? edit(host) : remove(host),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'edit', child: Text('编辑')),
-                        PopupMenuItem(value: 'delete', child: Text('删除')),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (w.ready && w.address == host.address)
+                          Tooltip(
+                            message: '当前主机',
+                            child: Semantics(
+                              label: '当前主机',
+                              selected: true,
+                              child: Icon(
+                                Icons.check_circle_rounded,
+                                size: iconSize,
+                                color: Theme.of(context).colorScheme.primary,
+                                applyTextScaling: false,
+                              ),
+                            ),
+                          ),
+                        PopupMenuButton<String>(
+                          tooltip: '管理 ${host.label}',
+                          enabled: !busy,
+                          icon: Icon(Icons.more_horiz, size: iconSize),
+                          onSelected: (action) =>
+                              action == 'edit' ? edit(host) : remove(host),
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(value: 'edit', child: Text('编辑')),
+                            PopupMenuItem(value: 'delete', child: Text('删除')),
+                          ],
+                        ),
                       ],
                     ),
                   ),
@@ -200,13 +233,54 @@ class _HostManagementState extends State<_HostManagement> {
             ),
           ),
           actions: [
-            TextButton(
-              onPressed: busy ? null : () => Navigator.pop(context),
-              child: const Text('关闭'),
-            ),
-            FilledButton(
-              onPressed: busy ? null : () => edit(),
-              child: const Text('添加主机'),
+            // 所有操作固定在同一底栏：退出靠左，关闭和添加靠右。
+            // 超大字号放不下时按组换行，保留完整文字和点击区域，不让操作随列表滚走。
+            SizedBox(
+              width: double.infinity,
+              child: OverflowBar(
+                alignment: w.canLogout
+                    ? MainAxisAlignment.spaceBetween
+                    : MainAxisAlignment.end,
+                overflowAlignment: OverflowBarAlignment.start,
+                spacing: 8,
+                overflowSpacing: 8,
+                children: [
+                  if (w.canLogout)
+                    TextButton.icon(
+                      onPressed: busy ? null : logout,
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: Icon(
+                        Icons.logout,
+                        size: iconSize,
+                        applyTextScaling: false,
+                      ),
+                      label: const Text('退出登录'),
+                    ),
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      TextButton(
+                        onPressed: busy ? null : () => Navigator.pop(context),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        child: const Text('关闭'),
+                      ),
+                      FilledButton(
+                        onPressed: busy ? null : () => edit(),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        child: const Text('添加主机'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ],
         ),

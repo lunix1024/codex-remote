@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api.dart';
 import 'connection_store.dart';
 import 'outgoing_attachment.dart';
+import 'thread_activity.dart';
 
 String statusLabel(dynamic value) {
   final type = value is Map ? value['type'] : value;
@@ -22,7 +23,7 @@ String statusLabel(dynamic value) {
         'systemError': '执行异常',
         'notLoaded': '历史会话',
       }[type] ??
-      '状态待确认';
+      '状态未知';
 }
 
 /// 原生界面的唯一业务状态源：读请求使用世代号隔离，写请求使用持久化操作编号去重。
@@ -32,6 +33,55 @@ class Workbench extends ChangeNotifier {
     address = prefs.getString('server') ?? '';
   }
   final SharedPreferences prefs;
+  late final _readMarks = ThreadReadStore(prefs);
+
+  /// 当前会话的已加载审批可兼容旧主机；其他会话使用新主机提供的轻量摘要。
+  ThreadIndicator indicatorFor(Json thread) {
+    final op = pending(thread['id']);
+    final effective = selected?['id'] == thread['id']
+        ? {...thread, ...selected!}
+        : thread;
+    return describeThread(
+      effective,
+      live:
+          ready && foreground && streamConnected && status['connected'] == true,
+      uncertain: op != null && !isWriting(op),
+      requests:
+          selected?['id'] == thread['id'] &&
+              !loadingDetail &&
+              detailError.isEmpty
+          ? requests
+          : null,
+    );
+  }
+
+  bool unread(Json thread) =>
+      _readMarks.unread(address, thread['id'].toString());
+
+  void _observeActivity(Json thread, {bool event = false}) {
+    final completion = completedTurnId(thread);
+    if (completion != null && thread['id'] is String) {
+      _readMarks.observe(address, thread['id'], completion, event: event);
+    }
+  }
+
+  /// 由对话视口在帧末确认最新结果已展示；点选会话、加载失败或后台刷新都不消除未读。
+  void markResultVisible(String id, String completion) {
+    if (!ready ||
+        !foreground ||
+        selected?['id'] != id ||
+        loadingDetail ||
+        detailError.isNotEmpty) {
+      return;
+    }
+    if (!turns.any(
+      (turn) => turn['id'] == completion && turn['status'] == 'completed',
+    )) {
+      return;
+    }
+    if (_readMarks.markRead(address, id, completion)) emit();
+  }
+
   final ConnectionStore _connections = const ConnectionStore();
   ConnectionCredentials? _remembered;
   List<ConnectionCredentials> hosts = [];
@@ -39,8 +89,11 @@ class Workbench extends ChangeNotifier {
   String get hostLabel =>
       hosts.where((host) => host.address == address).firstOrNull?.label ??
       (address.isEmpty ? '添加主机' : address);
-  bool _initialized = false, _renewing = false;
+  bool _initialized = false, _renewing = false, _loggingOut = false;
   bool restoring = false;
+
+  /// 离线但仍记住自动登录身份时，也允许在主机管理中退出。
+  bool get canLogout => ready || _remembered != null;
   String get rememberedToken =>
       _remembered?.address == address ? _remembered!.token : '';
   RemoteApi? api;
@@ -70,6 +123,7 @@ class Workbench extends ChangeNotifier {
   String? threadCursor, turnCursor;
   int _session = 0, _list = 0, _detail = 0, _stream = 0;
   int _liveRevision = 0;
+  int _sidebarRevision = 0;
   int _olderRequest = 0;
   bool _disposed = false, _detailQueued = false;
   Timer? _searchTimer, _detailTimer, _listTimer, _reconnect;
@@ -270,7 +324,7 @@ class Workbench extends ChangeNotifier {
   /// 后端重启或 Cookie 到期时先复用 Token 换取新会话，一次事件最多自动认证一次。
   /// 同时废弃所有旧读请求；未知结果的写操作仍只查询，绝不在登录恢复时重发。
   void _unauthorized() {
-    if (_disposed) return;
+    if (_disposed || _loggingOut) return;
     final saved = _remembered;
     final thread = selected?['id']?.toString();
     final retry =
@@ -361,31 +415,42 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    if (hostBusy || loginBusy) return;
+    hostBusy = true;
+    _loggingOut = true;
+    emit();
     final client = api;
     try {
-      await _connections.clear();
-    } catch (_) {
-      notice = '无法清除已保存的 Token，请稍后重试。';
+      try {
+        hosts = await _connections.stopAutoLogin();
+      } catch (_) {
+        notice = '无法停止自动登录，请稍后重试。';
+        return;
+      }
+      _remembered = null;
+      if (_disposed) return;
+      if (client != null) client.onUnauthorized = null;
+      _expire();
+      api = null;
+      error = '';
+      // 本机退出完成后立即返回。旧主机离线也不能阻塞退出；旧 Cookie 独立注销并关闭。
+      if (client != null) unawaited(_revokeLoggedOutClient(client));
+    } finally {
+      hostBusy = false;
+      _loggingOut = false;
       emit();
-      return;
     }
-    _remembered = null;
-    hosts = [];
-    if (_disposed) return;
-    if (client != null) client.onUnauthorized = null;
-    _expire();
-    api = null;
-    error = '';
-    emit();
-    // 本地退出即时生效；旧主机离线也不能阻挡清除记忆和更换连接。
+  }
+
+  Future<void> _revokeLoggedOutClient(RemoteApi client) async {
     try {
       await client
-          ?.json('/api/logout', body: {})
+          .json('/api/logout', body: {})
           .timeout(const Duration(seconds: 5));
     } catch (_) {
       /* 旧 Cookie 已不再被客户端使用。 */
     } finally {
-      client?.close();
+      client.close();
     }
   }
 
@@ -493,9 +558,11 @@ class Workbench extends ChangeNotifier {
   Future<void> loadThreads({bool more = false}) async {
     if (!ready || (more && (loadingThreads || threadCursor == null))) return;
     final generation = ++_list, session = _session;
+    final revision = _sidebarRevision;
     loadingThreads = true;
     emit();
     final params = <String, String>{
+      'activity': '1',
       if (projectId.isNotEmpty) 'projectId': projectId,
       if (search.trim().isNotEmpty) 'search': search.trim(),
       if (archived) 'archived': 'true',
@@ -507,7 +574,15 @@ class Workbench extends ChangeNotifier {
           '/api/threads?${Uri(queryParameters: params).query}',
         );
         if (generation != _list || session != _session) return;
+        // 请求途中已有真实状态事件到达时，旧列表不能把完成版本、未读或审批恢复成旧值。
+        if (revision != _sidebarRevision) {
+          _scheduleList();
+          return;
+        }
         threads = _merge([if (more) ...threads, ...objects(result['data'])]);
+        for (final thread in threads) {
+          _observeActivity(thread);
+        }
         threadCursor = result['nextCursor'];
       } finally {
         if (generation == _list && session == _session) {
@@ -582,6 +657,20 @@ class Workbench extends ChangeNotifier {
         };
       }
       requests = objects(result['requests']);
+      // 旧主机没有 activity 字段时，从实际读到的最新轮次建立同样的完成基线。
+      if (turns.isNotEmpty) {
+        selected = {
+          ...selected!,
+          'activity': {
+            ...object(selected?['activity']),
+            'lastTurn': {
+              'id': turns.last['id'],
+              'status': turns.last['status'],
+            },
+          },
+        };
+        _observeActivity(selected!);
+      }
       turnCursor = result['nextCursor'];
       detailError = '';
     } catch (e) {
@@ -1079,7 +1168,9 @@ class Workbench extends ChangeNotifier {
             _scheduleList();
           }
           if (kind == 'request' || kind == 'request-resolved') {
+            _sidebarRevision++;
             _scheduleDetail();
+            _scheduleList();
           }
           if (kind == 'protocol') {
             _protocol(
@@ -1111,6 +1202,60 @@ class Workbench extends ChangeNotifier {
   /// 流式文字直接在本地合并，完整轮次结束再用 HTTP 快照校准，减少主机 RPC 负担。
   void _protocol(String method, Json params) {
     final threadId = params['threadId'] ?? object(params['thread'])['id'];
+    // 会话未打开时也更新侧栏和未读；原有正文合并仍仅作用于当前选中会话。
+    if (threadId != null) {
+      if (method == 'thread/status/changed' ||
+          method == 'turn/started' ||
+          method == 'turn/completed') {
+        _sidebarRevision++;
+      }
+      if (method == 'thread/status/changed') {
+        threads = [
+          for (final thread in threads)
+            if (thread['id'] == threadId)
+              {...thread, 'status': params['status']}
+            else
+              thread,
+        ];
+      }
+      if (method == 'turn/started' || method == 'turn/completed') {
+        final turn = object(params['turn']);
+        final id = turn['id'] ?? params['turnId'];
+        final known = selected?['id'] == threadId
+            ? selected
+            : threads.where((thread) => thread['id'] == threadId).firstOrNull;
+        final latest =
+            method == 'turn/started' ||
+            known?['activeTurnId'] == null ||
+            known?['activeTurnId'] == id;
+        if (id != null && latest) {
+          Json update(Json thread) => {
+            ...thread,
+            'activeTurnId': method == 'turn/started' ? id : null,
+            'status': method == 'turn/started'
+                ? 'active'
+                : turn['status'] == 'failed'
+                ? 'systemError'
+                : 'idle',
+            'activity': {
+              ...object(thread['activity']),
+              'lastTurn': {'id': id, 'status': turn['status'] ?? 'inProgress'},
+            },
+          };
+          final summary = update(known ?? {'id': threadId});
+          if (selected?['id'] == threadId) {
+            selected = {...selected!, 'activity': summary['activity']};
+          }
+          if (method == 'turn/completed') {
+            _observeActivity(summary, event: true);
+          }
+          threads = [
+            for (final thread in threads)
+              if (thread['id'] == threadId) update(thread) else thread,
+          ];
+        }
+      }
+    }
     if (selected == null || selected!['id'] != threadId) return;
     if (method == 'thread/settings/updated') {
       // 服务端通知也可能来自桌面端的修改，界面持续以实际保存值为准。
