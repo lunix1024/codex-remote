@@ -123,6 +123,8 @@ codex-remote.exe --host 192.168.1.100 --port 3210
 
 ## 源码构建
 
+GitHub Actions 可同时打包 EXE 和正式签名 APK：推送到 `main` 或手动触发后，可在 Actions 下载产物；推送 `v` 开头的版本标签会自动发布到 Release。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
+
 在 Windows 上准备以下工具：
 
 - Rust 1.89+ 的 MSVC 工具链，以及 Visual Studio Build Tools 的 C++ 构建工具和 Windows SDK。

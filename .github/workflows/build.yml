@@ -1,0 +1,177 @@
+name: 构建 EXE 和 APK
+
+# main 提交自动生成测试包；版本标签同时发布 Release，也支持页面手动触发。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# 构建作业只读取仓库，只有标签发布作业才获得 Release 写入权限。
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows EXE
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # 固定 Action 提交，避免后续移动版本标签影响持有签名凭据的工作流。
+      - name: 获取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: 配置 Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装 Rust 工具链
+        run: |
+          [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 工具链安装失败。' }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 工具链切换失败。' }
+
+      - name: 检查并构建网页
+        run: |
+          [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
+          npm --prefix web ci
+          if ($LASTEXITCODE -ne 0) { throw '网页依赖安装失败。' }
+          npm --prefix web test
+          if ($LASTEXITCODE -ne 0) { throw '网页测试失败。' }
+          npm --prefix web run build
+          if ($LASTEXITCODE -ne 0) { throw '网页构建失败。' }
+
+      - name: 检查并构建主机程序
+        run: |
+          [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
+          cargo test --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 测试失败。' }
+          # 网页先构建，再编译 Rust，确保 EXE 内嵌本次源码对应的网页。
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'EXE 构建失败。' }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath 'target/release/codex-remote.exe' -Destination 'dist/codex-remote.exe'
+          Copy-Item -LiteralPath 'codex-remote.json.example' -Destination 'dist/codex-remote.json.example'
+
+      - name: 保存 Windows 构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codex-remote-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: 配置 Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.47.0'
+          channel: stable
+          cache: true
+
+      - name: 检查安卓客户端
+        working-directory: APP
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: 还原正式签名
+        # 凭据只注入该步骤；密钥文件不进入源码、缓存或上传产物。
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: python3 .github/scripts/prepare_android_signing.py
+
+      - name: 构建正式签名 APK
+        working-directory: APP
+        run: |
+          # 通用 APK 同时包含 ARMv7、ARM64 和 x86_64，下载后可直接安装。
+          flutter build apk --release --no-pub
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk ../dist/codex-remote.apk
+
+      - name: 验证 APK 签名
+        run: |
+          # 显式要求验签通过，防止未签名产物被当成可安装包上传。
+          apksigner_path=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -n "$apksigner_path"
+          "$apksigner_path" verify --verbose --print-certs dist/codex-remote.apk
+
+      - name: 保存安卓构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codex-remote-android
+          path: dist/codex-remote.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 清理签名凭据
+        if: always()
+        run: rm -f -- APP/android/key.properties APP/android/codex-remote-release.jks
+
+  release:
+    name: 发布版本安装包
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: 收集两端构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: codex-remote-*
+          path: dist
+          merge-multiple: true
+
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: dist
+        shell: bash
+        run: |
+          sha256sum codex-remote.exe codex-remote.apk codex-remote.json.example > SHA256SUMS.txt
+          # 重跑同一个标签时更新附件，不再重复创建版本。
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" codex-remote.exe codex-remote.apk codex-remote.json.example SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" codex-remote.exe codex-remote.apk codex-remote.json.example SHA256SUMS.txt --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi
