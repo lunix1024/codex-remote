@@ -1,3 +1,18 @@
 {
-  "password": "替换为你自己的固定口令至少12字符"
+  "host_desc": "监听地址（字符串）。0.0.0.0 表示所有 IPv4 网卡，127.0.0.1 表示仅本机，也可填写本机局域网或 VPN 地址。默认 0.0.0.0。",
+  "host": "0.0.0.0",
+  "port_desc": "监听端口（整数），范围 1–65535，默认 3210。",
+  "port": 3210,
+  "password_desc": "固定访问口令（字符串），长度 12–512 个 UTF-16 字符单位，空格和特殊字符原样保留。未设置固定口令时，每次启动随机生成。",
+  "password": "替换为你自己的固定口令至少12字符",
+  "web_desc": "是否提供网页页面、脚本和样式（布尔值）。true 开启网页，false 仅保留 APP 所需接口；默认 false。关闭网页时 open 也应为 false。",
+  "web": false,
+  "open_desc": "是否自动打开浏览器（布尔值）。true 自动打开，false 不打开；默认 false。设为 true 时，请同时将 web 设为 true，或省略 web 使其自动开启。",
+  "open": false,
+  "pause_desc": "退出后是否等待回车（布尔值）。true 等待回车后关闭窗口，false 直接退出；默认 true。仅交互终端有效，不影响重启 Codex App 前的确认提示。",
+  "pause": true,
+  "check_desc": "是否只检查 Codex App 安装（布尔值）。true 检查安装后退出，不启动桌面或连接服务；false 正常运行。默认 false，日常使用保持 false。",
+  "check": false,
+  "help_desc": "是否仅显示帮助（布尔值）。true 显示帮助后退出，false 正常运行；默认 false。日常使用保持 false。",
+  "help": false
 }

@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bridge;
 pub mod catalog;
 pub mod desktop;
+mod desktop_process;
 pub mod error;
 pub mod image_preview;
 pub mod platform;

@@ -82,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             host: "127.0.0.1".into(),
             port,
             tls: None,
+            web_enabled: false,
             open_browser: false,
             password: None,
         },

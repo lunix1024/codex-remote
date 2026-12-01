@@ -12,6 +12,9 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+/// 仅对可以通过重建桌面共享连接恢复的状态提供重启确认；安装和文件权限错误直接报告。
+const DESKTOP_RESTART_REQUIRED: &str = "DESKTOP_RESTART_REQUIRED";
+
 #[derive(Clone)]
 pub struct AttachedConnection {
     pub url: String,
@@ -46,7 +49,7 @@ struct DesktopPointer {
     desktop_exe: PathBuf,
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     fn normalized(path: &Path) -> String {
         path.to_string_lossy()
             .trim_start_matches(r"\\?\")
@@ -278,7 +281,9 @@ async fn reusable(runtime: &Path) -> Result<Option<AttachedConnection>> {
         return Ok(None);
     }
     let connection = load_attached(&canonical).await?;
-    probe(&connection).await?;
+    probe(&connection)
+        .await
+        .map_err(|error| error.with_code(DESKTOP_RESTART_REQUIRED))?;
     Ok(Some(connection))
 }
 
@@ -429,81 +434,16 @@ pub async fn check() -> Result<DesktopInstallation> {
     ))
 }
 
-/// 只检查 GUI 是否已运行，不关闭它。路径无法读取时也拒绝新启动，防止 Electron
-/// 单实例机制把包装器配置送给旧桌面而产生未共享的后端。
-#[cfg(windows)]
+/// 先确认是否存在同一安装的桌面实例，再决定是否需要用户确认重启。
+/// 身份检查和关闭操作共用完整路径校验，避免把同名 CLI 或其他应用当成 Codex 桌面。
 fn assert_desktop_stopped(installation: &DesktopInstallation) -> Result<()> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(AppError::internal("无法检查当前桌面进程。"));
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of_val(&entry) as u32;
-        let mut found = Process32FirstW(snapshot, &mut entry);
-        let mut conflict = false;
-        while found != 0 {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|value| *value == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
-            if name == "chatgpt.exe"
-                || name == "codex.exe"
-                || installation
-                    .executable
-                    .file_name()
-                    .is_some_and(|value| value.to_string_lossy().eq_ignore_ascii_case(&name))
-            {
-                let process =
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                if process.is_null() {
-                    conflict = true;
-                    break;
-                }
-                let mut path = vec![0u16; 32768];
-                let mut size = path.len() as u32;
-                let result = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size);
-                CloseHandle(process);
-                if result == 0 {
-                    conflict = true;
-                    break;
-                }
-                let path = PathBuf::from(String::from_utf16_lossy(&path[..size as usize]));
-                let normalized = path.to_string_lossy().replace('\\', "/").to_lowercase();
-                if same_path(&path, &installation.executable)
-                    || normalized.ends_with("/app/chatgpt.exe")
-                    || normalized.ends_with("/app/codex.exe")
-                {
-                    conflict = true;
-                    break;
-                }
-            }
-            found = Process32NextW(snapshot, &mut entry);
-        }
-        CloseHandle(snapshot);
-        if conflict {
-            return Err(AppError::new(
-                409,
-                "Codex 桌面仍在独立运行，请正常退出桌面后再使用本项目启动；不会强制结束现有任务。",
-            ));
-        }
+    if crate::desktop_process::running(&installation.executable)? {
+        return Err(
+            AppError::new(409, "Codex App 已经打开，但还没有连接到当前工作台。")
+                .with_code(DESKTOP_RESTART_REQUIRED),
+        );
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn assert_desktop_stopped(_installation: &DesktopInstallation) -> Result<()> {
-    Err(AppError::internal("桌面共享入口仅支持 Windows。"))
 }
 
 /// 正式入口与隔离 GUI 验收共用同一份命令构造。验收只在返回的 Command 上追加
@@ -564,6 +504,69 @@ pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
     }
     let installation = check().await?;
     assert_desktop_stopped(&installation)?;
+    start_desktop(&runtime, exe, &installation).await
+}
+
+/// 正常连接优先复用；只有连接类错误才询问，拒绝或关闭输入都不会触碰桌面。
+/// 重试最多一次，防止安装或协议不兼容时反复弹出确认、重复关闭用户的桌面。
+pub async fn prepare_with_confirmation(
+    runtime: &Path,
+    exe: &Path,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<AttachedConnection> {
+    recover_connection(prepare(runtime, exe).await, confirm, || {
+        restart(runtime, exe)
+    })
+    .await
+}
+
+/// 将确认与实际操作隔开，便于用内存替身验证拒绝确认和失败重试不会产生进程副作用。
+async fn recover_connection<T, F: std::future::Future<Output = Result<T>>>(
+    attempt: Result<T>,
+    confirm: impl FnOnce(&str) -> bool,
+    restart: impl FnOnce() -> F,
+) -> Result<T> {
+    match attempt {
+        Ok(connection) => Ok(connection),
+        Err(error) if error.code == DESKTOP_RESTART_REQUIRED => {
+            if !confirm(&error.message) {
+                return Err(
+                    AppError::new(409, "已为你保留当前桌面。准备好后，再启动工作台就好。")
+                        .with_code("DESKTOP_RESTART_CANCELLED"),
+                );
+            }
+            restart().await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 确认后重新发现当前安装并核验目标；不使用连接文件中的 PID 来结束任何进程。
+/// 只有桌面退出后才删除当前指针，历史会话目录保留，随后仍走正常共享启动与握手流程。
+async fn restart(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
+    let installation = check().await?;
+    println!("\n  🔄 好的，正在帮你重启 Codex App……");
+    crate::desktop_process::stop(&installation.executable).await?;
+    assert_desktop_stopped(&installation)?;
+    match tokio::fs::remove_file(runtime.join("desktop-current.json")).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(AppError::internal(
+                "桌面已退出，但连接记录暂时无法更新，请检查运行目录权限后再试。",
+            ))
+        }
+    }
+    println!("  ✨ 正在重新打开桌面，连接就绪后会继续进入工作台。\n");
+    start_desktop(runtime, exe, &installation).await
+}
+
+/// 首次启动与确认重启共用相同入口，确保新桌面带上共享后端配置并通过真实握手校验。
+async fn start_desktop(
+    runtime: &Path,
+    exe: &Path,
+    installation: &DesktopInstallation,
+) -> Result<AttachedConnection> {
     let directory = runtime.join(format!(
         "desktop-session-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..20]
@@ -573,7 +576,7 @@ pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
         let _ = tokio::fs::remove_dir(&directory).await;
         return Err(error);
     }
-    let mut desktop = desktop_command(&installation, exe, &directory)
+    let mut desktop = desktop_command(installation, exe, &directory)
         .spawn()
         .map_err(|_| AppError::internal("无法启动 Codex App，请检查安装权限。"))?;
     let record_path = directory.join("connection.json");
@@ -589,7 +592,9 @@ pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
             if !same_path(&connection.binary, &installation.binary) {
                 return Err(AppError::internal("桌面共享后端与当前安装不一致。"));
             }
-            probe(&connection).await?;
+            probe(&connection)
+                .await
+                .map_err(|error| error.with_code(DESKTOP_RESTART_REQUIRED))?;
             storage::write_json(
                 &runtime.join("desktop-current.json"),
                 &json!({"connectionFile":record_path,"desktopExe":installation.executable}),
@@ -598,9 +603,8 @@ pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
             return Ok(connection);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(AppError::internal(
-                "等待桌面共享连接超时，请正常退出刚启动的桌面后重试。",
-            ));
+            return Err(AppError::internal("桌面已经打开，但共享连接还没有准备好。")
+                .with_code(DESKTOP_RESTART_REQUIRED));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -609,6 +613,112 @@ pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn healthy_connection_and_install_errors_never_request_a_restart() {
+        let result = recover_connection(
+            Ok(7),
+            |_| panic!("正常连接不应询问"),
+            || async {
+                panic!("正常连接不应重启");
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 7);
+        let result = recover_connection::<(), _>(
+            Err(AppError::internal("安装未就绪")),
+            |_| panic!("安装错误不应询问重启"),
+            || async {
+                panic!("安装错误不应重启");
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, "安装未就绪");
+    }
+
+    #[tokio::test]
+    async fn declining_confirmation_preserves_desktop_without_starting_recovery() {
+        let result = recover_connection::<(), _>(
+            Err(AppError::new(409, "桌面需要连接").with_code(DESKTOP_RESTART_REQUIRED)),
+            |reason| {
+                assert_eq!(reason, "桌面需要连接");
+                false
+            },
+            || async {
+                panic!("未确认不能关闭或重启桌面");
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, "DESKTOP_RESTART_CANCELLED");
+    }
+
+    #[tokio::test]
+    async fn confirming_retries_once_and_returns_the_recovery_result() {
+        use std::cell::Cell;
+        let prompts = Cell::new(0);
+        let restarts = Cell::new(0);
+        let result = recover_connection(
+            Err(AppError::internal("共享连接失效").with_code(DESKTOP_RESTART_REQUIRED)),
+            |_| {
+                prompts.set(prompts.get() + 1);
+                true
+            },
+            || async {
+                restarts.set(restarts.get() + 1);
+                Ok(42)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!((prompts.get(), restarts.get()), (1, 1));
+        let error = recover_connection::<(), _>(
+            Err(AppError::internal("共享连接失效").with_code(DESKTOP_RESTART_REQUIRED)),
+            |_| true,
+            || async {
+                Err(AppError::internal("再次连接失败").with_code(DESKTOP_RESTART_REQUIRED))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "再次连接失败");
+    }
+
+    #[tokio::test]
+    async fn stale_shared_connection_offers_confirmation_without_touching_desktop() {
+        // 只创建假安装文件和一次性 TCP 服务，验证真实复用路径的握手失败会进入确认分支。
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::fs::canonicalize(root.path()).await.unwrap();
+        let directory = runtime.join("desktop-session-0123456789abcdefabcd");
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let resources = runtime.join("fake-app").join("resources");
+        tokio::fs::create_dir_all(&resources).await.unwrap();
+        let binary = resources.join("codex.exe");
+        tokio::fs::write(&binary, b"MZ fixture only").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let record = directory.join("connection.json");
+        storage::write_json(&record, &json!({
+            "url":format!("ws://127.0.0.1:{port}"), "token":"a".repeat(43),
+            "binary":binary, "pid":std::process::id(), "enginePid":std::process::id(), "kind":"desktop-shared",
+        })).await.unwrap();
+        storage::write_json(
+            &runtime.join("desktop-current.json"),
+            &json!({
+                "connectionFile":record, "desktopExe":runtime.join("fake-app").join("Codex.exe"),
+            }),
+        )
+        .await
+        .unwrap();
+        let error = reusable(&runtime).await.err().unwrap();
+        backend.await.unwrap();
+        assert_eq!(error.code, DESKTOP_RESTART_REQUIRED);
+        assert!(record.exists(), "失败校验不能删除旧连接或历史文件");
+    }
+
     #[test]
     fn manifest_uses_registered_app_and_decodes_xml() {
         let xml = r#"<Package><Applications><Application Id="Other" Executable="bad.exe"/><Application Id="App" Executable="app\ChatGPT.exe"/></Applications></Package>"#;

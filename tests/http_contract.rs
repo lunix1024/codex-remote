@@ -1064,6 +1064,11 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        // 原有静态资源契约显式启用网页；APP 默认模式由独立用例验证。
+        Self::start_with_web(true).await
+    }
+
+    async fn start_with_web(web_enabled: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         // 直接传入测试口令，隔离用户环境变量与真实运行目录中的凭据。
         let password = PASSWORD.to_owned();
@@ -1076,6 +1081,7 @@ impl Harness {
             host: "127.0.0.1".into(),
             port,
             tls: None,
+            web_enabled,
             open_browser: false,
             password: Some(password.clone()),
         };
@@ -1264,6 +1270,37 @@ async fn ok_json(response: Response) -> Value {
     let text = response.text().await.unwrap();
     assert_eq!(status, StatusCode::OK, "HTTP 失败：{text}");
     serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_only_mode_disables_all_web_assets_but_keeps_authenticated_api_and_events() {
+    let mut app = Harness::start_with_web(false).await;
+    // 从真实 HTTP 入口验证首页、直接资源链接和 HEAD 都被关闭，而不只是少开一个浏览器窗口。
+    for path in ["/", "/index.html", "/app.js", "/styles.css"] {
+        assert_eq!(app.get(path, "").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            app.client
+                .head(format!("{}{path}", app.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        app.get("/api/projects", "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = app.login().await;
+    assert_eq!(app.get("/", &cookie).await.status(), StatusCode::NOT_FOUND);
+    ok_json(app.get("/api/projects", &cookie).await).await;
+    ok_json(app.get("/api/threads", &cookie).await).await;
+    let mut events = app.sse(&cookie).await;
+    let status = events.matching(|event| event["kind"] == "status").await;
+    assert_eq!(status["data"]["connected"], true);
+    drop(events);
+    app.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

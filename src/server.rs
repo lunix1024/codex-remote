@@ -36,6 +36,8 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub tls: Option<(PathBuf, PathBuf)>,
+    /// 默认主机只向 APP 提供 API；显式启用后才向浏览器提供内嵌网页及静态资源。
+    pub web_enabled: bool,
     pub open_browser: bool,
     /// None 表示本次启动生成随机口令；固定值由入口解析，网关不再隐式读取环境。
     pub password: Option<String>,
@@ -49,6 +51,7 @@ struct WebState {
     uploads: Arc<crate::uploads::UploadStore>,
     download_streams: Arc<tokio::sync::Semaphore>,
     secure: bool,
+    web_enabled: bool,
     host_name: String,
     session_changed: Arc<Notify>,
     stopping: watch::Receiver<bool>,
@@ -230,6 +233,11 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
     );
     let method = request.method().as_str().to_string();
     if !path.starts_with("/api/") {
+        // APP 直接调用 /api/，不需要下载网页。默认在静态资源匹配前拒绝整个网页入口，
+        // 同时关闭首页、脚本和样式，避免只是不打开浏览器但仍然对外提供完整网页。
+        if !state.web_enabled {
+            return Err(AppError::new(404, "当前仅提供 APP 连接，网页入口未开启。"));
+        }
         if method != "GET" && method != "HEAD" {
             return Err(AppError::new(405, "不支持此请求方法"));
         }
@@ -707,6 +715,7 @@ pub async fn run(
         uploads,
         download_streams: Arc::new(tokio::sync::Semaphore::new(2)),
         secure: tls.is_some(),
+        web_enabled: config.web_enabled,
         host_name: hostname::get()
             .unwrap_or_default()
             .to_string_lossy()
@@ -735,15 +744,19 @@ pub async fn run(
         }
     });
     println!("\n  ✨ Codex Remote · 已就绪，开工吧！\n");
-    println!("  🌐 本机访问链接：\n     {address}\n");
+    if config.web_enabled {
+        println!("  🌐 网页访问已开启，本机链接：\n     {address}\n");
+    } else {
+        println!("  📱 APP 连接已就绪，将下方链接粘贴到 APP 的主机地址即可。\n");
+    }
     println!("  📱 当前监听网卡的访问链接（可直接粘贴到 APP）：");
     for address in &addresses {
         println!("     {address}");
     }
     println!("     其他设备请选择可互通的局域网或 VPN 地址；连接仍受网络与防火墙影响。\n");
     println!("  💡 保持这个窗口开启，就能随时远程操作。");
-    println!("     按 Ctrl+C 结束网页服务，桌面任务会继续运行。\n");
-    if config.open_browser {
+    println!("     按 Ctrl+C 停止连接服务，桌面任务会继续运行。\n");
+    if config.web_enabled && config.open_browser {
         open_browser(&address);
     }
     // 启动链接只用于终端与打开浏览器，长期运行的鉴权状态不持有该明文链接。
@@ -764,7 +777,7 @@ pub async fn run(
     rpc.close();
     polling.abort();
     shutdown_task.abort();
-    result.map_err(|_| AppError::internal("网页服务已停止：监听或连接处理失败。"))
+    result.map_err(|_| AppError::internal("主机服务已停止：监听或连接处理失败。"))
 }
 
 /// 通配监听时列出同地址族的全部本机单播 IP，包含局域网、VPN 和虚拟网卡。

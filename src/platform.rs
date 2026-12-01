@@ -59,19 +59,23 @@ pub fn startup_lock(runtime: &Path) -> Result<StartupLock> {
         .create(true)
         .truncate(false)
         .open(&path)?;
-    file.try_lock_exclusive()
-        .map_err(|_| AppError::new(409, "已有网页服务正在运行，请先在原窗口按 Ctrl+C 停止。"))?;
+    file.try_lock_exclusive().map_err(|_| {
+        AppError::new(
+            409,
+            "主机服务已经在运行啦，请先在原窗口按 Ctrl+C 停止后再试。",
+        )
+    })?;
     let mut previous = String::new();
     file.read_to_string(&mut previous)?;
     if !previous.trim().is_empty() {
         let pid: u32 = previous
             .trim()
             .parse()
-            .map_err(|_| AppError::new(409, "网页启动锁内容异常，请检查运行目录。"))?;
+            .map_err(|_| AppError::new(409, "主机启动锁内容异常，请检查运行目录。"))?;
         if pid == 0 || process_exists(pid) {
             return Err(AppError::new(
                 409,
-                "已有网页服务正在运行，请先在原窗口按 Ctrl+C 停止。",
+                "主机服务已经在运行啦，请先在原窗口按 Ctrl+C 停止后再试。",
             ));
         }
     }
