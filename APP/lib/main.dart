@@ -308,16 +308,26 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
-  Future<void> submit() async {
-    // 主机生成的网页登录链接也能粘贴；验证成功后只写入系统安全存储。
-    var secret = password.text;
-    final uri = Uri.tryParse(server.text.trim());
-    final tokens = [...?uri?.queryParametersAll['token']];
-    if (uri != null && uri.fragment.isNotEmpty) {
-      tokens.addAll(Uri(query: uri.fragment).queryParametersAll['token'] ?? []);
+  /// 粘贴完整链接后立即填好两个字段；新链接的口令覆盖旧值，避免切换主机时用错 Token。
+  /// 普通地址和编辑中的不完整链接不改写，最终错误由登录流程统一展示。
+  void extractLoginLink() {
+    try {
+      final connection = connectionInput(server.text);
+      if (connection.token == null) return;
+      password.text = connection.token!;
+      final address = connection.address.toString();
+      server.value = TextEditingValue(
+        text: address,
+        selection: TextSelection.collapsed(offset: address.length),
+      );
+    } on ApiException {
+      // 输入过程中允许尚未完成的 URL，避免逐字输入时弹出错误或打断光标。
     }
-    if (secret.isEmpty && tokens.length == 1) secret = tokens.single;
-    await widget.w.login(server.text, secret);
+  }
+
+  Future<void> submit() async {
+    extractLoginLink();
+    await widget.w.login(server.text, password.text);
     if (mounted && widget.w.ready) password.clear();
   }
 
@@ -354,10 +364,11 @@ class _LoginPageState extends State<LoginPage> {
                         enabled: !widget.w.loginBusy,
                         keyboardType: TextInputType.url,
                         autocorrect: false,
+                        onChanged: (_) => extractLoginLink(),
                         decoration: const InputDecoration(
                           labelText: '主机地址',
                           hintText: 'http://192.168.1.100:3210',
-                          helperText: '手机和主机需在同一网络或通过 VPN 互通',
+                          helperText: '粘贴登录链接，自动填写 Token',
                         ),
                       ),
                       const SizedBox(height: 20),

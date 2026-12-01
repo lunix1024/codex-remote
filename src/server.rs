@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::{
     convert::Infallible,
     future::Future,
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -671,6 +671,25 @@ pub async fn run(
     let (auth, password) = Auth::open_with_password(&config.runtime, config.password).await?;
     // 地址也在创建连接和后台任务前检查，配置错误不会留下轮询或关闭等待任务。
     let address = login_address(&config.host, config.port, tls.is_some(), &password)?;
+    // 使用已绑定的地址族筛选网卡，避免将 IPv6 地址打印给只监听 IPv4 的服务。
+    // 枚举失败不影响服务启动，至少仍显示可以在本机打开的登录链接。
+    let bound = listener.local_addr()?;
+    let interfaces = match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            // 已断开或停用的网卡不具有当前可用的访问链路，不展示其残留地址。
+            .filter(|interface| interface.is_oper_up())
+            .map(|interface| interface.ip())
+            .collect(),
+        Err(_) => {
+            eprintln!("无法枚举本机网卡，请使用主机实际 IP 和监听端口访问。");
+            Vec::new()
+        }
+    };
+    let addresses = access_hosts(bound.ip(), interfaces)
+        .iter()
+        .map(|host| login_address(&host.to_string(), bound.port(), tls.is_some(), &password))
+        .collect::<Result<Vec<_>>>()?;
     drop(password);
     let operations = OperationStore::open(config.runtime.join("operations.json")).await?;
     let uploads = crate::uploads::UploadStore::open(config.runtime.clone()).await?;
@@ -716,7 +735,12 @@ pub async fn run(
         }
     });
     println!("\n  ✨ Codex Remote · 已就绪，开工吧！\n");
-    println!("  🌐 点击下面的链接，直接进入工作台：\n     {address}\n");
+    println!("  🌐 本机访问链接：\n     {address}\n");
+    println!("  📱 当前监听网卡的访问链接（可直接粘贴到 APP）：");
+    for address in &addresses {
+        println!("     {address}");
+    }
+    println!("     其他设备请选择可互通的局域网或 VPN 地址；连接仍受网络与防火墙影响。\n");
     println!("  💡 保持这个窗口开启，就能随时远程操作。");
     println!("     按 Ctrl+C 结束网页服务，桌面任务会继续运行。\n");
     if config.open_browser {
@@ -724,6 +748,7 @@ pub async fn run(
     }
     // 启动链接只用于终端与打开浏览器，长期运行的鉴权状态不持有该明文链接。
     drop(address);
+    drop(addresses);
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let result = if let Some(tls) = tls {
         axum_server::from_tcp_rustls(listener, tls)
@@ -740,6 +765,31 @@ pub async fn run(
     polling.abort();
     shutdown_task.abort();
     result.map_err(|_| AppError::internal("网页服务已停止：监听或连接处理失败。"))
+}
+
+/// 通配监听时列出同地址族的全部本机单播 IP，包含局域网、VPN 和虚拟网卡。
+/// 指定网卡时只列出真正绑定的地址，不宣称其他网卡也能接收连接；排序去重保证输出稳定。
+/// IPv6 链路本地地址需要作用域编号，普通浏览器链接无法通用表达，因此不生成误导链接。
+fn access_hosts(bound: IpAddr, interfaces: Vec<IpAddr>) -> Vec<IpAddr> {
+    if !bound.is_unspecified() {
+        return vec![bound];
+    }
+    let loopback = if bound.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    };
+    let mut hosts = vec![loopback];
+    hosts.extend(interfaces.into_iter().filter(|ip| {
+        ip.is_ipv4() == bound.is_ipv4()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V4(ip) if *ip == Ipv4Addr::BROADCAST)
+            && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+    }));
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
 }
 
 /// 自动登录口令放入 URL 片段，浏览器不会把它随静态页面请求发送给服务器。
@@ -802,6 +852,43 @@ fn open_browser(address: &str) {
 mod tests {
     use super::*;
     #[test]
+    fn access_links_include_all_bound_interfaces_without_duplicates() {
+        // 使用多网卡、VPN 和无效地址夹具，验证不会遗漏可用 IPv4，也不会打印未监听的 IPv6。
+        let interfaces = [
+            "192.168.1.10",
+            "10.8.0.2",
+            "192.168.1.10",
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "2001:db8::1",
+        ]
+        .map(|ip| ip.parse().unwrap())
+        .to_vec();
+        let hosts = access_hosts("0.0.0.0".parse().unwrap(), interfaces.clone());
+        assert_eq!(
+            hosts,
+            ["10.8.0.2", "127.0.0.1", "192.168.1.10"].map(|ip| ip.parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            access_hosts("192.168.1.10".parse().unwrap(), interfaces),
+            vec!["192.168.1.10".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            access_hosts("0.0.0.0".parse().unwrap(), Vec::new()),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+        let ipv6 = ["::", "::1", "fe80::1", "2001:db8::1", "192.168.1.10"]
+            .map(|ip| ip.parse().unwrap())
+            .to_vec();
+        assert_eq!(
+            access_hosts("::".parse().unwrap(), ipv6),
+            ["::1", "2001:db8::1"].map(|ip| ip.parse::<IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
     fn login_link_round_trips_special_passwords_without_query_secrets() {
         let password = "青春出发 密码&+?#%= /2026";
         for (host, secure, expected_host) in [
@@ -830,6 +917,11 @@ mod tests {
         assert_eq!(verify_origin(&headers, true).unwrap_err().status, 403);
         headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
         assert_eq!(verify_origin(&headers, false).unwrap_err().status, 403);
+        // 同源校验不限制客户端 IP，浏览器通过局域网地址访问时也应通过。
+        headers.remove("sec-fetch-site");
+        headers.insert("host", "192.168.1.10:3210".parse().unwrap());
+        headers.insert("origin", "http://192.168.1.10:3210".parse().unwrap());
+        assert!(verify_origin(&headers, false).is_ok());
     }
     #[test]
     fn approval_identifier_decoding_is_literal_and_checked() {

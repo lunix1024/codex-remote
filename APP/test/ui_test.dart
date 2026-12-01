@@ -12,6 +12,34 @@ import 'package:codex_remote/workbench.dart';
 
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+  testWidgets('粘贴登录链接立即拆分地址和 Token 并覆盖旧口令', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final w = Workbench(await SharedPreferences.getInstance());
+    addTearDown(w.dispose);
+    // 只渲染登录页，不访问真实主机；从控件输入验证实际粘贴使用的 onChanged 路径。
+    await tester.pumpWidget(MaterialApp(home: LoginPage(w: w)));
+    final fields = find.byType(TextField);
+    const token = ' 中文 &+?#%= /2026 ';
+    final encoded = Uri(queryParameters: {'token': token}).query;
+    await tester.enterText(fields.at(1), '旧口令');
+    for (final separator in ['#', '?']) {
+      await tester.enterText(
+        fields.at(0),
+        'http://192.168.1.10:3210/$separator$encoded',
+      );
+      await tester.pump();
+      expect(
+        tester.widget<TextField>(fields.at(0)).controller!.text,
+        'http://192.168.1.10:3210/',
+      );
+      expect(tester.widget<TextField>(fields.at(1)).controller!.text, token);
+    }
+    await tester.enterText(fields.at(0), 'http://10.8.0.2:3210/');
+    expect(tester.widget<TextField>(fields.at(1)).controller!.text, token);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('会话顶部显示按工作目录匹配的项目名称', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final w = Workbench(await SharedPreferences.getInstance());

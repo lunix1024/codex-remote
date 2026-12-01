@@ -204,6 +204,24 @@ void main() {
     expect(cookieSeen, isTrue);
     expect(w.projects.single['id'], 'project');
   });
+  test('带 Token 的链接优先于旧口令，登录与安全存储使用提取结果', () async {
+    const token = ' 中文 &+?#%= /2026 ';
+    final encoded = Uri(queryParameters: {'token': token}).query;
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.login('http://127.0.0.1:${server.port}/#$encoded', '旧口令');
+    expect(reopened.ready, isTrue);
+    expect(loginTokens.last, token);
+    expect(reopened.address, 'http://127.0.0.1:${server.port}/');
+    final saved = object(
+      jsonDecode(
+        (await const FlutterSecureStorage().read(key: 'last-connection'))!,
+      ),
+    );
+    expect(saved['token'], token);
+    expect(saved['address'], reopened.address);
+    expect(prefs.getString('server'), reopened.address);
+  });
   test('成功登录后在安全存储保留最后一次连接供下次启动使用', () async {
     final saved = await const FlutterSecureStorage().read(
       key: 'last-connection',

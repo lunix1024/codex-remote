@@ -61,6 +61,30 @@ Uri serverAddress(String input) {
   );
 }
 
+/// 登录页与实际请求共用解析规则，兼容终端的 #token= 和旧式 ?token= 链接。
+/// 只解码一次，保留口令中的中文、空格和加号；多个 token 含义不明确，不能静默猜选。
+/// 地址始终使用去掉查询和片段的根地址，避免口令进入普通设置或后续 API URL。
+({Uri address, String? token}) connectionInput(String input) {
+  try {
+    final address = serverAddress(input);
+    final uri = Uri.parse(input.trim());
+    final tokens = [
+      ...?uri.queryParametersAll['token'],
+      if (uri.fragment.isNotEmpty)
+        ...?Uri(query: uri.fragment).queryParametersAll['token'],
+    ];
+    if (tokens.length > 1) {
+      throw ApiException('登录链接包含多个 Token，请只保留一个。');
+    }
+    if (tokens.length == 1 && tokens.single.isEmpty) {
+      throw ApiException('登录链接中的 Token 为空，请重新复制完整链接。');
+    }
+    return (address: address, token: tokens.isEmpty ? null : tokens.single);
+  } on FormatException {
+    throw ApiException('登录链接格式无效，请重新复制完整链接。');
+  }
+}
+
 /// Cookie 仅保存在当前进程内存中。地址切换会创建新实例，不向另一台主机泄露登录态。
 /// 普通请求与 SSE 使用独立连接池，避免长连接占用普通接口的连接名额。
 class RemoteApi {

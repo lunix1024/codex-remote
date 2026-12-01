@@ -57,7 +57,9 @@ fn configured_password(directory: &Path) -> Result<Option<String>> {
 
 fn options(args: &[OsString], password: Option<String>) -> Result<Options> {
     let mut result = Options {
-        host: std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+        // 默认监听全部 IPv4 网卡，局域网、VPN 和端口转发均可连接；登录仍需访问口令。
+        // 保留 HOST / --host，方便有需要时显式指定某张网卡或仅开放本机。
+        host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into()),
         port: std::env::var("PORT")
             .unwrap_or_else(|_| "3210".into())
             .parse()

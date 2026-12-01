@@ -138,7 +138,10 @@ class Workbench extends ChangeNotifier {
     emit();
     final generation = ++_session;
     try {
-      final base = serverAddress(input);
+      // 所有登录入口统一拆分链接；链接中明确携带的 Token 优先于已记住或手填的旧口令。
+      final connection = connectionInput(input);
+      final base = connection.address;
+      password = connection.token ?? password;
       api?.close();
       final client = RemoteApi(base);
       api = client;
