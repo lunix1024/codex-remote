@@ -21,7 +21,7 @@ pub async fn write_json(path: &Path, value: &Value) -> Result<()> {
         .parent()
         .ok_or_else(|| AppError::internal("记录文件缺少父目录"))?;
     fs::create_dir_all(parent).await?;
-    let temporary = parent.join(format!(".remote-codex-{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!(".codex-remote-{}.tmp", uuid::Uuid::new_v4()));
     let result = async {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);

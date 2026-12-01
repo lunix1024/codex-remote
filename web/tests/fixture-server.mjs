@@ -13,7 +13,7 @@ const password = 'shadcn-local-fixture-2026'
 const streams = new Set()
 const operations = new Map()
 const calls = []
-const projects = [{ id: 'remote', name: 'remote-codex', path: 'D:\\work\\my\\remote-codex' }, { id: 'design', name: 'design-system', path: 'D:\\work\\design-system' }]
+const projects = [{ id: 'remote', name: 'codex-remote', path: 'D:\\work\\my\\codex-remote' }, { id: 'design', name: 'design-system', path: 'D:\\work\\design-system' }]
 const capabilities = { send: true, steer: true, interrupt: true, approvals: true }
 const now = Math.floor(Date.now() / 1000)
 
@@ -96,7 +96,7 @@ const turns = new Map([
     // 连续混合活动与中间正文用于验收外层分组；全部只是固定文本，不会执行命令或修改文件。
     { id: 'file-intro', type: 'fileChange', status: 'completed', changes: [{ path: 'web/src/components/timeline.tsx', diff: '+ 将连续活动收进执行过程' }] },
     { id: 'tool-search', type: 'mcpToolCall', status: 'completed', tool: '检查页面结构', result: { matched: 3 } },
-    { id: 'assistant-code', type: 'agentMessage', text: '网页资源仍然内嵌在 Rust 程序里。构建前端后，再打包应用：\n\n```sh\nnpm run build\ncargo build --release\n```\n\n日常使用继续双击 `remote-codex.exe` 即可。' },
+    { id: 'assistant-code', type: 'agentMessage', text: '网页资源仍然内嵌在 Rust 程序里。构建前端后，再打包应用：\n\n```sh\nnpm run build\ncargo build --release\n```\n\n日常使用继续双击 `codex-remote.exe` 即可。' },
     { id: 'tool-final', type: 'commandExecution', status: 'completed', command: '检查静态资源', aggregatedOutput: '资源检查完成' },
     { id: 'tool-failed', type: 'dynamicToolCall', status: 'failed', error: '验收用失败输出，展开执行过程即可查看详情。' },
     { id: 'assistant-summary', type: 'agentMessage', text: '正文仍按顺序展示。上方有一项模拟活动失败，可展开对应的执行过程查看。' },

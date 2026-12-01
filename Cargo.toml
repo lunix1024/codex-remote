@@ -1,9 +1,10 @@
 [package]
-name = "remote-codex"
+name = "codex-remote"
 version = "0.2.1"
 edition = "2021"
 rust-version = "1.89"
 description = "仅使用 Codex App 后端的个人远程操作端"
+repository = "https://github.com/lunix1024/codex-remote"
 publish = false
 
 [dependencies]

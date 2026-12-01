@@ -1,5 +1,7 @@
 # Codex Remote
 
+项目仓库：[lunix1024/codex-remote](https://github.com/lunix1024/codex-remote)。
+
 通过浏览器远程使用 Windows 主机上的 Codex App，在电脑和手机之间继续同一个任务。网页与桌面连接同一个后端，可查看实时回复、发送消息和处理审批。
 
 这是一个非官方的个人工具，与 OpenAI 无隶属关系。当前仅支持 Windows 主机，依赖 Codex App 的实验性 app-server 能力；桌面更新后可能需要适配，已验证范围见[验收记录](docs/首版验收记录.md)。
@@ -22,24 +24,24 @@
 ### 运行条件
 
 - Windows 主机已安装并登录 Codex App。
-- 已获取本项目构建的 `remote-codex.exe`。源码仓库不包含该文件，首次使用可按[源码构建](#源码构建)生成。
+- 已获取本项目构建的 `codex-remote.exe`。源码仓库不包含该文件，首次使用可按[源码构建](#源码构建)生成。
 - 程序所在目录可写，用于保存配置和 `.runtime` 运行数据。
 
 ### 启动与登录
 
 1. 首次使用前，完成或停止已有任务，正常退出从开始菜单等入口独立启动的 Codex App。
-2. 双击 `remote-codex.exe`。程序会启动共享桌面连接，或复用之前由本项目启动的连接，并自动打开网页。
+2. 双击 `codex-remote.exe`。程序会启动共享桌面连接，或复用之前由本项目启动的连接，并自动打开网页。
 3. 默认访问地址为 <http://127.0.0.1:3210>。终端显示的完整链接可直接登录；手动登录时，口令见程序同目录的 `.runtime/access.txt`。
 
 未配置固定口令时，每次启动生成新口令，旧链接随之失效。需要保持口令不变时，使用下方的配置文件；请勿分享带登录口令的链接。
 
-在网页服务终端按 `Ctrl+C` 可停止网页服务，桌面和正在执行的任务继续运行。后续仍通过 `remote-codex.exe` 启动；从开始菜单独立启动的 Codex App 不会自动共享连接。重启网页服务后需要重新登录，即使使用固定口令也一样。
+在网页服务终端按 `Ctrl+C` 可停止网页服务，桌面和正在执行的任务继续运行。后续仍通过 `codex-remote.exe` 启动；从开始菜单独立启动的 Codex App 不会自动共享连接。重启网页服务后需要重新登录，即使使用固定口令也一样。
 
 ## 配置
 
 ### 固定登录口令
 
-将 [remote-codex.json.example](remote-codex.json.example) 复制为 `remote-codex.exe` 同目录的 `remote-codex.json`，替换示例口令后双击启动：
+将 [codex-remote.json.example](codex-remote.json.example) 复制为 `codex-remote.exe` 同目录的 `codex-remote.json`，替换示例口令后双击启动：
 
 ```json
 {
@@ -51,14 +53,14 @@
 
 固定口令支持 12–512 个 UTF-16 字符单位，空格和特殊字符原样保留；以 `--` 开头的口令需通过配置文件或环境变量设置。
 
-口令优先级：`--password` > `REMOTE_CODEX_PASSWORD` > `remote-codex.json`；全部未配置时每次启动生成新口令。配置文件存在时必须格式正确，即使使用更高优先级的口令也会检查。所有配置修改后需重启网页服务生效。
+口令优先级：`--password` > `CODEX_REMOTE_PASSWORD` > `codex-remote.json`；全部未配置时每次启动生成新口令。配置文件存在时必须格式正确，即使使用更高优先级的口令也会检查。所有配置修改后需重启网页服务生效。
 
 ### 命令行参数
 
 在程序目录打开终端，例如在 Windows 命令提示符中：
 
 ```cmd
-remote-codex.exe --host 127.0.0.1 --port 3210 --no-open
+codex-remote.exe --host 127.0.0.1 --port 3210 --no-open
 ```
 
 | 参数 | 用途 / 默认行为 |
@@ -78,22 +80,22 @@ remote-codex.exe --host 127.0.0.1 --port 3210 --no-open
 | --- | --- |
 | `HOST` | 监听地址，默认 `127.0.0.1` |
 | `PORT` | 监听端口，默认 `3210`，范围 `1–65535` |
-| `REMOTE_CODEX_PASSWORD` | 固定访问口令，未设置时读取配置文件或随机生成 |
-| `REMOTE_CODEX_DESKTOP_EXE` | Codex App 桌面程序的绝对路径；默认从当前 Windows 用户的安装信息自动发现 |
+| `CODEX_REMOTE_PASSWORD` | 固定访问口令，未设置时读取配置文件或随机生成 |
+| `CODEX_REMOTE_DESKTOP_EXE` | Codex App 桌面程序的绝对路径；默认从当前 Windows 用户的安装信息自动发现 |
 | `TLS_CERT` | HTTPS 的 PEM 证书路径，必须与 `TLS_KEY` 同时设置；默认使用 HTTP |
 | `TLS_KEY` | HTTPS 的 PEM 私钥路径 |
-| `REMOTE_CODEX_RUNTIME_DIR` | 运行数据目录，默认程序同目录的 `.runtime`；`cargo run` 时默认项目根目录下的 `.runtime` |
+| `CODEX_REMOTE_RUNTIME_DIR` | 运行数据目录，默认程序同目录的 `.runtime`；`cargo run` 时默认项目根目录下的 `.runtime` |
 
 完整变量示例见 [.env.example](.env.example)。**程序不会自动读取 `.env` 文件**，请在启动终端或 Windows 环境变量中设置。
 
-`remote-codex.json` 和 `.runtime/` 含口令、连接令牌及运行记录，已加入 `.gitignore`，请勿分享或提交。`.runtime/access.txt` 仅记录当前口令，修改它不会改变登录口令。
+`codex-remote.json` 和 `.runtime/` 含口令、连接令牌及运行记录，已加入 `.gitignore`，请勿分享或提交。`.runtime/access.txt` 仅记录当前口令，修改它不会改变登录口令。
 
 ## 手机与远程访问
 
 默认监听 `127.0.0.1`，仅本机可访问。手机与主机在同一内网，或通过 VPN 互通时，可先停止网页服务，再使用主机的内网 IPv4 地址启动：
 
 ```cmd
-remote-codex.exe --host 192.168.1.100 --port 3210
+codex-remote.exe --host 192.168.1.100 --port 3210
 ```
 
 将示例地址替换为主机实际地址，并确保 Windows 防火墙允许对应端口。手机打开终端显示的完整链接即可登录。
@@ -105,7 +107,7 @@ remote-codex.exe --host 192.168.1.100 --port 3210
 ```cmd
 set "TLS_CERT=C:\certs\server.crt"
 set "TLS_KEY=C:\certs\server.key"
-remote-codex.exe --host 192.168.1.100 --port 3210
+codex-remote.exe --host 192.168.1.100 --port 3210
 ```
 
 两项必须同时设置，证书需匹配实际访问的地址并受浏览器信任。启用后使用 `https://` 访问。
@@ -134,10 +136,10 @@ npm --prefix web test
 npm --prefix web run build
 cargo test --locked
 cargo build --release --locked
-copy /Y target\release\remote-codex.exe remote-codex.exe
+copy /Y target\release\codex-remote.exe codex-remote.exe
 ```
 
-完成后双击根目录的 `remote-codex.exe` 即可运行。构建所用工具无需安装在手机或其他访问设备上。
+完成后双击根目录的 `codex-remote.exe` 即可运行。构建所用工具无需安装在手机或其他访问设备上。
 
 更新已有程序时，先停止使用该 EXE 的网页服务，再替换文件。修改网页后需要先构建网页，再构建 Rust 程序，才能将新页面打包进 EXE。
 
@@ -157,7 +159,7 @@ copy /Y target\release\remote-codex.exe remote-codex.exe
 
 **提示 Codex 桌面仍在独立运行**
 
-先完成或停止已有任务，正常退出 Codex App，再通过 `remote-codex.exe` 启动。程序不会强制关闭独立桌面。
+先完成或停止已有任务，正常退出 Codex App，再通过 `codex-remote.exe` 启动。程序不会强制关闭独立桌面。
 
 **提示网页地址无法使用**
 
@@ -165,7 +167,7 @@ copy /Y target\release\remote-codex.exe remote-codex.exe
 
 **修改配置后口令没有变化**
 
-确认修改的是 EXE 同目录的 `remote-codex.json`，而非 `.runtime/access.txt`。检查是否有参数或 `REMOTE_CODEX_PASSWORD` 覆盖配置，然后重启网页服务。
+确认修改的是 EXE 同目录的 `codex-remote.json`，而非 `.runtime/access.txt`。检查是否有参数或 `CODEX_REMOTE_PASSWORD` 覆盖配置，然后重启网页服务。
 
 **本机能打开，手机或公网地址无法打开**
 
@@ -173,7 +175,7 @@ copy /Y target\release\remote-codex.exe remote-codex.exe
 
 **桌面升级后无法连接**
 
-可先执行 `remote-codex.exe --check --no-pause` 检查安装发现结果。该检查不验证完整共享连接；进一步定位时请记录 Codex App 版本、启动错误和复现步骤。
+可先执行 `codex-remote.exe --check --no-pause` 检查安装发现结果。该检查不验证完整共享连接；进一步定位时请记录 Codex App 版本、启动错误和复现步骤。
 
 ## 反馈与参与
 

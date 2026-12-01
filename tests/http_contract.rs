@@ -2,7 +2,7 @@
 //! 所有项目、会话和审批都是内存 fixture；不启动桌面、不读取用户运行目录、不请求模型。
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
-use remote_codex::{desktop::AttachedConnection, server};
+use codex_remote::{desktop::AttachedConnection, server};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use std::{
@@ -140,7 +140,7 @@ async fn image_preview_compresses_only_large_images_and_original_is_explicit() {
         .write_to(&mut encoded, image::ImageFormat::Png)
         .unwrap();
     let original = encoded.into_inner();
-    assert!(original.len() > remote_codex::image_preview::ORIGINAL_THRESHOLD);
+    assert!(original.len() > codex_remote::image_preview::ORIGINAL_THRESHOLD);
     let path = app.attachment_fixture("large.png", b"local preflight", &original);
     let url = app.attachment_url(&path);
     let preview_url = format!("{url}&preview=image");
@@ -276,7 +276,7 @@ async fn attachments_require_auth_and_read_only_safe_preview_through_rpc() {
     }
     assert_eq!(app.backend.count("fs/readFile"), reads);
 
-    let text = vec![b'x'; remote_codex::attachments::MAX_TEXT_BYTES + 1];
+    let text = vec![b'x'; codex_remote::attachments::MAX_TEXT_BYTES + 1];
     let text_path = app.attachment_fixture("long-text.txt", &text, &text);
     assert_eq!(
         app.get(&app.attachment_url(&text_path), &cookie)
@@ -334,7 +334,7 @@ async fn attachments_reject_paths_missing_files_and_size_before_rpc_and_map_upst
     let oversized = app._directory.path().join("oversized.bin");
     std::fs::File::create(&oversized)
         .unwrap()
-        .set_len(remote_codex::attachments::MAX_FILE_BYTES as u64 + 1)
+        .set_len(codex_remote::attachments::MAX_FILE_BYTES as u64 + 1)
         .unwrap();
     assert_eq!(
         app.get(&app.attachment_url(oversized.to_str().unwrap()), &cookie)
@@ -676,7 +676,7 @@ fn handle_rpc(
 struct Harness {
     _directory: tempfile::TempDir,
     backend: Backend,
-    task: Option<JoinHandle<remote_codex::error::Result<()>>>,
+    task: Option<JoinHandle<codex_remote::error::Result<()>>>,
     stop: Option<oneshot::Sender<()>>,
     client: Client,
     base: String,

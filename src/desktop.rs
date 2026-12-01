@@ -182,7 +182,7 @@ pub async fn probe(record: &AttachedConnection) -> Result<()> {
             tokio_tungstenite::connect_async_with_config(request, Some(config), false)
                 .await
                 .map_err(|_| AppError::internal("无法连接桌面共享后端。"))?;
-        socket.send(Message::text(json!({"id":"desktop-launch-check","method":"initialize","params":{"clientInfo":{"name":"remote_codex_launch_check","version":env!("CARGO_PKG_VERSION")}}}).to_string())).await.map_err(|_| AppError::internal("桌面共享连接初始化失败。"))?;
+        socket.send(Message::text(json!({"id":"desktop-launch-check","method":"initialize","params":{"clientInfo":{"name":"codex_remote_launch_check","version":env!("CARGO_PKG_VERSION")}}}).to_string())).await.map_err(|_| AppError::internal("桌面共享连接初始化失败。"))?;
         while let Some(message) = socket.next().await {
             let message = message.map_err(|_| AppError::internal("桌面共享连接初始化失败。"))?;
             match message {
@@ -396,7 +396,7 @@ fn manifest_executable(text: &str) -> Option<PathBuf> {
 }
 
 pub async fn check() -> Result<DesktopInstallation> {
-    let explicit = std::env::var_os("REMOTE_CODEX_DESKTOP_EXE").map(PathBuf::from);
+    let explicit = std::env::var_os("CODEX_REMOTE_DESKTOP_EXE").map(PathBuf::from);
     let candidates = if let Some(path) = explicit {
         vec![path]
     } else {
@@ -524,14 +524,14 @@ pub fn desktop_command(
         "CODEX_APP_SERVER_WS_URL",
         "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
         "CODEX_APP_RUNTIME_CLI_PATH",
-        "REMOTE_CODEX_ATTACH_FILE",
+        "CODEX_REMOTE_ATTACH_FILE",
         "CODEX_CLI_PATH",
         "CODEX_APP_SERVER_FORCE_CLI",
-        "REMOTE_CODEX_NODE_BINARY",
-        "REMOTE_CODEX_DESKTOP_ADAPTER",
-        "REMOTE_CODEX_DESKTOP_BINARY",
-        "REMOTE_CODEX_DESKTOP_RUNTIME",
-        "REMOTE_CODEX_INTERNAL_MODE",
+        "CODEX_REMOTE_NODE_BINARY",
+        "CODEX_REMOTE_DESKTOP_ADAPTER",
+        "CODEX_REMOTE_DESKTOP_BINARY",
+        "CODEX_REMOTE_DESKTOP_RUNTIME",
+        "CODEX_REMOTE_INTERNAL_MODE",
     ];
     for (key, _) in std::env::vars_os() {
         if replaced
@@ -544,9 +544,9 @@ pub fn desktop_command(
     command
         .env("CODEX_CLI_PATH", exe)
         .env("CODEX_APP_SERVER_FORCE_CLI", "1")
-        .env("REMOTE_CODEX_INTERNAL_MODE", "adapter")
-        .env("REMOTE_CODEX_DESKTOP_BINARY", &installation.binary)
-        .env("REMOTE_CODEX_DESKTOP_RUNTIME", directory);
+        .env("CODEX_REMOTE_INTERNAL_MODE", "adapter")
+        .env("CODEX_REMOTE_DESKTOP_BINARY", &installation.binary)
+        .env("CODEX_REMOTE_DESKTOP_RUNTIME", directory);
     #[cfg(windows)]
     command.creation_flags(
         windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP

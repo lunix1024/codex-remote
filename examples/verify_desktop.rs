@@ -1,7 +1,7 @@
 //! 使用独立 Electron 数据目录和 CODEX_HOME 验证真实桌面 GUI 接入 Rust 适配器。
 //! 不复制账号、不创建会话、不发送模型任务；清理只针对本次 spawn 返回的 GUI PID 树。
 
-use remote_codex::{desktop, platform, rpc::Rpc, storage};
+use codex_remote::{desktop, platform, rpc::Rpc, storage};
 use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::fs::create_dir(&home).await?;
     tokio::fs::create_dir(&app_data).await?;
     let installation = desktop::check().await?;
-    let exe = root.join("target/debug/remote-codex.exe");
+    let exe = root.join("target/debug/codex-remote.exe");
     if !exe.is_file() {
         return Err("请先运行 cargo build，生成 Rust 主程序".into());
     }

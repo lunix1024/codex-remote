@@ -12,7 +12,7 @@ use subtle::ConstantTimeEq;
 use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
 
 const EXPIRES_MS: u64 = 12 * 60 * 60 * 1000;
-const COOKIE: &str = "remote_codex_session";
+const COOKIE: &str = "codex_remote_session";
 struct Failure {
     count: usize,
     until: u64,
@@ -42,7 +42,7 @@ fn token_hash(token: &str) -> String {
 fn read_token(cookie: &str) -> Option<&str> {
     cookie
         .split(';')
-        .find_map(|part| part.trim().strip_prefix("remote_codex_session="))
+        .find_map(|part| part.trim().strip_prefix("codex_remote_session="))
         .filter(|value| {
             value.len() == 43
                 && value
@@ -229,7 +229,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!auth.authenticated("").await);
-        assert!(!auth.authenticated("remote_codex_session=forged").await);
+        assert!(!auth.authenticated("codex_remote_session=forged").await);
         assert_eq!(
             auth.login("127.0.0.1", json!("wrong-password"), false)
                 .await

@@ -444,7 +444,7 @@ class _LoginPageState extends State<LoginPage> {
                 ),
                 const SizedBox(height: 24),
                 Text(
-                  '主机先运行 remote-codex.exe。口令见主机的 .runtime/access.txt。公网连接请使用 HTTPS 或加密 VPN。',
+                  '主机先运行 codex-remote.exe。口令见主机的 .runtime/access.txt。公网连接请使用 HTTPS 或加密 VPN。',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],

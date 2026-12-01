@@ -1,4 +1,4 @@
-use remote_codex::{
+use codex_remote::{
     adapter, auth, desktop,
     error::{AppError, Result},
     platform, server,
@@ -33,14 +33,14 @@ struct FileConfig {
 /// 文件不存在时保留原有随机口令行为；文件存在但无法读取或格式错误时明确停止启动。
 /// 不拼接底层解析错误，因为其中可能包含用户填写的口令或配置正文。
 fn configured_password(directory: &Path) -> Result<Option<String>> {
-    let path = directory.join("remote-codex.json");
+    let path = directory.join("codex-remote.json");
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(AppError::new(
                 400,
-                "无法读取 remote-codex.json，请检查文件权限及 UTF-8 编码。",
+                "无法读取 codex-remote.json，请检查文件权限及 UTF-8 编码。",
             ));
         }
     };
@@ -49,7 +49,7 @@ fn configured_password(directory: &Path) -> Result<Option<String>> {
         serde_json::from_str(content.trim_start_matches('\u{feff}')).map_err(|_| {
             AppError::new(
                 400,
-                "remote-codex.json 格式无效，请使用仅包含 password 字符串字段的 JSON 对象。",
+                "codex-remote.json 格式无效，请使用仅包含 password 字符串字段的 JSON 对象。",
             )
         })?;
     Ok(Some(config.password))
@@ -110,7 +110,7 @@ fn options(args: &[OsString], password: Option<String>) -> Result<Options> {
             _ => {
                 return Err(AppError::new(
                     400,
-                    "有参数没认出来，运行 remote-codex.exe --help 查看可用参数。",
+                    "有参数没认出来，运行 codex-remote.exe --help 查看可用参数。",
                 ))
             }
         }
@@ -157,7 +157,7 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
         println!("检查完成。Rust 程序无需现场编译包装入口，未启动桌面或模型任务。");
         return Ok(());
     }
-    let runtime = std::env::var_os("REMOTE_CODEX_RUNTIME_DIR")
+    let runtime = std::env::var_os("CODEX_REMOTE_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| application_directory(&exe).join(".runtime"));
     tokio::fs::create_dir_all(&runtime).await?;
@@ -174,7 +174,7 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
         )
     })?;
     let attached = if internal == Some("serve") {
-        let file = std::env::var_os("REMOTE_CODEX_ATTACH_FILE")
+        let file = std::env::var_os("CODEX_REMOTE_ATTACH_FILE")
             .ok_or_else(|| AppError::new(400, "缺少桌面连接记录。"))?;
         let connection = desktop::load_attached(Path::new(&file)).await?;
         desktop::probe(&connection).await?;
@@ -212,7 +212,7 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let internal = std::env::var("REMOTE_CODEX_INTERNAL_MODE").ok();
+    let internal = std::env::var("CODEX_REMOTE_INTERNAL_MODE").ok();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(value) => value,
         Err(_) => {
@@ -233,7 +233,7 @@ fn main() {
         std::process::exit(code);
     }
     if args.iter().any(|value| value == "--help" || value == "-h") {
-        println!("✨ Codex Remote · 双击就能开工\n\n用法：remote-codex.exe [--host 地址] [--port 端口] [--password 固定口令] [--check] [--open] [--no-open] [--no-pause]\n\n默认自动打开工作台网页；--no-open 可关闭自动打开。\n未配置时每次启动生成新口令，终端链接也可直接登录。\n固定口令可写入程序同目录的 remote-codex.json：{{\"password\":\"至少12个字符的口令\"}}。\n优先级：--password 参数 > REMOTE_CODEX_PASSWORD 环境变量 > 配置文件；固定口令支持 12 至 512 个 UTF-16 字符单位。");
+        println!("✨ Codex Remote · 双击就能开工\n\n用法：codex-remote.exe [--host 地址] [--port 端口] [--password 固定口令] [--check] [--open] [--no-open] [--no-pause]\n\n默认自动打开工作台网页；--no-open 可关闭自动打开。\n未配置时每次启动生成新口令，终端链接也可直接登录。\n固定口令可写入程序同目录的 codex-remote.json：{{\"password\":\"至少12个字符的口令\"}}。\n优先级：--password 参数 > CODEX_REMOTE_PASSWORD 环境变量 > 配置文件；固定口令支持 12 至 512 个 UTF-16 字符单位。");
         return;
     }
     let pause = !args.iter().any(|value| value == "--no-pause") && internal.is_none();
@@ -245,7 +245,7 @@ fn main() {
         .and_then(|password| {
             options(
                 &args,
-                std::env::var("REMOTE_CODEX_PASSWORD").ok().or(password),
+                std::env::var("CODEX_REMOTE_PASSWORD").ok().or(password),
             )
         });
     let result = match configured {
@@ -315,7 +315,7 @@ mod tests {
         let password = "  青春出发 固定口令&+?#%= /2026  ";
         // 同时覆盖 BOM、中文、空格及 URL 特殊字符，保证读取文件不会改写登录凭据。
         let content = format!("\u{feff}{}", serde_json::json!({"password": password}));
-        std::fs::write(directory.path().join("remote-codex.json"), content).unwrap();
+        std::fs::write(directory.path().join("codex-remote.json"), content).unwrap();
         let configured = configured_password(directory.path()).unwrap();
         let parsed = options(&[], configured.clone()).unwrap();
         assert_eq!(parsed.password.as_deref(), Some(password));
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn broken_file_config_fails_without_echoing_secrets_or_using_random_password() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("remote-codex.json");
+        let path = directory.path().join("codex-remote.json");
         for content in [
             r#"{"password":"secret-malformed-json""#,
             r#"{"passwrod":"secret-misspelled-field"}"#,

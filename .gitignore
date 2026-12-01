@@ -2,8 +2,8 @@
 .runtime/
 .env
 .env.local
-remote-codex.json
+codex-remote.json
 target/
-remote-codex.exe
+/*.exe
 web/node_modules/
 web/tsconfig.tsbuildinfo

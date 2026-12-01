@@ -181,7 +181,7 @@ impl Rpc {
         let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let init_id = format!("web-init-{epoch}");
         socket.send(Message::Text(json!({ "id":init_id, "method":"initialize", "params": {
-            "clientInfo": {"name":"remote_codex_web", "title":"Codex 远程操作端", "version":env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name":"codex_remote_web", "title":"Codex 远程操作端", "version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true,"requiredHumanApproval":true}
         }}).to_string().into())).await.map_err(|_| AppError::new(503, "桌面初始化发送失败"))?;
         let result = tokio::time::timeout(Duration::from_secs(10), async {

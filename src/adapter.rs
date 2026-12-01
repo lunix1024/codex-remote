@@ -235,7 +235,7 @@ impl Drop for AdapterFiles {
 
 fn clear_routing(command: &mut tokio::process::Command, binary: &Path) {
     for (key, _) in std::env::vars_os() {
-        if ["CODEX_CLI_PATH", "REMOTE_CODEX_INTERNAL_MODE"]
+        if ["CODEX_CLI_PATH", "CODEX_REMOTE_INTERNAL_MODE"]
             .iter()
             .any(|expected| key.to_string_lossy().eq_ignore_ascii_case(expected))
         {
@@ -302,7 +302,7 @@ async fn relay_logs<R: AsyncRead + Unpin>(
 }
 
 pub async fn run(args: Vec<OsString>) -> Result<i32> {
-    let binary = std::env::var_os("REMOTE_CODEX_DESKTOP_BINARY")
+    let binary = std::env::var_os("CODEX_REMOTE_DESKTOP_BINARY")
         .map(PathBuf::from)
         .ok_or_else(|| AppError::internal("未配置桌面自带后端。"))?;
     if !binary.is_absolute()
@@ -340,7 +340,7 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
             .code()
             .unwrap_or(1));
     }
-    let directory = std::env::var_os("REMOTE_CODEX_DESKTOP_RUNTIME")
+    let directory = std::env::var_os("CODEX_REMOTE_DESKTOP_RUNTIME")
         .map(PathBuf::from)
         .ok_or_else(|| AppError::internal("缺少本次桌面运行目录。"))?;
     if !directory.is_absolute() || !directory.is_dir() {

@@ -1,7 +1,7 @@
 //! 隔离的真实桌面内置后端联调，不复制登录态、不创建会话、不发送模型任务。
 //! 通过本项目 Rust exe 进入真实 adapter 模式，再用完整 HTTP 网关接入同一个进程。
 use base64::Engine;
-use remote_codex::{desktop, platform, server};
+use codex_remote::{desktop, platform, server};
 use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -26,25 +26,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::fs::create_dir(path).await?;
     }
     let installation = desktop::check().await?;
-    let exe = root.join("target/debug/remote-codex.exe");
+    let exe = root.join("target/debug/codex-remote.exe");
     if !exe.is_file() {
         return Err("请先 cargo build 生成 Rust 主程序".into());
     }
     let mut adapter = Command::new(&exe)
         .args(["-c", "features.code_mode_host=true", "app-server"])
-        .env("REMOTE_CODEX_INTERNAL_MODE", "adapter")
-        .env("REMOTE_CODEX_DESKTOP_BINARY", &installation.binary)
-        .env("REMOTE_CODEX_DESKTOP_RUNTIME", &session)
+        .env("CODEX_REMOTE_INTERNAL_MODE", "adapter")
+        .env("CODEX_REMOTE_DESKTOP_BINARY", &installation.binary)
+        .env("CODEX_REMOTE_DESKTOP_RUNTIME", &session)
         .env("CODEX_HOME", &home)
         .env(
             "CODEX_APP_TOOLS_PIPE_PATH",
             format!(
-                "\\\\.\\pipe\\remote-codex-readonly-unused-{}",
+                "\\\\.\\pipe\\codex-remote-readonly-unused-{}",
                 uuid::Uuid::new_v4()
             ),
         )
         .env_remove("CODEX_THREAD_ID")
-        .env_remove("REMOTE_CODEX_ATTACH_FILE")
+        .env_remove("CODEX_REMOTE_ATTACH_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -217,8 +217,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!record_path.exists());
     drop(_lock);
     directory.close()?;
-    let evidence = json!({"implementation":"rust","verifiedAtUnixMs":remote_codex::storage::now_ms(),"modelRequests":0,"createdThreads":0,"existingDesktopTouched":false,"realGuiStarted":false,"bundledRuntime":initialize["result"]["userAgent"],"stdioInitialized":true,"httpAuthenticated":true,"sharedBackend":true,"attachmentRead":{"unicodeTextPreview":true,"imagePreview":true,"downloadDisabled":true,"missingFile404":true},"backendReadableAfterGatewayExit":true,"eofCleanup":true,"temporaryFilesRemoved":true});
-    remote_codex::storage::write_json(
+    let evidence = json!({"implementation":"rust","verifiedAtUnixMs":codex_remote::storage::now_ms(),"modelRequests":0,"createdThreads":0,"existingDesktopTouched":false,"realGuiStarted":false,"bundledRuntime":initialize["result"]["userAgent"],"stdioInitialized":true,"httpAuthenticated":true,"sharedBackend":true,"attachmentRead":{"unicodeTextPreview":true,"imagePreview":true,"downloadDisabled":true,"missingFile404":true},"backendReadableAfterGatewayExit":true,"eofCleanup":true,"temporaryFilesRemoved":true});
+    codex_remote::storage::write_json(
         &root.join("verification/rust-shared-readonly.json"),
         &evidence,
     )

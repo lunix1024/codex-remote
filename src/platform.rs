@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn old_live_lock_is_not_overwritten() {
         let directory =
-            std::env::temp_dir().join(format!("remote-codex-lock-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("codex-remote-lock-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("server.lock");
         std::fs::write(&path, std::process::id().to_string()).unwrap();
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn exclusive_lock_is_released_and_own_record_removed() {
         let directory =
-            std::env::temp_dir().join(format!("remote-codex-lock-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("codex-remote-lock-{}", uuid::Uuid::new_v4()));
         let first = startup_lock(&directory).unwrap();
         assert!(startup_lock(&directory).is_err());
         drop(first);
@@ -253,7 +253,7 @@ mod tests {
     #[ignore = "仅供 Job 生命周期测试启动的隔离子进程"]
     #[cfg(windows)]
     fn job_owner_fixture() {
-        if std::env::var("REMOTE_CODEX_JOB_FIXTURE").as_deref() != Ok("owner") {
+        if std::env::var("CODEX_REMOTE_JOB_FIXTURE").as_deref() != Ok("owner") {
             return;
         }
         use std::os::windows::process::CommandExt;
@@ -265,7 +265,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("REMOTE_CODEX_JOB_FIXTURE", "descendant")
+            .env("CODEX_REMOTE_JOB_FIXTURE", "descendant")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -281,7 +281,7 @@ mod tests {
     #[ignore = "仅供 Job 生命周期测试启动的隔离孙进程"]
     #[cfg(windows)]
     fn job_descendant_fixture() {
-        if std::env::var("REMOTE_CODEX_JOB_FIXTURE").as_deref() == Ok("descendant") {
+        if std::env::var("CODEX_REMOTE_JOB_FIXTURE").as_deref() == Ok("descendant") {
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
     }
@@ -298,7 +298,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("REMOTE_CODEX_JOB_FIXTURE", "owner")
+            .env("CODEX_REMOTE_JOB_FIXTURE", "owner")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
