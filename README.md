@@ -125,6 +125,8 @@ codex-remote.exe --host 192.168.1.100 --port 3210
 
 GitHub Actions 可同时打包 EXE 和正式签名 APK：推送到 `main` 或手动触发后，可在 Actions 下载产物；推送 `v` 开头的版本标签会自动发布到 Release。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
 
+各端版本统一由根目录 `VERSION` 管理。更新版本时使用 Python 3.11+ 执行 `python scripts/version.py 0.3.1`，脚本会同步 EXE、安卓、网页及锁文件，并自动维护安卓内部构建编号；发布前执行 `python scripts/version.py --check`。
+
 在 Windows 上准备以下工具：
 
 - Rust 1.89+ 的 MSVC 工具链，以及 Visual Studio Build Tools 的 C++ 构建工具和 Windows SDK。

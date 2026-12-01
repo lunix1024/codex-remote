@@ -17,7 +17,32 @@
 | `codex-remote.json.example` | 主机固定口令配置示例 |
 | `SHA256SUMS.txt` | Release 附件的完整性校验值 |
 
-版本号继续取自 `Cargo.toml` 和 `APP/pubspec.yaml`。标签用于标识整套代码，EXE 与 APK 可以各自保留独立版本号；更新 APK 时需递增 `pubspec.yaml` 的构建编号。
+## 统一版本与发布
+
+根目录 `VERSION` 是用户可见版本的唯一来源，采用三段数字，例如 `0.3.0`。EXE、APK、网页和 Release 保持相同版本；Flutter 配置末尾的 `+10` 是安卓内部构建编号，用户可见版本仍是 `0.3.0`。
+
+在项目根目录使用 Python 3.11+ 执行：
+
+```powershell
+[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
+python scripts/version.py 0.3.1
+python scripts/version.py --check
+```
+
+同步脚本一次更新 `VERSION`、`Cargo.toml`、`Cargo.lock`、`APP/pubspec.yaml`、`web/package.json` 和 `web/package-lock.json`，并在安卓版本变化时自动递增构建编号。重复同步同一版本不会反复递增；也可先修改 `VERSION`，再执行不带版本参数的 `python scripts/version.py` 同步。
+
+如果同一版本需要重新分发 APK，应显式指定更大的内部编号，例如 `python scripts/version.py --build-number 12`。编号必须持续增加，不能因统一版本或重装构建环境而重置。
+
+发布前提交并推送版本修改，再创建与 `VERSION` 一致的 Git 标签，例如 `VERSION` 为 `0.3.0` 时使用 `v0.3.0`：
+
+```powershell
+[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
+python scripts/version.py --check --tag v0.3.0
+git tag -a v0.3.0 -m '发布 0.3.0 版本'
+git push origin v0.3.0
+```
+
+GitHub 先运行版本脚本测试与只读检查；任意清单、锁文件或发布标签与 `VERSION` 不一致时，两端构建均停止，不会进入签名和发布步骤。已发布的标签与安装包应保持不变，修复后使用新版本重新发布。
 
 ## 正式签名
 

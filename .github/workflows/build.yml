@@ -16,8 +16,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  versions:
+    name: 校验统一版本
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: 检查版本维护脚本
+        run: python3 -m unittest discover -s scripts -p 'test_version.py'
+
+      - name: 校验各端版本及发布标签
+        # 脚本只读检查 VERSION、各端清单和锁文件；标签构建自动检查 vVERSION。
+        run: python3 scripts/version.py --check
+
   windows:
     name: Windows EXE
+    needs: versions
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -77,6 +95,7 @@ jobs:
 
   android:
     name: Android APK
+    needs: versions
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
