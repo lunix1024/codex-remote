@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
 import 'connection_store.dart';
+import 'outgoing_attachment.dart';
 
 String statusLabel(dynamic value) {
   final type = value is Map ? value['type'] : value;
@@ -54,6 +56,11 @@ class Workbench extends ChangeNotifier {
       operations = [];
   Json? selected;
   String projectId = '', search = '', draft = '';
+  List<OutgoingAttachment> draftAttachments = [];
+  bool pickingAttachments = false, preparingSend = false;
+  String uploadLabel = '';
+  double uploadProgress = 0;
+  int _preparation = 0;
   bool archived = false;
   String? threadCursor, turnCursor;
   int _session = 0, _list = 0, _detail = 0, _stream = 0;
@@ -64,6 +71,8 @@ class Workbench extends ChangeNotifier {
   final Set<String> _writing = {}, _querying = {};
   String get _scope => 'host:${api?.base.toString() ?? address}:';
   String get _draftKey => '${_scope}draft:${selected?['id']}';
+  String get _draftAttachmentKey =>
+      '${_scope}draft-attachments:${selected?['id']}';
   bool get connected =>
       ready && foreground && streamConnected && status['connected'] == true;
   bool get active => selected?['activeTurnId'] != null;
@@ -83,7 +92,9 @@ class Workbench extends ChangeNotifier {
       canWrite &&
       capable('send') &&
       (!active || capable('steer')) &&
-      draft.trim().isNotEmpty;
+      !pickingAttachments &&
+      !preparingSend &&
+      (draft.trim().isNotEmpty || draftAttachments.isNotEmpty);
   void emit() {
     if (!_disposed) notifyListeners();
   }
@@ -215,6 +226,10 @@ class Workbench extends ChangeNotifier {
     requests = [];
     projects = [];
     draft = '';
+    draftAttachments = [];
+    _preparation++;
+    preparingSend = false;
+    uploadLabel = '';
     error = '登录已过期，请重新输入主机访问口令。';
     emit();
   }
@@ -411,6 +426,9 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<void> select(String id) async {
+    _preparation++;
+    preparingSend = false;
+    uploadLabel = '';
     _olderRequest++;
     _detail++;
     loadingDetail = false;
@@ -418,6 +436,7 @@ class Workbench extends ChangeNotifier {
     loadingOlder = false;
     selected = {...?threads.where((t) => t['id'] == id).firstOrNull, 'id': id};
     draft = prefs.getString(_draftKey) ?? '';
+    draftAttachments = _readDraftAttachments(_draftAttachmentKey);
     turns = [];
     requests = [];
     turnCursor = null;
@@ -523,6 +542,92 @@ class Workbench extends ChangeNotifier {
     emit();
   }
 
+  List<OutgoingAttachment> _readDraftAttachments(String key) {
+    try {
+      return objects(jsonDecode(prefs.getString(key) ?? '[]'))
+          .map(OutgoingAttachment.fromJson)
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _saveDraftAttachments(
+    String key,
+    List<OutgoingAttachment> files,
+  ) async {
+    await prefs.setString(
+      key,
+      jsonEncode(files.map((file) => file.toJson()).toList()),
+    );
+  }
+
+  /// 捕获主机与会话世代，选择器返回时不会把其他会话的附件混进当前草稿。
+  Future<void> pickAttachments({required bool images}) async {
+    if (!canWrite || !capable('send') || pickingAttachments || preparingSend) {
+      return;
+    }
+    if (draftAttachments.length >= maxOutgoingAttachments) {
+      notice = '一条消息最多附加 8 个文件。';
+      emit();
+      return;
+    }
+    final generation = _session, thread = selected?['id'];
+    pickingAttachments = true;
+    emit();
+    try {
+      final picked = await AttachmentPicker.pick(images: images);
+      if (generation != _session || selected?['id'] != thread) {
+        unawaited(
+          AttachmentPicker.release(
+            picked.map((file) => file['path'].toString()).toList(),
+          ),
+        );
+        return;
+      }
+      final room = maxOutgoingAttachments - draftAttachments.length;
+      final accepted = picked
+          .take(room)
+          .map((file) => OutgoingAttachment.fromJson({...file, 'id': _id()}))
+          .toList();
+      draftAttachments = [...draftAttachments, ...accepted];
+      await _saveDraftAttachments(_draftAttachmentKey, draftAttachments);
+      if (accepted.any((file) => file.size > largeAttachmentThreshold)) {
+        notice = '已添加超过 20 MiB 的附件，上传可能需要较长时间，请留意流量和存储空间。';
+      }
+      if (picked.length > room) {
+        notice = '一条消息最多附加 8 个文件，多余文件未添加。';
+        unawaited(
+          AttachmentPicker.release(
+            picked.skip(room).map((file) => file['path'].toString()).toList(),
+          ),
+        );
+      }
+    } catch (error) {
+      if (generation == _session && selected?['id'] == thread) {
+        notice = error is PlatformException
+            ? error.message ?? '文件选择失败，请重试。'
+            : '文件选择失败，请重试。';
+      }
+    } finally {
+      pickingAttachments = false;
+      emit();
+    }
+  }
+
+  void removeDraftAttachment(String id) {
+    if (preparingSend || selected == null || pending(selected!['id']) != null) {
+      return;
+    }
+    final removed = draftAttachments.where((file) => file.id == id).toList();
+    draftAttachments = draftAttachments.where((file) => file.id != id).toList();
+    unawaited(_saveDraftAttachments(_draftAttachmentKey, draftAttachments));
+    unawaited(
+      AttachmentPicker.release(removed.map((file) => file.path).toList()),
+    );
+    emit();
+  }
+
   Future<void> _saveOperations() async {
     await prefs.setString('${_scope}operations', jsonEncode(operations));
     emit();
@@ -586,21 +691,100 @@ class Workbench extends ChangeNotifier {
     if (selected?['id'] == op['threadId'] && draft.trim() == op['text']) {
       draft = '';
     }
+    final ids = (op['attachmentIds'] as List?)?.cast<String>() ?? <String>[];
+    if (ids.isNotEmpty) {
+      final attachmentKey = '${_scope}draft-attachments:${op['threadId']}';
+      final old = _readDraftAttachments(attachmentKey);
+      final kept = old.where((file) => !ids.contains(file.id)).toList();
+      unawaited(_saveDraftAttachments(attachmentKey, kept));
+      unawaited(
+        AttachmentPicker.release(
+          old
+              .where((file) => ids.contains(file.id))
+              .map((file) => file.path)
+              .toList(),
+        ),
+      );
+      if (selected?['id'] == op['threadId']) draftAttachments = kept;
+    }
   }
 
   Future<void> send() async {
     if (!canSend) return;
     final thread = selected!, generation = _session;
+    final text = draft.trim();
+    var files = [...draftAttachments];
+    final attachmentKey = _draftAttachmentKey;
+    final preparation = ++_preparation;
+    // 上传不进入模型操作台账；每个文件编号固定，可安全重试，正式发送仍只通过 _write。
+    preparingSend = true;
+    emit();
+    try {
+      for (var index = 0; index < files.length; index++) {
+        if (generation != _session ||
+            preparation != _preparation ||
+            selected?['id'] != thread['id']) {
+          return;
+        }
+        if (files[index].uploaded != null) continue;
+        uploadLabel =
+            '正在上传附件 ${index + 1}/${files.length} · ${files[index].name}';
+        uploadProgress = 0;
+        emit();
+        final uploaded = await api!.upload(
+          thread['id'],
+          files[index],
+          onProgress: (progress) {
+            if (generation == _session && preparation == _preparation) {
+              uploadProgress = progress;
+              emit();
+            }
+          },
+        );
+        files[index] = files[index].withUpload(uploaded);
+        if (generation != _session) return;
+        // 返回旧会话后可能已增删附件；只合并本文件的回执，不用旧快照覆盖新的草稿。
+        final saved = _readDraftAttachments(attachmentKey)
+            .map((file) => file.id == files[index].id ? files[index] : file)
+            .toList();
+        await _saveDraftAttachments(attachmentKey, saved);
+        if (selected?['id'] == thread['id']) {
+          draftAttachments = saved;
+        }
+      }
+      if (generation != _session ||
+          preparation != _preparation ||
+          selected?['id'] != thread['id']) {
+        return;
+      }
+    } catch (error) {
+      if (generation == _session && preparation == _preparation) {
+        notice = error is ApiException && error.status == 404
+            ? '主机暂不支持附件上传或文件已失效，请更新主机并重新选择。'
+            : '附件上传失败，草稿已保留：$error';
+      }
+      return;
+    } finally {
+      if (preparation == _preparation) {
+        preparingSend = false;
+        uploadLabel = '';
+        emit();
+      }
+    }
     final op = {
       'id': _id(),
       'threadId': thread['id'],
       'kind': 'send',
-      'text': draft.trim(),
+      'text': text,
+      if (files.isNotEmpty)
+        'attachmentIds': files.map((file) => file.id).toList(),
     };
     final result = await _write('/api/threads/${thread['id']}/send', {
       'text': op['text'],
       'expectedControlTarget': thread['controlTarget'],
       'expectedTurnId': thread['activeTurnId'],
+      if (files.isNotEmpty)
+        'attachments': files.map((file) => file.id).toList(),
     }, op);
     if (result == null || generation != _session) return;
     _finishDraft(op);
@@ -608,6 +792,7 @@ class Workbench extends ChangeNotifier {
     if (selected?['id'] == thread['id'] && result['turnId'] != null) {
       selected = {
         ...selected!,
+        if (result['threadName'] is String) 'title': result['threadName'],
         'activeTurnId': result['turnId'],
         'status': 'active',
       };

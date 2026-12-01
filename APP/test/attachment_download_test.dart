@@ -18,6 +18,9 @@ void main() {
   HttpOverrides.global = null;
   late HttpServer server;
   late Workbench w;
+  late Directory cache;
+  var cacheIndex = 0;
+  int? largeSize;
   final saves = <Map<Object?, Object?>>[];
   late Completer<bool> saveReply;
   var downloads = 0;
@@ -35,6 +38,9 @@ void main() {
 
   setUp(() async {
     downloads = 0;
+    largeSize = null;
+    cacheIndex = 0;
+    cache = await Directory.systemTemp.createTemp("download-test-");
     cookieSeen = false;
     failDownload = false;
     failSave = false;
@@ -49,6 +55,11 @@ void main() {
         request.response.cookies.add(Cookie('session', 'download-fixture'));
         request.response.headers.contentType = ContentType.json;
         request.response.write('{}');
+      } else if (request.uri.path == '/api/files/info') {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({'size': largeSize ?? original.length}),
+        );
       } else if (request.uri.queryParameters['download'] == '1') {
         downloads++;
         cookieSeen = request.cookies.any((c) => c.value == 'download-fixture');
@@ -60,7 +71,19 @@ void main() {
           request.response.write(jsonEncode({'error': '文件不存在'}));
         } else {
           request.response.headers.contentType = ContentType.binary;
-          request.response.add(original);
+          if (largeSize != null) {
+            expect(request.uri.queryParameters['confirmedSize'], '$largeSize');
+            request.response.contentLength = largeSize!;
+            var remaining = largeSize!;
+            while (remaining > 0) {
+              final n = remaining.clamp(0, 65536);
+              request.response.add(List<int>.filled(n, 7));
+              await request.response.flush();
+              remaining -= n;
+            }
+          } else {
+            request.response.add(original);
+          }
         }
       } else {
         request.response.statusCode = 415;
@@ -73,6 +96,14 @@ void main() {
     await w.api!.json('/api/login', body: {'password': 'fixture'});
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(AttachmentDownload.channel, (call) async {
+          if (call.method == 'createDownload') {
+            return '${cache.path}/${cacheIndex++}.part';
+          }
+          if (call.method == 'releaseDownload') {
+            final file = File(call.arguments['path'] as String);
+            if (await file.exists()) await file.delete();
+            return null;
+          }
           expect(call.method, 'save');
           saves.add(Map<Object?, Object?>.from(call.arguments as Map));
           if (failSave) {
@@ -86,10 +117,11 @@ void main() {
         .setMockMethodCallHandler(AttachmentDownload.channel, null);
     w.dispose();
     await server.close(force: true);
+    await cache.delete(recursive: true);
   });
 
   Future<void> until(WidgetTester tester, bool Function() done) async {
-    for (var i = 0; i < 40 && !done(); i++) {
+    for (var i = 0; i < 500 && !done(); i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
       );
@@ -120,7 +152,13 @@ void main() {
     expect(cookieSeen, isTrue);
     expect(saves.single['name'], '中文 需求.pdf');
     expect(saves.single['mime'], 'application/pdf');
-    expect(saves.single['bytes'], orderedEquals(original));
+    expect(saves.single['bytes'], isNull);
+    expect(
+      await tester.runAsync(
+        () => File(saves.single['path'] as String).readAsBytes(),
+      ),
+      orderedEquals(original),
+    );
     await tester.tap(find.text('正在下载…'));
     await tester.pump();
     expect(downloads, 1);
@@ -160,6 +198,35 @@ void main() {
     await until(tester, () => find.text('下载失败：文件保存失败').evaluate().isNotEmpty);
     expect(find.textContaining('PlatformException'), findsNothing);
     expect(find.text('下载'), findsOneWidget);
+    w.api!.close();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('大于 20 MiB 先确认，取消不读取正文，再确认才分块下载保存', (tester) async {
+    largeSize = 20 * 1024 * 1024 + 123;
+    await open(tester);
+    await tester.tap(find.text('下载'));
+    await until(tester, () => find.text('下载大文件？').evaluate().isNotEmpty);
+    expect(downloads, 0);
+    expect(cacheIndex, 0);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(saves, isEmpty);
+    expect(downloads, 0);
+    await tester.tap(find.text('下载'));
+    await until(tester, () => find.text('继续下载').evaluate().isNotEmpty);
+    await tester.tap(find.text('继续下载'));
+    await until(tester, () => saves.isNotEmpty);
+    expect(downloads, 1);
+    expect(
+      await tester.runAsync(
+        () => File(saves.single['path'] as String).length(),
+      ),
+      largeSize,
+    );
+    saveReply.complete(true);
+    await until(tester, () => find.text('已保存到所选位置').evaluate().isNotEmpty);
+    expect(await tester.runAsync(() => cache.list().isEmpty), isTrue);
     w.api!.close();
     await tester.pumpWidget(const SizedBox.shrink());
   });

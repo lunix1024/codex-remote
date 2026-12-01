@@ -1,63 +1,15 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
 
 import 'api.dart';
+import 'attachment_content.dart';
+export 'attachment_content.dart' show compressedPreview, imagePreviewThreshold;
 import 'attachments.dart';
 import 'attachment_download.dart';
+import 'outgoing_attachment.dart' show largeAttachmentThreshold;
 import 'workbench.dart';
-
-const imagePreviewThreshold = 500 * 1024;
-
-/// 大图在后台 isolate 生成 JPEG 预览，避免聊天主线程在解码、缩放时停顿。
-/// 这里只处理已到达手机的内联/网络图片或旧后端响应，主机文件优先由新版服务端压缩。
-Future<FilePayload> compressedPreview(FilePayload original) async {
-  if (original.bytes.length <= imagePreviewThreshold) return original;
-  final bytes = await compute(_compressImage, original.bytes);
-  return FilePayload(
-    bytes: bytes,
-    mime: 'image/jpeg',
-    originalSize: original.originalSize,
-    compressed: true,
-  );
-}
-
-Uint8List _compressImage(Uint8List bytes) {
-  final decoded = img.decodeImage(bytes, frame: 0);
-  if (decoded == null) throw const FormatException('图片格式无法识别');
-  final oriented = img.bakeOrientation(decoded);
-  final ratio =
-      (1600 /
-              (oriented.width > oriented.height
-                  ? oriented.width
-                  : oriented.height))
-          .clamp(0.0, 1.0);
-  var thumb = ratio < 1
-      ? img.copyResize(
-          oriented,
-          width: (oriented.width * ratio).round().clamp(1, 1600),
-          height: (oriented.height * ratio).round().clamp(1, 1600),
-        )
-      : oriented;
-  // JPEG 预览使用白底承接透明区域；原始文件始终保留原格式、透明度与动画。
-  final background = img.Image(width: thumb.width, height: thumb.height)
-    ..clear(img.ColorRgb8(255, 255, 255));
-  thumb = img.compositeImage(background, thumb);
-  var result = img.encodeJpg(thumb, quality: 80);
-  while (result.length > imagePreviewThreshold &&
-      (thumb.width > 320 || thumb.height > 320)) {
-    thumb = img.copyResize(
-      thumb,
-      width: (thumb.width * .75).round().clamp(1, 1600),
-      height: (thumb.height * .75).round().clamp(1, 1600),
-    );
-    result = img.encodeJpg(thumb, quality: 70);
-  }
-  return result;
-}
 
 String imageSize(int size) => size < 1024 * 1024
     ? '${(size / 1024).ceil()} KB'
@@ -77,6 +29,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
   FilePayload? _preview, _original;
   bool _showOriginal = false;
   bool _downloading = false;
+  double? _downloadProgress;
   @override
   void initState() {
     super.initState();
@@ -115,7 +68,9 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
       final api = widget.w.api;
       if (api == null) throw ApiException('主机连接不可用，请关闭预览后重新连接。');
       // 原图仅在明确点击后请求；文本仍经相同只读接口，服务端不会改变文本正文。
-      file = await api.file(widget.source.path!, preview: true);
+      file = widget.source.image
+          ? await localImagePreview(api, widget.source.path!)
+          : await api.file(widget.source.path!, preview: true);
     } else {
       file = await _loadOriginal();
     }
@@ -150,6 +105,9 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
   }
 
   void _retry() {
+    if (widget.source.kind == AttachmentKind.local && widget.w.api != null) {
+      forgetLocalImagePreview(widget.w.api!, widget.source.path!);
+    }
     setState(() {
       _original = null;
       _future = _watch(_showOriginal ? _loadOriginal() : _loadPreview());
@@ -158,21 +116,70 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
 
   /// 下载始终重新读取主机原文件；PDF 等不支持预览时，下载按钮依然可用。
   /// 保存选择器的取消是正常退出，不重发请求，也不伪报“下载成功”。
+  Future<bool> _confirmDownload(int size) async {
+    if (size <= largeAttachmentThreshold) return true;
+    if (!mounted) return false;
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('下载大文件？'),
+            content: Text(
+              '文件大小为 ${imageSize(size)}，超过 20 MiB。下载会占用流量和设备存储空间，是否继续？',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('继续下载'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
   Future<void> _download() async {
     if (_downloading) return;
-    setState(() => _downloading = true);
+    setState(() {
+      _downloading = true;
+      _downloadProgress = null;
+    });
+    String? cached;
     try {
       final source = widget.source;
-      FilePayload original;
+      bool saved;
       if (source.kind == AttachmentKind.local) {
         final api = widget.w.api;
         if (api == null) throw ApiException('主机连接不可用，请重新连接后下载。');
-        original = await api.file(source.path!, download: true);
+        // 先只查询大小；用户取消时不请求正文、不创建临时文件、不打开保存选择器。
+        final info = await api.json(
+          '/api/files/info?${Uri(queryParameters: {'path': source.path!}).query}',
+        );
+        final size = info['size'];
+        if (size is! int || size < 0) {
+          throw ApiException('主机未返回有效文件大小，请更新主机后重试。');
+        }
+        if (!mounted || !await _confirmDownload(size)) return;
+        cached = await AttachmentDownload.createCache();
+        await api.downloadFile(
+          source.path!,
+          cached,
+          confirmedSize: size > largeAttachmentThreshold ? size : null,
+          onProgress: (value) {
+            if (mounted) setState(() => _downloadProgress = value);
+          },
+        );
+        if (!mounted) return;
+        saved = await AttachmentDownload.saveFile(source, cached);
       } else {
-        original = await _loadOriginal();
+        // 内联/外网图片可能已经为预览读到内存，保存前仍按真实原件大小二次确认。
+        final original = await _loadOriginal();
+        if (!mounted || !await _confirmDownload(original.bytes.length)) return;
+        saved = await AttachmentDownload.save(source, original);
       }
-      if (!mounted) return;
-      final saved = await AttachmentDownload.save(source, original);
       if (!mounted || !saved) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('已保存到所选位置')));
@@ -192,6 +199,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
           .showSnackBar(SnackBar(content: Text(message)));
     } finally {
       if (mounted) setState(() => _downloading = false);
+      if (cached != null) await AttachmentDownload.releaseCache(cached);
     }
   }
 
@@ -212,10 +220,13 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
             TextButton.icon(
               onPressed: _downloading ? null : _download,
               icon: _downloading
-                  ? const SizedBox(
+                  ? SizedBox(
                       width: 18,
                       height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                      child: CircularProgressIndicator(
+                        value: _downloadProgress,
+                        strokeWidth: 2,
+                      ),
                     )
                   : const Icon(Icons.download_outlined),
               label: Text(_downloading ? '正在下载…' : '下载'),

@@ -136,6 +136,7 @@ void main() {
     await tester.tap(find.text(label));
     // 先构建 FutureBuilder 订阅读取结果，再让真实网络和图片解码有机会完成。
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
     for (var i = 0; i < 10; i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
@@ -151,6 +152,15 @@ void main() {
   Future<void> tool(WidgetTester tester, Json item) async {
     await mount(tester, ToolGroup(w: w, items: [item]));
     await tester.tap(find.text('执行过程 · 1 项'));
+    // 展开时缩略图已开始读取；先让真实网络完成，避免 pumpAndSettle 的虚拟时钟触发超时。
+    await tester.pump();
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.byType(CircularProgressIndicator).evaluate().isEmpty) break;
+    }
     await tester.pumpAndSettle();
     final label = item['type'] == 'functionCallOutput'
         ? '工具结果'
@@ -160,11 +170,36 @@ void main() {
         ? '调用工具'
         : item['type'].toString();
     await tester.tap(find.text(label));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.byType(CircularProgressIndicator).evaluate().isEmpty) break;
+    }
     await tester.pumpAndSettle();
   }
 
   void expectImage(WidgetTester tester) {
-    expect(find.byType(Image), findsOneWidget);
+    // 聊天背后现在也有缩略图，只检查当前全屏附件预览中的原图控件。
+    expect(
+      find.descendant(
+        of: find.byType(AttachmentPreview),
+        matching: find.byType(Image),
+      ),
+      findsOneWidget,
+      reason: tester
+          .widgetList<Text>(
+            find.descendant(
+              of: find.byType(AttachmentPreview),
+              matching: find.byType(Text),
+            ),
+          )
+          .map((text) => text.data)
+          .join(' | '),
+    );
     expect(find.byType(InteractiveViewer), findsOneWidget);
     expect(find.text('图片格式无法识别'), findsNothing);
     expect(tester.takeException(), isNull);

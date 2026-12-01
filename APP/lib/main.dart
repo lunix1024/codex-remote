@@ -69,7 +69,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   Future<void> _newThread() async {
     await w.guard(w.loadSessionOptions);
     if (!mounted) return;
-    var project = w.projectId;
+    // 顶栏新建优先继承当前会话归属；桌面历史缺少 ID 时按工作目录匹配。
+    // 侧栏“全部项目”只影响筛选，不能覆盖正在查看的项目上下文。
+    final currentProject = threadProject(
+      w.selected,
+      w.projects,
+    )?['id']?.toString();
+    var project = w.selected != null
+        ? currentProject ?? ''
+        : (w.projects.any((p) => p['id'] == w.projectId) ? w.projectId : '');
     var settings = {...w.newSettings};
     final chosen = await showRemoteSheet<({String project, Json settings})>(
       context: context,

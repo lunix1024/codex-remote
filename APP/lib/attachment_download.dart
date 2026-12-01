@@ -8,6 +8,29 @@ import 'attachments.dart';
 abstract final class AttachmentDownload {
   static const channel = MethodChannel('dev.codexremote/attachments');
 
+  /// 缓存路径由原生层生成；保存时原生层再次校验仅允许本应用下载目录内的文件。
+  static Future<String> createCache() async =>
+      (await channel.invokeMethod<String>('createDownload'))!;
+  static Future<void> releaseCache(String path) async {
+    try {
+      await channel.invokeMethod<void>('releaseDownload', {'path': path});
+    } on PlatformException {
+      /* 清理失败不改变下载结果，系统仍可回收私有缓存。 */
+    } on MissingPluginException {
+      /* 非安卓测试环境不持有原生缓存。 */
+    }
+  }
+
+  static Future<bool> saveFile(AttachmentSource source, String path) async {
+    final name = fileName(source, 'application/octet-stream');
+    return await channel.invokeMethod<bool>('save', {
+          'name': name,
+          'mime': mimeForName(name, 'application/octet-stream'),
+          'path': path,
+        }) ??
+        false;
+  }
+
   static Future<bool> save(
     AttachmentSource source,
     FilePayload original,

@@ -16,6 +16,7 @@ import 'session_settings.dart';
 import 'ui/theme/remote_theme.dart';
 import 'ui/components/measure_size.dart';
 import 'ui/components/press_feedback.dart';
+import 'ui/components/attachment_tile.dart';
 export 'attachments.dart' show hostPath;
 
 /// 对话列表保存滚动位置；只有用户接近底部时才跟随流式回复，阅读历史不会被抢走。
@@ -482,74 +483,139 @@ class _ConversationState extends State<Conversation> {
                                     maxWidth: RemoteTheme.readingWidth,
                                   ),
                                   child: GlassPanel(
-                                    child: Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.end,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        Expanded(
-                                          child: TextField(
-                                            controller: input,
-                                            minLines: 1,
-                                            maxLines:
-                                                constraints.maxHeight < 400
-                                                ? 2
-                                                : 6,
-                                            maxLength: 50000,
-                                            onChanged: w.setDraft,
-                                            decoration: InputDecoration(
-                                              counterText: '',
-                                              hintText: w.active
-                                                  ? '补充指令…'
-                                                  : '描述你的任务…',
-                                              filled: false,
-                                              border: InputBorder.none,
-                                              enabledBorder: InputBorder.none,
-                                              focusedBorder: InputBorder.none,
-                                              contentPadding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 14,
-                                                    vertical: 12,
-                                                  ),
+                                        if (w.draftAttachments.isNotEmpty)
+                                          DraftAttachmentStrip(w: w),
+                                        if (w.uploadLabel.isNotEmpty)
+                                          Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 6,
+                                            ),
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  w.uploadLabel,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: Theme.of(context)
+                                                      .textTheme
+                                                      .bodySmall,
+                                                ),
+                                                const SizedBox(height: 4),
+                                                LinearProgressIndicator(
+                                                  value: w.uploadProgress,
+                                                ),
+                                              ],
                                             ),
                                           ),
-                                        ),
-                                        if (w.active && w.capable('interrupt'))
-                                          IconButton.filledTonal(
-                                            tooltip: '停止任务',
-                                            onPressed: w.canWrite
-                                                ? w.stop
-                                                : null,
-                                            icon: const Icon(
-                                              Icons.stop_rounded,
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.end,
+                                          children: [
+                                            IconButton(
+                                              tooltip: '选择附件',
+                                              onPressed:
+                                                  w.canWrite &&
+                                                      !w.preparingSend &&
+                                                      !w.pickingAttachments
+                                                  ? () => _chooseAttachment(
+                                                      context,
+                                                      w,
+                                                    )
+                                                  : null,
+                                              icon: w.pickingAttachments
+                                                  ? const SizedBox(
+                                                      width: 20,
+                                                      height: 20,
+                                                      child:
+                                                          CircularProgressIndicator(
+                                                            strokeWidth: 2,
+                                                          ),
+                                                    )
+                                                  : const Icon(
+                                                      Icons.add_rounded,
+                                                      size: 28,
+                                                    ),
                                             ),
-                                          ),
-                                        const SizedBox(width: 4),
-                                        PressFeedback(
-                                          child: FilledButton(
-                                            style: FilledButton.styleFrom(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 14,
-                                                  ),
-                                            ),
-                                            onPressed: w.canSend
-                                                ? () {
-                                                    follow = true;
-                                                    w.send();
-                                                  }
-                                                : null,
-                                            child: AnimatedSwitcher(
-                                              duration:
-                                                  MediaQuery.of(context)
-                                                      .disableAnimations
-                                                  ? Duration.zero
-                                                  : RemoteTheme.quick,
-                                              child: Text(
-                                                w.active ? '追加' : '发送',
-                                                key: ValueKey(w.active),
+                                            Expanded(
+                                              child: TextField(
+                                                controller: input,
+                                                minLines: 1,
+                                                maxLines:
+                                                    constraints.maxHeight < 400
+                                                    ? 2
+                                                    : 6,
+                                                maxLength: 50000,
+                                                onChanged: w.setDraft,
+                                                decoration: InputDecoration(
+                                                  counterText: '',
+                                                  hintText: w.active
+                                                      ? '补充指令…'
+                                                      : '描述你的任务…',
+                                                  filled: false,
+                                                  border: InputBorder.none,
+                                                  enabledBorder:
+                                                      InputBorder.none,
+                                                  focusedBorder:
+                                                      InputBorder.none,
+                                                  contentPadding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 14,
+                                                        vertical: 12,
+                                                      ),
+                                                ),
                                               ),
                                             ),
-                                          ),
+                                            if (w.active &&
+                                                w.capable('interrupt'))
+                                              IconButton.filledTonal(
+                                                tooltip: '停止任务',
+                                                onPressed: w.canWrite
+                                                    ? w.stop
+                                                    : null,
+                                                icon: const Icon(
+                                                  Icons.stop_rounded,
+                                                ),
+                                              ),
+                                            const SizedBox(width: 4),
+                                            PressFeedback(
+                                              child: FilledButton(
+                                                style: FilledButton.styleFrom(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 14,
+                                                      ),
+                                                ),
+                                                onPressed: w.canSend
+                                                    ? () {
+                                                        follow = true;
+                                                        w.send();
+                                                      }
+                                                    : null,
+                                                child: AnimatedSwitcher(
+                                                  duration:
+                                                      MediaQuery.of(context)
+                                                          .disableAnimations
+                                                      ? Duration.zero
+                                                      : RemoteTheme.quick,
+                                                  child: Text(
+                                                    w.preparingSend
+                                                        ? '上传中…'
+                                                        : w.active
+                                                        ? '追加'
+                                                        : '发送',
+                                                    key: ValueKey(w.active),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ],
                                     ),
@@ -566,6 +632,34 @@ class _ConversationState extends State<Conversation> {
         ],
       ),
     );
+  }
+
+  Future<void> _chooseAttachment(BuildContext context, Workbench w) async {
+    final images = await showRemoteSheet<bool>(
+      context: context,
+      builder: (context) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('相册'),
+              subtitle: const Text('选择图片'),
+              onTap: () => Navigator.pop(context, true),
+            ),
+            ListTile(
+              leading: const Icon(Icons.insert_drive_file_outlined),
+              title: const Text('文件'),
+              subtitle: const Text('选择文档或其他附件'),
+              onTap: () => Navigator.pop(context, false),
+            ),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
+    if (images != null && mounted) await w.pickAttachments(images: images);
   }
 
   List<Widget> _turn(Json turn, Workbench w) {
@@ -620,7 +714,8 @@ class Message extends StatelessWidget {
     final parts = user
         ? userMessageParts(objects(item['content']), cwd)
         : <Json>[];
-    final text = user ? '' : readable(item['text']);
+    if (user) return _userContent(context, parts, cwd);
+    final text = readable(item['text']);
     if (!user && text.isEmpty) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 24),
@@ -653,6 +748,63 @@ class Message extends StatelessWidget {
                     case final AttachmentSource attachment)
                   AttachmentButton.resolved(w: w, attachment: attachment),
               ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _userContent(BuildContext context, List<Json> parts, String? cwd) {
+    final attachments = [
+      for (final part in parts)
+        if (userAttachment(part, cwd) case final AttachmentSource source)
+          source,
+    ];
+    // 全消息只保留一条附件栏；图片始终在左边，不随文本穿插而拆成几组或换行。
+    final ordered = [
+      ...attachments.where((source) => source.image),
+      ...attachments.where((source) => !source.image),
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: RemoteTheme.readingWidth),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (ordered.isNotEmpty) ...[
+                AttachmentStrip(
+                  children: [
+                    for (final attachment in ordered)
+                      AttachmentButton.resolved(
+                        w: w,
+                        attachment: attachment,
+                        inStrip: true,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+              ],
+              for (final part in parts)
+                if (part['type'] == 'text' && readable(part['text']).isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        maxWidth: RemoteTheme.readingWidth,
+                      ),
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: _markdown(context, readable(part['text']), cwd),
+                    ),
+                  ),
             ],
           ),
         ),
@@ -849,11 +1001,13 @@ class AttachmentButton extends StatelessWidget {
     required this.source,
     required this.name,
     this.bareImage = false,
-  }) : _attachment = null;
+  }) : _attachment = null,
+       inStrip = false;
   AttachmentButton.resolved({
     super.key,
     required this.w,
     required AttachmentSource attachment,
+    this.inStrip = false,
   }) : _attachment = attachment,
        source = '',
        name = attachment.name,
@@ -861,26 +1015,31 @@ class AttachmentButton extends StatelessWidget {
   final Workbench w;
   final String source, name;
   final bool bareImage;
+
+  /// 横栏自行管理间距，避免独立附件的上下留白挤小固定高度的缩略图。
+  final bool inStrip;
   final AttachmentSource? _attachment;
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 6),
-    child: OutlinedButton.icon(
-      onPressed: () => showAttachment(
-        context,
-        w,
-        source,
-        name,
-        bareImage: bareImage,
-        attachment: _attachment,
+  Widget build(BuildContext context) {
+    final cwd = w.selected?['cwd']?.toString();
+    final uri = Uri.tryParse(source);
+    final attachment =
+        _attachment ??
+        (bareImage ||
+                source.startsWith('data:') ||
+                ['http', 'https'].contains(uri?.scheme)
+            ? imageSource(source, cwd, name: name, allowBare: bareImage)
+            : fileSource(source, cwd, name: name));
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: inStrip ? 0 : 6),
+      child: AttachmentTile(
+        w: w,
+        source: attachment,
+        onTap: () =>
+            showAttachment(context, w, source, name, attachment: attachment),
       ),
-      icon: Icon(
-        _attachment?.image == true ? Icons.image_outlined : Icons.attach_file,
-        size: 18,
-      ),
-      label: Text(name, maxLines: 2, overflow: TextOverflow.ellipsis),
-    ),
-  );
+    );
+  }
 }
 
 Future<void> showAttachment(

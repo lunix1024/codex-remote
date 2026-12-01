@@ -80,6 +80,40 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('顶栏新建继承当前项目，目录匹配优先于侧栏筛选', (tester) async {
+    final w = await mount(tester);
+    w.projects = [
+      {'id': 'current', 'name': '当前项目', 'path': r'D:\repo'},
+      {'id': 'filter', 'name': '侧栏项目', 'path': r'D:\another'},
+    ];
+    w.projectId = 'filter';
+    for (final thread in [
+      {...w.selected!, 'projectId': 'current', 'cwd': r'D:\unmatched'},
+      {...w.selected!, 'projectId': null, 'cwd': r'd:\repo'},
+      {...w.selected!, 'projectId': null, 'cwd': r'D:\unmatched'},
+    ]) {
+      w.selected = thread;
+      w.emit();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('新建会话'));
+      await tester.pumpAndSettle();
+      final field = tester.widget<DropdownButtonFormField<String>>(
+        find.byType(DropdownButtonFormField<String>).first,
+      );
+      expect(
+        field.initialValue,
+        thread['cwd'] == r'D:\unmatched' && thread['projectId'] == null
+            ? ''
+            : 'current',
+      );
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(w.projectId, 'filter');
+    }
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('消息视口位于浮动顶栏下层，上翻后新回复不抢走阅读位置', (tester) async {
     final w = await mount(tester);
     final timeline = find.byKey(const ValueKey('chat-timeline'));

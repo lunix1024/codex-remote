@@ -46,6 +46,8 @@ struct WebState {
     auth: Arc<Auth>,
     bridge: Arc<Bridge>,
     operations: Arc<OperationStore>,
+    uploads: Arc<crate::uploads::UploadStore>,
+    download_streams: Arc<tokio::sync::Semaphore>,
     secure: bool,
     host_name: String,
     session_changed: Arc<Notify>,
@@ -130,6 +132,31 @@ fn field(value: &Value, key: &str) -> Result<String> {
 
 fn json_response(value: Value) -> Response {
     Json(value).into_response()
+}
+
+/// 原件下载统一编码文件名，防止路径和引号注入 HTTP 响应头。
+fn download_response(body: Body, size: u64, path: &str) -> Result<Response> {
+    let mut response = Response::new(body);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("attachment");
+    let encoded = url::form_urlencoded::byte_serialize(name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    response.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response.headers_mut().insert(
+        "content-length",
+        HeaderValue::from_str(&size.to_string()).unwrap(),
+    );
+    response.headers_mut().insert(
+        "content-disposition",
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"attachment\"; filename*=UTF-8''{encoded}"
+        ))
+        .map_err(|_| AppError::new(400, "附件文件名无效。"))?,
+    );
+    Ok(response)
 }
 
 /// SSE 每个连接使用独立有界队列；失去事件时要求重新读取快照，不补发写操作。
@@ -282,6 +309,18 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
     if path == "/api/projects" && method == "GET" {
         return Ok(json_response(state.bridge.projects().await?));
     }
+    if path == "/api/files/info" && method == "GET" {
+        let size = state
+            .bridge
+            .attachment_info(&field(&query, "path")?)
+            .await?;
+        if !state.auth.authenticated(&session_cookie).await {
+            return Err(AppError::new(401, "登录已失效，请重新登录。"));
+        }
+        return Ok(json_response(
+            json!({"size":size,"confirmationThreshold":crate::attachments::MAX_FILE_BYTES}),
+        ));
+    }
     if path == "/api/files" && method == "GET" {
         // 复用上面的来源与 Cookie 检查；不允许静态文件路由绕过鉴权访问主机目录。
         // 只有显式 download=1 才返回原始文件，禁止与压缩预览混用。
@@ -291,11 +330,56 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             _ => return Err(AppError::new(400, "下载参数无效，不能同时请求预览。")),
         };
         let requested_path = field(&query, "path")?;
-        let mut attachment = if download {
-            state.bridge.attachment_download(&requested_path).await?
-        } else {
-            state.bridge.attachment(&requested_path).await?
-        };
+        if download {
+            let slot = state
+                .download_streams
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::new(503, "附件下载服务已停止。"))?;
+            let confirmed = query
+                .get("confirmedSize")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .ok_or_else(|| AppError::new(400, "下载确认大小无效。"))
+                })
+                .transpose()?;
+            let original = state
+                .bridge
+                .attachment_download(&requested_path, confirmed)
+                .await?;
+            if !state.auth.authenticated(&session_cookie).await {
+                return Err(AppError::new(401, "登录已失效，请重新登录。"));
+            }
+            let (body, size) = match original {
+                crate::attachments::Download::Buffered(bytes) => {
+                    let size = bytes.len() as u64;
+                    (Body::from(bytes), size)
+                }
+                crate::attachments::Download::Stream(file) => {
+                    let size = file.size;
+                    let auth = state.auth.clone();
+                    // 背压控制磁盘读取，每次只保留 64 KiB；注销或后端重连会终止后续传输。
+                    let stream = futures_util::stream::try_unfold(
+                        (file, auth, session_cookie, slot),
+                        |(mut file, auth, cookie, slot)| async move {
+                            if !auth.authenticated(&cookie).await {
+                                return Err(std::io::Error::other("登录已失效"));
+                            }
+                            Ok(file
+                                .chunk()
+                                .await?
+                                .map(|bytes| (bytes, (file, auth, cookie, slot))))
+                        },
+                    );
+                    (Body::from_stream(stream), size)
+                }
+            };
+            return download_response(body, size, &requested_path);
+        }
+        let mut attachment = state.bridge.attachment(&requested_path).await?;
         let mut preview_headers = None;
         if query["preview"] == "image" {
             let preview = crate::image_preview::prepare(attachment).await?;
@@ -311,23 +395,6 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             "content-type",
             HeaderValue::from_static(attachment.content_type),
         );
-        if download {
-            // 文件名按 UTF-8 百分号编码，中文和引号均不能注入 HTTP 响应头。
-            let name = requested_path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("attachment");
-            let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes())
-                .collect::<String>()
-                .replace('+', "%20");
-            response.headers_mut().insert(
-                "content-disposition",
-                HeaderValue::from_str(&format!(
-                    "attachment; filename=\"attachment\"; filename*=UTF-8''{encoded}"
-                ))
-                .map_err(|_| AppError::new(400, "附件文件名无效。"))?,
-            );
-        }
         if let Some((original_bytes, compressed)) = preview_headers {
             response.headers_mut().insert(
                 "x-image-original-bytes",
@@ -388,6 +455,33 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
         if method == "GET" && segments.len() == 3 {
             return Ok(json_response(state.bridge.detail(&id).await?));
         }
+        if method == "POST" && segments.len() == 5 && segments[3] == "attachments" {
+            state.bridge.require_attachment_target(&id).await?;
+            if request
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                != Some("application/octet-stream")
+            {
+                return Err(AppError::new(415, "上传附件必须使用二进制正文"));
+            }
+            let _permit = state.uploads.permit().await?;
+            let name = field(&query, "name")?;
+            let uploaded = state
+                .uploads
+                .put_stream(
+                    &id,
+                    segments[4],
+                    &name,
+                    query["image"] == "1",
+                    request.into_body(),
+                )
+                .await?;
+            if !state.auth.authenticated(&session_cookie).await {
+                return Err(AppError::new(401, "登录已失效，请重新登录"));
+            }
+            return Ok(json_response(json!({"attachment":uploaded})));
+        }
         if method == "POST" && segments.len() == 4 && segments[3] == "settings" {
             let value = body(request).await?;
             let operation = field(&value, "operationId")?;
@@ -424,13 +518,37 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
                     Some(Value::String(target)) => target.clone(),
                     _ => return Err(AppError::new(400, "会话控制目标格式无效")),
                 };
-                let payload = json!({"action":"send","id":id,"text":text,"expectedTurnId":expected_turn,"expectedControlTarget":target});
+                let attachment_ids: Vec<String> = match value.get("attachments") {
+                    None => Vec::new(),
+                    Some(Value::Array(ids)) => ids
+                        .iter()
+                        .map(|id| {
+                            id.as_str()
+                                .map(str::to_owned)
+                                .ok_or_else(|| AppError::new(400, "附件编号格式无效"))
+                        })
+                        .collect::<Result<_>>()?,
+                    _ => return Err(AppError::new(400, "附件列表格式无效")),
+                };
+                let uploads = state.uploads.clone();
+                // 空附件保持旧台账指纹，旧网页重试已有操作仍能命中原结果。
+                let mut payload = json!({"action":"send","id":id,"text":text,"expectedTurnId":expected_turn,"expectedControlTarget":target});
+                if !attachment_ids.is_empty() {
+                    payload["attachments"] = json!(attachment_ids);
+                }
                 return Ok(json_response(
                     state
                         .operations
                         .execute(&operation, payload, async move {
+                            let attachments = uploads.resolve(&id, &attachment_ids).await?;
                             bridge
-                                .send(&id, &text, expected_turn.as_deref(), &target)
+                                .send_with_attachments(
+                                    &id,
+                                    &text,
+                                    expected_turn.as_deref(),
+                                    &target,
+                                    &attachments,
+                                )
                                 .await
                         })
                         .await?,
@@ -555,6 +673,7 @@ pub async fn run(
     let address = login_address(&config.host, config.port, tls.is_some(), &password)?;
     drop(password);
     let operations = OperationStore::open(config.runtime.join("operations.json")).await?;
+    let uploads = crate::uploads::UploadStore::open(config.runtime.clone()).await?;
     let rpc = Rpc::new(attached.url.clone(), attached.token.clone());
     let bridge = Bridge::new(rpc.clone());
     if let Err(error) = rpc.connect().await {
@@ -566,6 +685,8 @@ pub async fn run(
         auth,
         bridge: bridge.clone(),
         operations,
+        uploads,
+        download_streams: Arc::new(tokio::sync::Semaphore::new(2)),
         secure: tls.is_some(),
         host_name: hostname::get()
             .unwrap_or_default()

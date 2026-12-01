@@ -59,6 +59,20 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('用户附件包装仅影响展示', () => {
+  it('手机混合发送一张截图和 DOCX、PDF，三张卡片都保留且不重复', async () => {
+    const docx = 'D:/fixture/uploads/doc/资源申请.docx';
+    const pdf = 'D:/fixture/uploads/pdf/统一用户接口文档V2.1.pdf';
+    const text = `# Files mentioned by the user:\n\n## screenshot.png: ${imagePath}\nImage attachment: true\n\n## 资源申请.docx: ${docx}\nImage attachment: false\n\n## 统一用户接口文档V2.1.pdf: ${pdf}\nImage attachment: false\n\n${instruction}\n\n## My request:\n告诉我收到了什么`;
+    const { container } = render(<Timeline state={snapshot([userMessage(text, [
+      {type:'localImage',path:imagePath}, {type:'mention',name:'资源申请.docx',path:docx},
+      {type:'mention',name:'统一用户接口文档V2.1.pdf',path:pdf},
+    ])])} />);
+    expectWrapperHidden(container);
+    expect(await screen.findByRole('img')).toBeTruthy();
+    expect(screen.getAllByRole('button', {name:'预览文件：资源申请.docx'})).toHaveLength(1);
+    expect(screen.getAllByRole('button', {name:'预览文件：统一用户接口文档V2.1.pdf'})).toHaveLength(1);
+    expect(screen.getAllByRole('img')).toHaveLength(1);
+  });
   it('完整图片包装隐藏元信息、保留请求，与同路径 localImage 合并为一张图片', async () => {
     const { container } = render(<Timeline state={snapshot([userMessage(wrappedImage, [{ type: 'localImage', path: imagePath }])])} />);
     expectWrapperHidden(container);

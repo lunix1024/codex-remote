@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'outgoing_attachment.dart';
+
 typedef Json = Map<String, dynamic>;
 
 /// 预览响应保留原始字节数和压缩标记；原图与缩略内容不会被界面误认为同一份文件。
@@ -206,7 +208,134 @@ class RemoteApi {
     })().timeout(const Duration(seconds: 30));
   }
 
-  /// 网络图片使用独立连接池，不携带主机 Cookie，也不会保存到相册或磁盘。
+  /// 上传使用独立的幂等编号和二进制流，避免把大文件 base64 写入发送台账。
+  Future<Json> upload(
+    String threadId,
+    OutgoingAttachment file, {
+    void Function(double)? onProgress,
+  }) async {
+    HttpClientRequest? request;
+    try {
+      return await (() async {
+        final local = File(file.path);
+        final size = await local.length();
+        if (size != file.size) {
+          throw ApiException('附件已变化，请重新选择。');
+        }
+        final query = Uri(
+          queryParameters: {'name': file.name, if (file.image) 'image': '1'},
+        ).query;
+        request = await _http.postUrl(
+          base.resolve(
+            '/api/threads/${Uri.encodeComponent(threadId)}/attachments/${file.id}?$query',
+          ),
+        );
+        request!.followRedirects = false;
+        request!.cookies.addAll(_cookies.values);
+        request!.headers.contentType = ContentType.binary;
+        request!.contentLength = size;
+        var sent = 0;
+        final progressClock = Stopwatch()..start();
+        var progressUpdated = -100;
+        await request!.addStream(
+          local.openRead().map((chunk) {
+            sent += chunk.length;
+            // 大文件不随每个磁盘块重建聊天页面，最多每 100ms 更新一次上传进度。
+            if (progressClock.elapsedMilliseconds - progressUpdated >= 100 ||
+                sent == size) {
+              progressUpdated = progressClock.elapsedMilliseconds;
+              onProgress?.call(size == 0 ? 1 : sent / size);
+            }
+            return chunk;
+          }),
+        );
+        final response = await request!.close();
+        final text = await utf8.decoder.bind(response).join();
+        Json value = {};
+        try {
+          value = object(jsonDecode(text));
+        } catch (_) {
+          /* 交给统一状态检查。 */
+        }
+        _check(response.statusCode, value, '/api/attachments');
+        final attachment = object(value['attachment']);
+        if (attachment['id'] != file.id ||
+            attachment['threadId'] != threadId ||
+            attachment['path'] is! String) {
+          throw ApiException('附件上传回执无效，请重试。');
+        }
+        return attachment;
+      })();
+    } catch (_) {
+      request?.abort();
+      rethrow;
+    }
+  }
+
+  /// 原件直接写手机私有缓存，不构建整文件字节数组，也不通过平台通道重复拷贝正文。
+  /// 90 秒是相邻数据块的空闲超时，与文件总大小、传输总时长无关。
+  Future<void> downloadFile(
+    String path,
+    String destination, {
+    int? confirmedSize,
+    void Function(double?)? onProgress,
+  }) async {
+    final local = File(destination);
+    try {
+      final query = Uri(
+        queryParameters: {
+          'path': path,
+          'download': '1',
+          if (confirmedSize != null) 'confirmedSize': '$confirmedSize',
+        },
+      ).query;
+      final response = await _open(
+        _http,
+        '/api/files?$query',
+      ).timeout(const Duration(seconds: 25));
+      if (response.statusCode != 200) {
+        Json error = {};
+        try {
+          error = object(jsonDecode(await utf8.decoder.bind(response).join()));
+        } catch (_) {
+          /* 使用统一错误。 */
+        }
+        _check(response.statusCode, error, '/api/files');
+      }
+      final sink = local.openWrite();
+      var received = 0;
+      final watch = Stopwatch()..start();
+      var updated = -100;
+      try {
+        await sink.addStream(
+          response.timeout(const Duration(seconds: 90)).map((chunk) {
+            received += chunk.length;
+            if (watch.elapsedMilliseconds - updated >= 100) {
+              updated = watch.elapsedMilliseconds;
+              onProgress?.call(
+                response.contentLength > 0
+                    ? received / response.contentLength
+                    : null,
+              );
+            }
+            return chunk;
+          }),
+        );
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+      if (response.contentLength >= 0 && received != response.contentLength) {
+        throw ApiException('下载未完成，请重试。');
+      }
+      onProgress?.call(1);
+    } catch (_) {
+      if (await local.exists()) await local.delete();
+      rethrow;
+    }
+  }
+
+  /// 网络图片使用独立连接池，不携带主机 Cookie。
   static Future<FilePayload> remoteImage(String url) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);

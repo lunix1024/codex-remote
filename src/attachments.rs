@@ -1,4 +1,4 @@
-//! 附件只读通道：本机预检负责路径/大小，文件正文始终从桌面的共享 app-server 读取。
+//! 附件只读通道：预览和小文件沿用 app-server；大文件经同样路径与元数据校验后分块读取。
 //! 不能依赖扩展名选择浏览器 MIME；HTML/SVG 等 UTF-8 内容只作为纯文本展示。
 use crate::{
     error::{AppError, Result},
@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// 20 MiB 是下载确认阈值和自动预览预算，不再是上传、下载的硬上限。
 pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -82,7 +83,7 @@ pub fn validate_path(path: &str) -> Result<()> {
 
 /// canonicalize 会在 Windows 返回可信的扩展路径前缀；只去掉本机盘符的前缀，
 /// 然后重新校验，阻止目录联接/符号链接把一个看似本机的路径导向 UNC 共享。
-fn canonical_local(path: PathBuf) -> Result<String> {
+pub(crate) fn canonical_local(path: PathBuf) -> Result<String> {
     let path = path
         .to_str()
         .ok_or_else(|| AppError::new(400, "附件路径包含无法识别的字符。"))?;
@@ -156,13 +157,95 @@ pub async fn read(rpc: &Rpc, requested_path: &str) -> Result<Attachment> {
     })
 }
 
-/// 下载复用相同路径校验、文件限额与桌面读取，只取消预览格式限制。
-/// HTTP 层必须附加 attachment 响应头，二进制正文不能作为主动网页内容返回。
-pub async fn download(rpc: &Rpc, requested_path: &str) -> Result<Attachment> {
-    Ok(Attachment {
-        bytes: read_bytes(rpc, requested_path).await?,
-        content_type: "application/octet-stream",
-    })
+pub enum Download {
+    Buffered(Vec<u8>),
+    Stream(DownloadFile),
+}
+
+/// 下载保留已校验的文件句柄，发送期间不重新解析用户路径；读取不越过确认时的大小。
+pub struct DownloadFile {
+    file: tokio::fs::File,
+    pub size: u64,
+    remaining: u64,
+    rpc: Rpc,
+    epoch: u64,
+}
+impl DownloadFile {
+    pub async fn chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        check_epoch(&self.rpc, self.epoch).map_err(std::io::Error::other)?;
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; self.remaining.min(64 * 1024) as usize];
+        let n = self.file.read(&mut bytes).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "附件在下载期间发生变化",
+            ));
+        }
+        bytes.truncate(n);
+        self.remaining -= n as u64;
+        Ok(Some(bytes))
+    }
+}
+
+/// 大小查询不读取正文，也不受预览预算影响；与下载共用路径和共享后端检查。
+pub async fn file_info(rpc: &Rpc, requested_path: &str) -> Result<(String, u64)> {
+    validate_path(requested_path)?;
+    let epoch = rpc.epoch();
+    check_epoch(rpc, epoch)?;
+    let canonical = tokio::fs::canonicalize(requested_path)
+        .await
+        .map_err(io_error)?;
+    let path = canonical_local(canonical)?;
+    let local = tokio::fs::metadata(&path).await.map_err(io_error)?;
+    if !local.is_file() {
+        return Err(AppError::new(400, "附件路径必须指向普通文件。"));
+    }
+    let metadata = rpc
+        .call("fs/getMetadata", json!({"path":path}))
+        .await
+        .map_err(rpc_error)?;
+    check_epoch(rpc, epoch)?;
+    if metadata["isFile"] != true || metadata["isDirectory"] != false {
+        return Err(AppError::new(400, "附件路径已不再是可读取的普通文件。"));
+    }
+    Ok((path, local.len()))
+}
+
+/// app-server 的 fs/readFile 只有整文件 base64，且共享 RPC 有 32 MiB 消息预算。
+/// 大文件下载因此改用主机只读流，保留共享后端元数据校验，不扩大 RPC 消息内存上限。
+pub async fn download(
+    rpc: &Rpc,
+    requested_path: &str,
+    confirmed_size: Option<u64>,
+) -> Result<Download> {
+    let epoch = rpc.epoch();
+    let (path, size) = file_info(rpc, requested_path).await?;
+    if size <= MAX_FILE_BYTES as u64 {
+        return Ok(Download::Buffered(read_bytes(rpc, &path).await?));
+    }
+    if confirmed_size != Some(size) {
+        return Err(
+            AppError::new(409, "文件超过 20 MiB 或大小已变化，请确认大小后重新下载。")
+                .with_code("DOWNLOAD_CONFIRMATION_REQUIRED"),
+        );
+    }
+    let file = tokio::fs::File::open(path).await.map_err(io_error)?;
+    if file.metadata().await.map_err(io_error)?.len() != size {
+        return Err(AppError::new(409, "文件大小已变化，请重新点击下载并确认。")
+            .with_code("DOWNLOAD_CONFIRMATION_REQUIRED"));
+    }
+    check_epoch(rpc, epoch)?;
+    Ok(Download::Stream(DownloadFile {
+        file,
+        size,
+        remaining: size,
+        rpc: rpc.clone(),
+        epoch,
+    }))
 }
 
 async fn read_bytes(rpc: &Rpc, requested_path: &str) -> Result<Vec<u8>> {
@@ -183,7 +266,7 @@ async fn read_bytes(rpc: &Rpc, requested_path: &str) -> Result<Vec<u8>> {
     if metadata.len() > MAX_FILE_BYTES as u64 {
         return Err(AppError::new(
             413,
-            "附件超过 20 MiB，请在运行 Codex 的主机上打开。",
+            "附件超过自动预览预算（20 MiB），请点击下载获取原文件。",
         ));
     }
     check_epoch(rpc, epoch)?;
@@ -211,7 +294,7 @@ fn decode_contents(response: &Value) -> Result<Vec<u8>> {
     if encoded.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
         return Err(AppError::new(
             413,
-            "附件超过 20 MiB，请在运行 Codex 的主机上打开。",
+            "附件超过自动预览预算（20 MiB），请点击下载获取原文件。",
         ));
     }
     let bytes = STANDARD
@@ -220,7 +303,7 @@ fn decode_contents(response: &Value) -> Result<Vec<u8>> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(AppError::new(
             413,
-            "附件超过 20 MiB，请在运行 Codex 的主机上打开。",
+            "附件超过自动预览预算（20 MiB），请点击下载获取原文件。",
         ));
     }
     Ok(bytes)
