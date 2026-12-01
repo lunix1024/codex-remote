@@ -66,6 +66,7 @@ beforeEach(() => {
   routes.set('/api/logout', () => json({ ok: true }));
   routes.set('/api/status', () => json({ connected: true, executionMode: 'desktop-shared', pendingCount: 0 }));
   routes.set('/api/projects', () => json({ data: [{ id: 'project-one', name: '测试项目', path: 'D:/fixture' }] }));
+  routes.set('/api/session-options', () => json({ models: [], defaults: { approvalsReviewer: 'auto_review' } }));
   routes.set('/api/threads', () => json({ data: [writable], nextCursor: null }));
   vi.stubGlobal('EventSource', FakeEvents);
   vi.stubGlobal('fetch', vi.fn(async (input: string, options: RequestInit = {}) => {
@@ -85,6 +86,36 @@ afterEach(async () => {
 });
 
 describe('React 控制层迁移后的网络与恢复合同', () => {
+  it('新建会话显式传递三项设置，保存后显示主机实际审核人并接收桌面更新', async () => {
+    await start();
+    const created = { ...writable, id: 'configured', settings: { model: 'fixture', effort: 'high', approvalsReviewer: 'user' } };
+    routes.set('/api/threads', (_url, body) => body ? json({ thread: created }) : json({ data: [created] }));
+    routes.set('/api/threads/configured', () => json({ thread: created, turns: [], requests: [] }));
+    controller.actions.setNewSettings({ model: 'fixture', effort: 'high', approvalsReviewer: 'auto_review' });
+    await controller.actions.createThread();
+    expect(calls.find(call => call.path === '/api/threads' && call.method === 'POST')?.body?.settings)
+      .toEqual({ model: 'fixture', effort: 'high', approvalsReviewer: 'auto_review' });
+    expect(controller.useWorkbench().selected?.settings.approvalsReviewer).toBe('user');
+    routes.set('/api/threads/configured/settings', () => json({ settings: { model: 'fixture', effort: 'low', approvalsReviewer: 'user' } }));
+    expect(await controller.actions.updateSessionSettings('configured', { effort: 'low', approvalsReviewer: 'auto_review' })).toBe(true);
+    expect(controller.useWorkbench().selected?.settings).toEqual({ model: 'fixture', effort: 'low', approvalsReviewer: 'user' });
+    expect(controller.useWorkbench().notice?.message).toContain('主机限制');
+    streams.at(-1)?.message({ kind: 'protocol', method: 'thread/settings/updated', params: { threadId: 'configured', threadSettings: { model: 'desktop', effort: 'high', approvalsReviewer: 'auto_review' } } });
+    expect(controller.useWorkbench().selected?.settings.model).toBe('desktop');
+  });
+
+  it('设置更新超时保留原操作编号，切换会话后不能提交旧弹窗', async () => {
+    await start(); await select();
+    routes.set('/api/threads/thread-one/settings', () => json({ status: 'unknown' }));
+    expect(await controller.actions.updateSessionSettings('thread-one', { approvalsReviewer: 'auto_review' })).toBe(false);
+    const original = controller.useWorkbench().operations[0];
+    await controller.actions.updateSessionSettings('thread-one', { approvalsReviewer: 'auto_review' });
+    expect(calls.filter(call => call.path.endsWith('/settings'))).toHaveLength(1);
+    expect(controller.useWorkbench().operations[0].id).toBe(original.id);
+    await select({ ...writable, id: 'another' });
+    expect(await controller.actions.updateSessionSettings('thread-one', { approvalsReviewer: 'auto_review' })).toBe(false);
+    expect(calls.filter(call => call.path.endsWith('/settings'))).toHaveLength(1);
+  });
   it.each([false, true])('项目列表为空=%s 时均能创建无项目会话，刷新不会改选项目', async empty => {
     if (empty) routes.set('/api/projects', () => json({ data: [] }));
     await start();

@@ -14,4 +14,5 @@ export interface WorkbenchState {
   loadingThreads: boolean; loadingDetail: boolean; loadingOlder: boolean; detailError: string;
   draft: string; sending: boolean; stopping: boolean; operations: Operation[]; notice: Notice | null;
   newDialogOpen: boolean; newProjectId: string; newError: string; creating: boolean; sidebarOpen: boolean;
+  sessionOptions: RecordData; newSettings: RecordData; loadingOptions: boolean;
 }

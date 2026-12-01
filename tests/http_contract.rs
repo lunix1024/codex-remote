@@ -25,6 +25,107 @@ use tokio_tungstenite::{
 const TOKEN: &str = "http-contract-fixture-private-token-123456789";
 const PASSWORD: &str = "only-for-rust-http-contract-2026";
 
+/// 设置从 HTTP 到真实 Bridge/RPC 往返，并覆盖人工审核、受管约束与重复提交。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_settings_roundtrip_and_enforced_reviewer_are_authoritative() {
+    let mut app = Harness::start().await;
+    assert_eq!(
+        app.get("/api/session-options", "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = app.login().await;
+    let options = ok_json(app.get("/api/session-options", &cookie).await).await;
+    assert_eq!(options["models"][0]["id"], "fixture-model");
+    assert_eq!(options["defaults"]["approvalsReviewer"], "auto_review");
+    assert!(!options.to_string().contains("do-not-expose"));
+    let requested = json!({"model":"fixture-model","effort":"low","approvalsReviewer":"user"});
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"create-settings-001","projectId":"project","settings":requested}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(created["thread"]["settings"]["approvalsReviewer"], "user");
+    assert_eq!(created["thread"]["settings"]["effort"], "low");
+    let id = created["thread"]["id"].as_str().unwrap();
+    let path = format!("/api/threads/{id}/settings");
+    let body = json!({"operationId":"update-settings-001","settings":{"model":"fixture-model","effort":"high","approvalsReviewer":"auto_review"}});
+    let (first, retry) = tokio::join!(
+        app.post(&path, &cookie, body.clone()),
+        app.post(&path, &cookie, body)
+    );
+    let saved = ok_json(first).await;
+    assert_eq!(saved, ok_json(retry).await);
+    assert_eq!(saved["settings"]["approvalsReviewer"], "auto_review");
+    assert_eq!(app.backend.count("thread/settings/update"), 1);
+    let detail = ok_json(app.get(&format!("/api/threads/{id}"), &cookie).await).await;
+    assert_eq!(detail["thread"]["settings"]["effort"], "high");
+    let conflict = app
+        .post(
+            &path,
+            &cookie,
+            json!({"operationId":"update-settings-001","settings":{"approvalsReviewer":"user"}}),
+        )
+        .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    // 上游强制人工审核时，响应必须显示实际 user，不能把提交的 auto_review 报成成功生效。
+    app.backend.state.lock().unwrap().enforced_reviewer = Some("user".into());
+    let constrained = ok_json(app.post(&path, &cookie, json!({"operationId":"update-settings-002","settings":{"approvalsReviewer":"auto_review"}})).await).await;
+    assert_eq!(constrained["settings"]["approvalsReviewer"], "user");
+    for (index, invalid) in [
+        json!({"sandbox":"danger-full-access"}),
+        json!({"effort":"invalid"}),
+        json!({"approvalsReviewer":"never"}),
+        json!({"model":false}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            app.post(
+                &path,
+                &cookie,
+                json!({"operationId":format!("invalid-settings-{index}"),"settings":invalid})
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(app.post("/api/threads/history-00/settings", &cookie, json!({"operationId":"readonly-settings-001","settings":{"approvalsReviewer":"auto_review"}})).await.status(), StatusCode::CONFLICT);
+    assert_eq!(app.backend.count("thread/settings/update"), 2);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    app.shutdown().await;
+}
+
+/// 穿过手机实际使用的 HTTP 新建接口，防止审核人再次因省略参数而回落到人工审批。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_sessions_explicitly_select_automatic_approval_review() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"approval-default-regression"}),
+        )
+        .await,
+    )
+    .await;
+    assert!(created["thread"]["id"].is_string());
+    let calls = app.backend.state.lock().unwrap().calls.clone();
+    let start = calls
+        .iter()
+        .find(|call| call["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
+    assert_eq!(start["params"]["approvalPolicy"], "on-request");
+    app.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_preview_compresses_only_large_images_and_original_is_explicit() {
     let mut app = Harness::start().await;
@@ -280,6 +381,9 @@ struct BackendState {
     calls: Vec<Value>,
     loaded: HashSet<String>,
     created_threads: HashMap<String, Value>,
+    // 模拟上游持久化设置及受管策略，测试回执不能被本地选择冒充。
+    settings: HashMap<String, Value>,
+    enforced_reviewer: Option<String>,
     turns: HashMap<String, Vec<Value>>,
     creates: usize,
     starts: usize,
@@ -428,6 +532,27 @@ fn handle_rpc(
                 json!({"dataBase64":STANDARD.encode(bytes)})
             }
         }
+        "config/read" => {
+            json!({"config":{"model":"fixture-model","model_reasoning_effort":"high","private_fixture_secret":"do-not-expose"}})
+        }
+        "model/list" => {
+            json!({"data":[{"id":"fixture-id","model":"fixture-model","displayName":"测试模型","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"快速"},{"reasoningEffort":"high","description":"深入"}]}],"nextCursor":null})
+        }
+        "thread/settings/update" => {
+            let thread_id = params["threadId"].as_str().unwrap();
+            let mut settings = state.settings.get(thread_id).cloned().unwrap_or(json!({}));
+            for key in ["model", "effort", "approvalsReviewer", "approvalPolicy"] {
+                if let Some(value) = params.get(key) {
+                    settings[key] = value.clone();
+                }
+            }
+            if let Some(reviewer) = &state.enforced_reviewer {
+                settings["approvalsReviewer"] = json!(reviewer);
+            }
+            state.settings.insert(thread_id.into(), settings.clone());
+            let _ = events.send(json!({"method":"thread/settings/updated","params":{"threadId":thread_id,"threadSettings":settings}}));
+            json!({})
+        }
         "project/list" => {
             json!({"data":[{"id":"project","name":"fixture","roots":[{"path":"D:/fixture"}]}],"nextCursor":null})
         }
@@ -455,7 +580,13 @@ fn handle_rpc(
                 );
             }
             let id = params["threadId"].as_str().unwrap();
-            json!({"thread":state.created_threads.get(id).cloned().unwrap_or_else(|| thread(id, 101))})
+            let mut result = state.settings.get(id).cloned().unwrap_or(json!({}));
+            result["thread"] = state
+                .created_threads
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| thread(id, 101));
+            result
         }
         "thread/turns/list" => {
             let thread_id = params["threadId"].as_str().unwrap();
@@ -476,9 +607,19 @@ fn handle_rpc(
                 .get("cwd")
                 .cloned()
                 .unwrap_or_else(|| json!("D:/app-server-default"));
-            state.created_threads.insert(thread_id, thread.clone());
+            state
+                .created_threads
+                .insert(thread_id.clone(), thread.clone());
+            let mut settings = json!({"model":params["model"].as_str().unwrap_or("fixture-model"),
+                "effort":params["config"]["model_reasoning_effort"].as_str().unwrap_or("high"),
+                "approvalsReviewer":params["approvalsReviewer"].as_str().unwrap_or("user"),"approvalPolicy":"on-request"});
+            if let Some(reviewer) = &state.enforced_reviewer {
+                settings["approvalsReviewer"] = json!(reviewer);
+            }
+            state.settings.insert(thread_id, settings.clone());
             let _ = events.send(json!({"method":"thread/started","params":{"thread":thread}}));
-            json!({"thread":thread})
+            settings["thread"] = thread;
+            settings
         }
         "turn/start" => {
             state.starts += 1;
@@ -883,7 +1024,10 @@ async fn no_project_creation_normalizes_http_retries_and_preserves_default_cwd()
             .iter()
             .find(|call| call["method"] == "thread/start")
             .unwrap();
-        assert_eq!(start["params"], json!({}));
+        assert_eq!(
+            start["params"],
+            json!({"approvalsReviewer":"auto_review","approvalPolicy":"on-request"})
+        );
     }
     let id = omitted["thread"]["id"].as_str().unwrap();
     let detail = ok_json(app.get(&format!("/api/threads/{id}"), &cookie).await).await;

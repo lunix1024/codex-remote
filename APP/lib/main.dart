@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
 import 'workbench.dart';
+import 'session_settings.dart';
 import 'conversation.dart';
 import 'projects.dart';
 
@@ -75,38 +76,49 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   Future<void> _newThread() async {
+    await w.guard(w.loadSessionOptions);
+    if (!mounted) return;
     var project = w.projectId;
-    final chosen = await showDialog<String>(
+    var settings = {...w.newSettings};
+    final chosen = await showDialog<({String project, Json settings})>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           title: const Text('开始新会话'),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: project,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: '项目'),
-                  items: [
-                    const DropdownMenuItem(value: '', child: Text('无项目')),
-                    ...w.projects.map(
-                      (p) => DropdownMenuItem(
-                        value: p['id'].toString(),
-                        child: Text(
-                          projectName(p),
-                          overflow: TextOverflow.ellipsis,
+          content: SingleChildScrollView(
+            child: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: project,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: '项目'),
+                    items: [
+                      const DropdownMenuItem(value: '', child: Text('无项目')),
+                      ...w.projects.map(
+                        (p) => DropdownMenuItem(
+                          value: p['id'].toString(),
+                          child: Text(
+                            projectName(p),
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                  onChanged: (value) => update(() => project = value ?? ''),
-                ),
-                const SizedBox(height: 16),
-                const Text('任务将在主机上执行。无项目会话使用后端默认工作目录。'),
-              ],
+                    ],
+                    onChanged: (value) => update(() => project = value ?? ''),
+                  ),
+                  const SizedBox(height: 16),
+                  SessionSettingsFields(
+                    options: w.sessionOptions,
+                    value: settings,
+                    onChanged: (value) => update(() => settings = value),
+                  ),
+                  const SizedBox(height: 16),
+                  const Text('任务将在主机上执行。无项目会话使用后端默认工作目录。'),
+                ],
+              ),
             ),
           ),
           actions: [
@@ -115,14 +127,19 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(context, project),
+              onPressed: () => Navigator.pop(context, (
+                project: project,
+                settings: settings,
+              )),
               child: const Text('创建会话'),
             ),
           ],
         ),
       ),
     );
-    if (chosen != null) await w.create(chosen);
+    if (chosen != null) {
+      await w.create(chosen.project, settings: chosen.settings);
+    }
   }
 
   @override

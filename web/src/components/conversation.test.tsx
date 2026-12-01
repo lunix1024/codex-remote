@@ -13,6 +13,7 @@ vi.mock('@/lib/controller', async importOriginal => {
 /** 使用真实 shadcn/Radix 与控制层的纯能力判断，只替换网络动作，不接触桌面或模型。 */
 function snapshot(patch: Partial<WorkbenchState> = {}): WorkbenchState {
   return {
+    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false,
     phase: 'ready', loginBusy: false, loginError: '', status: { connected: true }, streamConnected: true,
     projects: [], threads: [], selected: { id: 'chat', managed: true, controlTarget: 'shared', status: 'idle', capabilities: { send: true, approvals: true } },
     turns: [], requests: [], projectId: 'project', search: '', archived: false, threadCursor: null, turnCursor: null,

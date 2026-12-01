@@ -85,11 +85,16 @@ flutter build apk --release --split-per-abi
 | `lib/user_message.dart` | 桌面附件包装的展示解析与去重 |
 | `lib/image_preview.dart` | 500 KiB 阈值、压缩图/原图切换与错误恢复 |
 | `lib/requests.dart` | 后端支持的审批与补充问题 |
+| `lib/session_settings.dart` | 新建与对话内的模型、思考强度和审核模式选择 |
 | `test/` | 本地 HTTP/SSE 协议回归和手机布局检查 |
 
 自动化检查包括 `flutter analyze`、`flutter test`、`cargo test --locked` 和 release 构建。测试使用本地假服务，不会向真实 Codex 会话发送任务；覆盖自动登录、项目归属、附件正文与去重、中文编码/行号路径、生成图片来源、500 KiB 边界、压缩预览先于原图加载，以及原有对话和审批。布局图片写入忽略目录 `build/verification/`。安卓真机、真实 Codex 服务联调、长期后台运行及全部上游工具协议尚未完成验收。
 
 0.1.2 本轮验证：安卓 71 项测试、主机端 66 项测试通过，静态检查无问题；带附件消息的手机布局截图已检查。
+
+0.1.3 增加会话设置：新建时可选择模型、思考强度和审核模式；对话输入区上方点击设置摘要可修改已有会话。模型与强度选项来自主机目录，当前摘要显示主机实际保存的值。新建默认“帮我批准”，也可选择“请求批准”；新建偏好按主机分别记忆。任务执行期间修改用于下一轮，当前步骤与已弹出的审批保持原设置。主机程序与 APK 需要一起更新。
+
+0.1.3 已通过安卓静态检查、73 项安卓测试、115 项网页测试，以及主机端回归与 release 构建；已检查真实 Flutter 渲染的设置弹窗，并使用内存 HTTP 夹具在浏览器走通新建、模型强度联动和审核模式修改。390 像素窄屏无横向溢出。这些检查未向个人会话发送模型任务，也不代表已完成安卓真机联调。
 
 网络权限及 Cookie 处理参考 [Flutter 网络说明](https://docs.flutter.dev/data-and-backend/networking) 和 [Dart HTTP Cookie 接口](https://api.dart.dev/dart-io/HttpClientResponse/cookies.html)。
 Token 安全存储参考 [flutter_secure_storage 官方说明](https://pub.dev/packages/flutter_secure_storage)。

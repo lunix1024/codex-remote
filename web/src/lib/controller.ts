@@ -12,6 +12,7 @@ let state: WorkbenchState = {
   threadCursor: null, turnCursor: null, loadingThreads: false, loadingDetail: false, loadingOlder: false,
   detailError: '', draft: '', sending: false, stopping: false, operations: [], notice: null,
   newDialogOpen: false, newProjectId: '', newError: '', creating: false, sidebarOpen: false,
+  sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false,
 };
 const subscribers = new Set<() => void>();
 const inflight = new Map<string, Operation>();
@@ -185,7 +186,8 @@ function showLogin(): void {
   inflight.clear(); queryingOperation = null;
   clearTimeout(listTimer); clearTimeout(searchTimer);
   source?.close(); source = null;
-  update({ phase: 'login', streamConnected: false, loginBusy: false, newDialogOpen: false, sidebarOpen: false, loadingThreads: false });
+  update({ phase: 'login', streamConnected: false, loginBusy: false, newDialogOpen: false, sidebarOpen: false, loadingThreads: false,
+    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false });
 }
 
 /**
@@ -537,7 +539,11 @@ function processProtocol(method: string, params: RecordData): void {
   if (method === 'thread/status/changed') update({ threads: state.threads.map(thread => thread.id === threadId ? { ...thread, status: statusType(params.status) } : thread) });
   if (!state.selected || threadId !== state.selected.id) return;
   let selected = { ...state.selected }; let turns = state.turns;
-  if (method === 'thread/status/changed') selected.status = statusType(params.status);
+  if (method === 'thread/settings/updated') {
+    // 桌面或其他移动端修改后及时同步，仅展示已由主机确认的设置。
+    selected.settings = params.threadSettings || {};
+  }
+  else if (method === 'thread/status/changed') selected.status = statusType(params.status);
   else if (method === 'turn/started' || method === 'turn/completed') {
     const turn: Turn = params.turn || { id: params.turnId };
     if (!turn.id) return;
@@ -574,15 +580,46 @@ async function createThread(): Promise<void> {
   const projectId = state.newProjectId;
   if (projectId && !state.projects.some(project => project.id === projectId)) { update({ newError: '所选项目已不可用，请重新选择项目或选择“无项目”。' }); return; }
   // 无项目时省略字段，由共享后端使用其默认工作目录；不传入界面的占位值或其他项目。
-  const result = await writeOperation('/api/threads', projectId ? { projectId } : {}, { id: operationId(), threadId: '__new__', kind: 'create', createdAt: Date.now() });
+  const result = await writeOperation('/api/threads', { ...(projectId ? { projectId } : {}), settings: state.newSettings }, { id: operationId(), threadId: '__new__', kind: 'create', createdAt: Date.now() });
   if (generation !== sessionGeneration) return;
   update({ newDialogOpen: false });
   if (result?.thread?.id) {
+    storage.set('session-settings', JSON.stringify(state.newSettings));
     clearTimeout(searchTimer);
     update({ projectId, archived: false, search: '' });
     await safe(() => loadThreads());
     if (generation === sessionGeneration) await selectThread(result.thread.id);
   }
+}
+
+/** 按需读取目录，三项选择使用主机的真实模型列表；不把完整主机配置交给浏览器。 */
+async function loadSessionOptions(): Promise<void> {
+  if (state.loadingOptions || state.sessionOptions.models) return;
+  const generation = sessionGeneration;
+  update({ loadingOptions: true });
+  try {
+    const options = await api('/api/session-options');
+    if (generation !== sessionGeneration) return;
+    let saved: RecordData = {};
+    try { saved = JSON.parse(storage.get('session-settings') || '{}'); } catch { /* 损坏的偏好使用默认值。 */ }
+    update({ sessionOptions: options, newSettings: { ...options.defaults, ...saved, ...state.newSettings } });
+  } finally {
+    if (generation === sessionGeneration) update({ loadingOptions: false });
+  }
+}
+
+/** 设置写入也走操作台账；超时保留原编号查询，不自动重复更新或误报已保存。 */
+async function updateSessionSettings(threadId: string, settings: RecordData): Promise<boolean> {
+  if (state.selected?.id !== threadId || !connected(state) || !threadCapabilities(state.selected).send || pendingOperation(threadId)) return false;
+  const generation = sessionGeneration;
+  const result = await writeOperation(`/api/threads/${encodeURIComponent(threadId)}/settings`, { settings }, { id: operationId(), threadId, kind: 'settings', createdAt: Date.now() });
+  if (!result || generation !== sessionGeneration || state.selected?.id !== threadId) return false;
+  update({ selected: { ...state.selected, settings: result.settings } });
+  const actual = result.settings || {};
+  notice(settings.approvalsReviewer && actual.approvalsReviewer && settings.approvalsReviewer !== actual.approvalsReviewer
+    ? `主机限制了所选审核模式，当前仍使用${actual.approvalsReviewer === 'user' ? '请求批准' : '主机返回的审核模式'}。`
+    : isThreadActive(state.selected) ? '设置已保存，从下一轮对话生效；当前审批保持原设置。' : '会话设置已保存。');
+  return true;
 }
 /** UI 事件无需另写 catch；异常在当前工作台反馈，不产生未处理 Promise。 */
 async function safe(action: () => Promise<unknown>): Promise<void> {
@@ -686,9 +723,15 @@ export const actions = {
     // 在具体项目内默认沿用该项目；查看全部会话或没有项目时默认“无项目”。
     const projectId = state.projects.some(project => project.id === state.projectId) ? state.projectId : '';
     update({ newDialogOpen: true, newProjectId: projectId, newError: '' });
+    void safe(loadSessionOptions);
   },
   closeNewDialog(): void { update({ newDialogOpen: false }); },
   setNewProject(newProjectId: string): void { update({ newProjectId, newError: '' }); },
+  setNewSettings(newSettings: RecordData): void { update({ newSettings }); },
+  loadSessionOptions: () => safe(loadSessionOptions),
+  updateSessionSettings: async (id: string, settings: RecordData): Promise<boolean> => {
+    try { return await updateSessionSettings(id, settings); } catch (error) { notice(asError(error).message, 'error'); return false; }
+  },
   createThread: () => safe(createThread),
   setSidebar(sidebarOpen: boolean): void { update({ sidebarOpen }); },
   retryDetail: () => safe(refreshDetail),

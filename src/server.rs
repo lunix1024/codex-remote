@@ -318,6 +318,9 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
         // handle 统一补充 no-store 与 nosniff，所有附件响应都禁止缓存和 MIME 猜测。
         return Ok(response);
     }
+    if path == "/api/session-options" && method == "GET" {
+        return Ok(json_response(state.bridge.session_options().await?));
+    }
     if path == "/api/threads" && method == "GET" {
         return Ok(json_response(state.bridge.list(query).await?));
     }
@@ -333,13 +336,18 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             Some(Value::String(id)) => Some(id.clone()),
             _ => return Err(AppError::new(400, "项目编号必须为字符串或 null")),
         };
-        let payload = json!({"action":"create","projectId":project_id});
+        let settings = value.get("settings").cloned().unwrap_or(Value::Null);
+        // 在进入操作台账前统一默认值，旧客户端重试和显式默认值保持同一语义。
+        let canonical = crate::session_settings::validate(&settings, true)?;
+        let payload = json!({"action":"create","projectId":project_id,"settings":canonical});
         let bridge = state.bridge.clone();
         return Ok(json_response(
             state
                 .operations
                 .execute(&operation, payload, async move {
-                    bridge.create(project_id.as_deref()).await
+                    bridge
+                        .create_with_settings(project_id.as_deref(), settings)
+                        .await
                 })
                 .await?,
         ));
@@ -356,6 +364,22 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
         }
         if method == "GET" && segments.len() == 3 {
             return Ok(json_response(state.bridge.detail(&id).await?));
+        }
+        if method == "POST" && segments.len() == 4 && segments[3] == "settings" {
+            let value = body(request).await?;
+            let operation = field(&value, "operationId")?;
+            let settings = value.get("settings").cloned().unwrap_or(Value::Null);
+            let canonical = crate::session_settings::validate(&settings, false)?;
+            let payload = json!({"action":"settings","id":id,"settings":canonical});
+            let bridge = state.bridge.clone();
+            return Ok(json_response(
+                state
+                    .operations
+                    .execute(&operation, payload, async move {
+                        bridge.update_settings(&id, settings).await
+                    })
+                    .await?,
+            ));
         }
         if method == "GET" && segments.len() == 4 && segments[3] == "turns" {
             return Ok(json_response(

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type Keyb
 import { AlertCircle, ArrowUp, ArrowUpRight, Check, Clock3, Eye, FolderClosed, Keyboard, LoaderCircle, LogOut, Menu, MessageSquare, Monitor, Plus, RefreshCw, Search, Square, SquareTerminal, WifiOff, X } from 'lucide-react'
 import { Timeline } from '@/components/timeline'
 import { Requests } from '@/components/requests'
+import { SessionSettingsControl, SessionSettingsFields } from '@/components/session-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -252,6 +253,7 @@ function Composer({ state }: { state: WorkbenchState }) {
             {!expanded && statusHint && <div className="border-t px-4 py-2 text-[11px] text-muted-foreground">{statusHint}</div>}
           </form>
         )}
+        <SessionSettingsControl state={state} />
         <div className="mt-2 flex min-w-0 items-center justify-between gap-3 px-1 text-[10px] leading-4 text-muted-foreground/85"><span className="flex items-center gap-1.5"><Monitor className="size-3" />在你的主机上执行</span><span className="hidden sm:inline">草稿仅保存在当前标签页</span>{state.draft.length > 45000 && <span>{state.draft.length.toLocaleString()} / 50,000</span>}</div>
       </div>
     </section>
@@ -262,7 +264,7 @@ function NewThreadDialog({ state }: { state: WorkbenchState }) {
   const project = state.projects.find(value => value.id === state.newProjectId)
   return (
     <Dialog open={state.newDialogOpen} onOpenChange={open => { if (!open && !state.creating) actions.closeNewDialog() }}>
-      <DialogContent showCloseButton={!state.creating} className="max-w-[calc(100%_-_32px)] gap-6 rounded-xl p-6 sm:max-w-[460px] [&>[data-slot=dialog-close]]:right-2 [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:flex [&>[data-slot=dialog-close]]:size-11 [&>[data-slot=dialog-close]]:items-center [&>[data-slot=dialog-close]]:justify-center" onInteractOutside={event => { if (state.creating) event.preventDefault() }} onEscapeKeyDown={event => { if (state.creating) event.preventDefault() }}>
+      <DialogContent showCloseButton={!state.creating} className="max-h-[85svh] overflow-y-auto max-w-[calc(100%_-_32px)] gap-6 rounded-xl p-6 sm:max-w-[460px] [&>[data-slot=dialog-close]]:right-2 [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:flex [&>[data-slot=dialog-close]]:size-11 [&>[data-slot=dialog-close]]:items-center [&>[data-slot=dialog-close]]:justify-center" onInteractOutside={event => { if (state.creating) event.preventDefault() }} onEscapeKeyDown={event => { if (state.creating) event.preventDefault() }}>
         <DialogHeader><DialogTitle className="text-xl tracking-tight">开始一个新会话</DialogTitle><DialogDescription className="pt-1 text-sm leading-6">选择项目，或直接开始一个无项目会话。</DialogDescription></DialogHeader>
         <form onSubmit={event => { event.preventDefault(); if (!state.creating) void actions.createThread() }} className="space-y-6">
           <div className="space-y-2.5"><Label htmlFor="new-thread-project">项目</Label><Select value={state.newProjectId || noProject} onValueChange={id => actions.setNewProject(id === noProject ? '' : id)} disabled={state.creating}><SelectTrigger id="new-thread-project" className="h-11 w-full"><SelectValue placeholder="选择一个项目" /></SelectTrigger><SelectContent position="popper"><SelectItem value={noProject} className="min-h-11">无项目</SelectItem>{state.projects.map(value => <SelectItem key={value.id} value={value.id} className="min-h-11">{value.name || value.path || '未命名项目'}</SelectItem>)}</SelectContent></Select>
@@ -270,7 +272,8 @@ function NewThreadDialog({ state }: { state: WorkbenchState }) {
             {project?.path && <div className="flex gap-2 rounded-md bg-muted/60 p-3 text-xs leading-5 text-muted-foreground"><FolderClosed className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all font-mono text-[11px]">{project.path}</span></div>}
           </div>
           {state.newError && <p role="alert" className="flex gap-2 text-sm leading-5 text-destructive"><AlertCircle className="mt-0.5 size-4 shrink-0" /><span>{state.newError}</span></p>}
-          <DialogFooter className="gap-2"><Button type="button" variant="outline" className="h-11 text-sm sm:h-10" disabled={state.creating} onClick={() => actions.closeNewDialog()}>取消</Button><Button type="submit" className="h-11 gap-2 text-sm sm:h-10" disabled={state.creating || !connected(state)}>{state.creating ? <LoaderCircle className="size-4 animate-spin" /> : <Plus className="size-4" />}{state.creating ? '正在创建…' : '创建会话'}</Button></DialogFooter>
+          <SessionSettingsFields options={state.sessionOptions} value={state.newSettings} onChange={actions.setNewSettings} disabled={state.creating || state.loadingOptions} />
+          <DialogFooter className="gap-2"><Button type="button" variant="outline" className="h-11 text-sm sm:h-10" disabled={state.creating} onClick={() => actions.closeNewDialog()}>取消</Button><Button type="submit" className="h-11 gap-2 text-sm sm:h-10" disabled={state.creating || state.loadingOptions || !connected(state)}>{state.creating ? <LoaderCircle className="size-4 animate-spin" /> : <Plus className="size-4" />}{state.creating ? '正在创建…' : '创建会话'}</Button></DialogFooter>
         </form>
       </DialogContent>
     </Dialog>

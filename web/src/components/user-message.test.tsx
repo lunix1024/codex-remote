@@ -21,6 +21,7 @@ const fetchFile = vi.fn();
 /** 直接使用完整 Timeline，避免测试只验证计划中的解析 helper 而遗漏显示和附件去重。 */
 function snapshot(items: RecordData[]): WorkbenchState {
   return {
+    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false,
     phase: 'ready', loginBusy: false, loginError: '', status: { connected: true }, streamConnected: true,
     projects: [], threads: [], selected: { id: 'chat', cwd: 'D:/fixture', managed: true, controlTarget: 'shared', status: 'idle', capabilities: { send: true, approvals: true } },
     turns: [{ id: 'turn', items }], requests: [], projectId: '', search: '', archived: false, threadCursor: null, turnCursor: null,

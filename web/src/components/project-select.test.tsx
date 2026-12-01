@@ -13,6 +13,7 @@ vi.mock('@/lib/controller', async importOriginal => {
 /** 挂载真实工作台及 Radix 门户，只替换网络入口；测试不会启动桌面或创建真实会话。 */
 function snapshot(newDialog = false): WorkbenchState {
   return {
+    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false,
     phase: 'ready', loginBusy: false, loginError: '', status: { connected: true }, streamConnected: true,
     projects: [{ id: 'one', name: '测试项目一' }, { id: 'two', name: '测试项目二' }], threads: [], selected: null,
     turns: [], requests: [], projectId: '', search: '', archived: false, threadCursor: null, turnCursor: null,

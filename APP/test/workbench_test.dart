@@ -126,6 +126,23 @@ void main() {
             {'id': 'project', 'name': '测试项目'},
           ],
         };
+      } else if (path == '/api/session-options') {
+        result = {
+          'models': [],
+          'defaults': {
+            'model': 'fixture',
+            'effort': 'high',
+            'approvalsReviewer': 'auto_review',
+          },
+        };
+      } else if (path.endsWith('/settings')) {
+        writes.add(body);
+        result = {
+          'settings': {
+            ...object(body['settings']),
+            'approvalsReviewer': 'user',
+          },
+        };
       } else if (path == '/api/threads' && request.method == 'GET') {
         result = {
           'data': [thread],
@@ -395,6 +412,10 @@ void main() {
   test('无项目创建不发送占位字段；只读会话不可发送或审批', () async {
     await w.create('');
     expect(writes.single.containsKey('projectId'), isFalse);
+    expect(
+      object(writes.single['settings'])['approvalsReviewer'],
+      'auto_review',
+    );
     expect(w.selected?['id'], 'created');
     w.selected = {...thread, 'managed': false};
     w.setDraft('不能发送');
@@ -402,6 +423,53 @@ void main() {
     expect(writes.length, 1);
     expect(w.canSend, isFalse);
     expect(w.requestEnabled({'threadId': 'thread-a'}), isFalse);
+  });
+  test('模型强度审核设置发送到主机，以回执实际值显示且不跨会话提交', () async {
+    await w.loadSessionOptions();
+    await w.create(
+      '',
+      settings: {
+        'model': 'fixture',
+        'effort': 'low',
+        'approvalsReviewer': 'auto_review',
+      },
+    );
+    expect(writes.single['settings'], {
+      'model': 'fixture',
+      'effort': 'low',
+      'approvalsReviewer': 'auto_review',
+    });
+    await w.select('thread-a');
+    expect(
+      await w.updateSessionSettings('thread-a', {
+        'model': 'fixture',
+        'effort': 'high',
+        'approvalsReviewer': 'auto_review',
+      }),
+      isTrue,
+    );
+    expect(object(w.selected?['settings'])['approvalsReviewer'], 'user');
+    expect(w.notice, contains('主机限制'));
+    expect(
+      await w.updateSessionSettings('other', {
+        'approvalsReviewer': 'auto_review',
+      }),
+      isFalse,
+    );
+    expect(writes.length, 2);
+    await event({
+      'kind': 'protocol',
+      'method': 'thread/settings/updated',
+      'params': {
+        'threadId': 'thread-a',
+        'threadSettings': {
+          'model': 'desktop',
+          'effort': 'low',
+          'approvalsReviewer': 'auto_review',
+        },
+      },
+    });
+    await waitFor(() => object(w.selected?['settings'])['model'] == 'desktop');
   });
   test('实时 SSE 合并多段中文回复，切到后台立即禁用写入', () async {
     await w.select('thread-a');

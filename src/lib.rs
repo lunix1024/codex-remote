@@ -9,4 +9,5 @@ pub mod image_preview;
 pub mod platform;
 pub mod rpc;
 pub mod server;
+pub mod session_settings;
 pub mod storage;

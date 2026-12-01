@@ -5,6 +5,7 @@ use crate::{
     catalog::Catalog,
     error::{AppError, Result},
     rpc::{Rpc, RpcEvent},
+    session_settings,
 };
 use serde_json::{json, Value};
 use std::{
@@ -42,6 +43,8 @@ struct State {
     subscribed: HashSet<String>,
     active: HashMap<String, String>,
     reasons: HashMap<String, String>,
+    settings: HashMap<String, Value>,
+    settings_revision: u64,
     requests: HashMap<String, Request>,
     arrived: Option<HashSet<String>>,
     resolutions: HashMap<String, oneshot::Sender<Result<()>>>,
@@ -55,6 +58,7 @@ pub struct Bridge {
     sync_revision: AtomicU64,
     watch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     attachment_reads: Semaphore,
+    settings_update: Mutex<()>,
 }
 
 impl Bridge {
@@ -73,6 +77,7 @@ impl Bridge {
             sync_revision: AtomicU64::new(0),
             watch_locks: Mutex::new(HashMap::new()),
             attachment_reads: Semaphore::new(4),
+            settings_update: Mutex::new(()),
         });
         let weak = Arc::downgrade(&result);
         tokio::spawn(async move {
@@ -228,6 +233,15 @@ impl Bridge {
                 state.reasons.remove(id);
             }
         }
+        if method == "thread/settings/updated" {
+            if let Some(id) = params["threadId"].as_str() {
+                state.settings.insert(
+                    id.into(),
+                    session_settings::effective(&params["threadSettings"]),
+                );
+                state.settings_revision += 1;
+            }
+        }
         if let (Some(thread_id), Some(turn_id)) =
             (params["threadId"].as_str(), params["turn"]["id"].as_str())
         {
@@ -242,7 +256,13 @@ impl Bridge {
         }
         drop(state);
         if is_notification(method) {
-            self.emit(json!({"kind":"protocol","method":method,"params":params}));
+            // 设置事件统一投影，兼容旧审核人别名，且不向客户端透出完整运行环境。
+            let public = if method == "thread/settings/updated" {
+                json!({"threadId":params["threadId"],"threadSettings":session_settings::effective(&params["threadSettings"])})
+            } else {
+                params.clone()
+            };
+            self.emit(json!({"kind":"protocol","method":method,"params":public}));
         }
     }
 
@@ -297,6 +317,7 @@ impl Bridge {
             }
             state.subscribed.retain(|id| loaded.contains(id));
             state.active.retain(|id, _| loaded.contains(id));
+            state.settings.retain(|id, _| loaded.contains(id));
             let vanished: Vec<_> = state
                 .requests
                 .iter()
@@ -397,7 +418,8 @@ impl Bridge {
         };
         json!({"id":id,"title":title,"preview":thread["preview"],"cwd":thread["cwd"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"createdAt":thread["createdAt"],
             "managed":shared,"controlTarget":if shared{Some("shared")}else{None},"capabilities":{"send":shared,"steer":shared,"interrupt":shared,"approvals":shared},
-            "controlReason":if shared{None}else{Some(control_reason(&state,id))},"activeTurnId":active,"status":status})
+            "controlReason":if shared{None}else{Some(control_reason(&state,id))},"activeTurnId":active,"status":status,
+            "settings":state.settings.get(id)})
     }
     pub async fn list(&self, options: Value) -> Result<Value> {
         self.require_connected()?;
@@ -441,6 +463,7 @@ impl Bridge {
             }
             (self.rpc.epoch(), state.generation)
         };
+        let revision = self.state.lock().await.settings_revision;
         let result = self
             .rpc
             .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
@@ -448,12 +471,17 @@ impl Bridge {
         self.verify_generation(epoch, generation).await?;
         let mut state = self.state.lock().await;
         match result {
-            Ok(_) => {
+            Ok(result) => {
                 if !state.loaded.contains(id) {
                     return Err(AppError::new(409, "会话已离开共享实例，请刷新"));
                 }
                 state.subscribed.insert(id.into());
                 state.reasons.remove(id);
+                if state.settings_revision == revision {
+                    state
+                        .settings
+                        .insert(id.into(), session_settings::effective(&result));
+                }
             }
             Err(error)
                 if error
@@ -541,12 +569,20 @@ impl Bridge {
         )
     }
     pub async fn create(&self, project_id: Option<&str>) -> Result<Value> {
+        self.create_with_settings(project_id, Value::Null).await
+    }
+    pub async fn create_with_settings(
+        &self,
+        project_id: Option<&str>,
+        settings: Value,
+    ) -> Result<Value> {
         self.require_connected()?;
-        // thread/start 的 projectId 与 cwd 都是可选字段。无项目时发送空对象，
+        let settings = session_settings::validate(&settings, true)?;
+        // thread/start 的 projectId 与 cwd 都是可选字段。无项目时省略项目与目录，
         // 由桌面 app-server 自己选择默认工作目录；不能替用户绑定本应用工程目录、
         // 第一个项目或某个任意目录，也不要求该主机必须先存在项目。
         // 指定项目时仍使用真实 project/list 结果，保留原来的项目与本机目录校验。
-        let params = if let Some(project_id) = project_id.filter(|id| !id.is_empty()) {
+        let mut params = if let Some(project_id) = project_id.filter(|id| !id.is_empty()) {
             let projects = self.projects().await?;
             let project = projects["data"]
                 .as_array()
@@ -559,6 +595,15 @@ impl Bridge {
         } else {
             json!({})
         };
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        // thread/start 没有 effort 字段；创建阶段按协议通过 config 覆盖初始强度。
+        // 已有会话的 thread/settings/update 则使用 effort，两个调用不能共用字段名。
+        if let Some(effort) = params.as_object_mut().unwrap().remove("effort") {
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
         let epoch = self.rpc.epoch();
         let result = self
             .rpc
@@ -574,11 +619,95 @@ impl Bridge {
             let mut state = self.state.lock().await;
             state.loaded.insert(id.into());
             state.subscribed.insert(id.into());
+            state
+                .settings
+                .insert(id.into(), session_settings::effective(&result));
             if let Some(arrived) = &mut state.arrived {
                 arrived.insert(id.into());
             }
         }
         Ok(json!({"thread":self.normalize(&result["thread"]).await}))
+    }
+
+    /// 模型和可选强度来自主机的真实目录，仅公开设置相关字段，不能透出 config 中的凭据。
+    pub async fn session_options(&self) -> Result<Value> {
+        self.require_connected()?;
+        let config = self
+            .rpc
+            .call("config/read", json!({"includeLayers":false}))
+            .await?;
+        let mut models = Vec::new();
+        let mut cursor = None;
+        let mut visited = HashSet::new();
+        loop {
+            let mut params = json!({"limit":100,"includeHidden":false});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = self.rpc.call("model/list", params).await?;
+            for model in page["data"]
+                .as_array()
+                .ok_or_else(|| AppError::new(502, "模型列表格式无效"))?
+            {
+                if model["hidden"] == true {
+                    continue;
+                }
+                models.push(json!({"id":model["model"],"name":model["displayName"],
+                    "defaultEffort":model["defaultReasoningEffort"],"efforts":model["supportedReasoningEfforts"]}));
+            }
+            cursor = next_cursor(&page, &mut visited)?;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let config = &config["config"];
+        let mut defaults = json!({"approvalsReviewer":"auto_review"});
+        if let Some(model) = config["model"].as_str() {
+            defaults["model"] = json!(model);
+        }
+        if let Some(effort) = config["model_reasoning_effort"].as_str() {
+            defaults["effort"] = json!(effort);
+        }
+        Ok(json!({"models":models,"defaults":defaults}))
+    }
+
+    /// 更新持久化会话设置并重新取得实际值；执行中的步骤和已弹出的审批保持原设置。
+    pub async fn update_settings(&self, id: &str, settings: Value) -> Result<Value> {
+        let mut params = session_settings::validate(&settings, false)?;
+        if params.as_object().unwrap().is_empty() {
+            return Err(AppError::new(400, "请选择需要修改的设置"));
+        }
+        let _gate = self.settings_update.lock().await;
+        self.sync_loaded().await?;
+        self.require_managed(id).await?;
+        self.watch(id).await?;
+        self.require_managed(id).await?;
+        let epoch = self.rpc.epoch();
+        params["threadId"] = json!(id);
+        self.rpc.call("thread/settings/update", params).await?;
+        // 更新响应是空对象；必须读取上游实际结果，才能发现受管策略对选择的约束。
+        let revision = self.state.lock().await.settings_revision;
+        let actual = self
+            .rpc
+            .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+            .await
+            .map_err(|_| AppError::unknown(502, "设置已提交，实际结果待确认，请刷新会话"))?;
+        if !self.rpc.connected() || self.rpc.epoch() != epoch {
+            return Err(AppError::unknown(
+                503,
+                "连接已变化，设置结果待确认，请刷新会话",
+            ));
+        }
+        let mut state = self.state.lock().await;
+        if state.settings_revision == revision {
+            state
+                .settings
+                .insert(id.into(), session_settings::effective(&actual));
+        }
+        let effective = state.settings.get(id).cloned().unwrap_or(json!({}));
+        drop(state);
+        self.emit(json!({"kind":"protocol","method":"thread/settings/updated","params":{"threadId":id,"threadSettings":effective}}));
+        Ok(json!({"settings":effective}))
     }
     pub async fn send(
         &self,
@@ -724,6 +853,7 @@ fn is_notification(method: &str) -> bool {
     [
         "thread/started",
         "thread/status/changed",
+        "thread/settings/updated",
         "thread/name/updated",
         "thread/archived",
         "thread/unarchived",
@@ -874,7 +1004,7 @@ mod tests {
             let result = match method {
                 "thread/start" => {
                     // 这是模拟上游默认目录，不是测试或网页端注入的工作目录。
-                    assert_eq!(params, &json!({}));
+                    assert_eq!(params, &json!({"approvalsReviewer":"auto_review","approvalPolicy":"on-request"}));
                     json!({"thread":{"id":"unassigned","projectId":null,"cwd":"D:/app-server-default","status":{"type":"idle"}}})
                 }
                 "thread/loaded/list" => json!({"data":[],"nextCursor":null}),
@@ -912,7 +1042,7 @@ mod tests {
                     {"id":"no-root","name":"无目录项目","roots":[]}
                 ],"nextCursor":null}),
                 "thread/start" => {
-                    assert_eq!(params, &json!({"cwd":"D:/project","projectId":"project"}));
+                    assert_eq!(params, &json!({"cwd":"D:/project","projectId":"project","approvalsReviewer":"auto_review","approvalPolicy":"on-request"}));
                     json!({"thread":{"id":"assigned","projectId":"project","cwd":"D:/project"}})
                 }
                 "thread/loaded/list" => json!({"data":[],"nextCursor":null}),

@@ -44,6 +44,9 @@ class Workbench extends ChangeNotifier {
       foreground = true;
   bool loadingThreads = false, loadingDetail = false, loadingOlder = false;
   Json status = {};
+  Json sessionOptions = {};
+  Json newSettings = {'approvalsReviewer': 'auto_review'};
+  bool loadingOptions = false;
   List<Json> projects = [],
       threads = [],
       turns = [],
@@ -188,6 +191,10 @@ class Workbench extends ChangeNotifier {
   }
 
   void _expire() {
+    // 主机或认证会话变更时清理目录和偏好；下一次按新的主机地址恢复独立设置。
+    sessionOptions = {};
+    newSettings = {'approvalsReviewer': 'auto_review'};
+    loadingOptions = false;
     _olderRequest++;
     _session++;
     _list++;
@@ -306,6 +313,59 @@ class Workbench extends ChangeNotifier {
       }),
       loadThreads(),
     ]);
+  }
+
+  /// 目录按当前主机读取，普通设置只记住三个公开字段，不保存主机 config 或凭据。
+  Future<void> loadSessionOptions() async {
+    if (!ready || loadingOptions || sessionOptions.isNotEmpty) return;
+    final session = _session;
+    loadingOptions = true;
+    emit();
+    try {
+      final result = await api!.json('/api/session-options');
+      if (session != _session) return;
+      sessionOptions = result;
+      Json saved = {};
+      try {
+        saved = object(
+          jsonDecode(prefs.getString('${_scope}session-settings') ?? '{}'),
+        );
+      } catch (_) {
+        /* 损坏的偏好回退到主机默认。 */
+      }
+      newSettings = {...object(result['defaults']), ...saved};
+    } finally {
+      if (session == _session) {
+        loadingOptions = false;
+        emit();
+      }
+    }
+  }
+
+  /// 保存必须等待上游实际设置回执；不把弹窗里尚未保存的选择当成已生效状态。
+  Future<bool> updateSessionSettings(String id, Json settings) async {
+    if (selected?['id'] != id || !canWrite || !capable('send')) return false;
+    final session = _session;
+    final result = await _write(
+      '/api/threads/$id/settings',
+      {'settings': settings},
+      {'id': _id(), 'threadId': id, 'kind': 'settings'},
+    );
+    if (result == null || session != _session) return false;
+    if (selected?['id'] == id) {
+      selected = {...selected!, 'settings': object(result['settings'])};
+      final actual = object(result['settings']);
+      notice =
+          settings['approvalsReviewer'] != null &&
+              actual['approvalsReviewer'] != null &&
+              settings['approvalsReviewer'] != actual['approvalsReviewer']
+          ? '主机限制了所选审核模式，当前仍使用${actual['approvalsReviewer'] == 'user' ? '请求批准' : '主机返回的审核模式'}。'
+          : active
+          ? '设置已保存，从下一轮对话生效；当前审批保持原设置。'
+          : '会话设置已保存。';
+      emit();
+    }
+    return true;
   }
 
   void filter({String? project, String? query, bool? archive}) {
@@ -569,7 +629,7 @@ class Workbench extends ChangeNotifier {
     _scheduleDetail();
   }
 
-  Future<void> create(String project) async {
+  Future<void> create(String project, {Json? settings}) async {
     if (!connected || pending('__new__') != null) return;
     if (project.isNotEmpty && !projects.any((p) => p['id'] == project)) {
       notice = '所选项目已不可用，请重新选择。';
@@ -577,12 +637,15 @@ class Workbench extends ChangeNotifier {
       return;
     }
     final generation = _session;
+    final chosen = {...newSettings, ...?settings};
     final result = await _write(
       '/api/threads',
-      {if (project.isNotEmpty) 'projectId': project},
+      {if (project.isNotEmpty) 'projectId': project, 'settings': chosen},
       {'id': _id(), 'threadId': '__new__', 'kind': 'create'},
     );
     if (result != null && generation == _session) {
+      newSettings = chosen;
+      await prefs.setString('${_scope}session-settings', jsonEncode(chosen));
       await _created(object(result['thread']));
     }
   }
@@ -771,6 +834,24 @@ class Workbench extends ChangeNotifier {
   void _protocol(String method, Json params) {
     final threadId = params['threadId'] ?? object(params['thread'])['id'];
     if (selected == null || selected!['id'] != threadId) return;
+    if (method == 'thread/settings/updated') {
+      // 服务端通知也可能来自桌面端的修改，界面持续以实际保存值为准。
+      final actual = object(params['threadSettings']);
+      selected = {
+        ...selected!,
+        'settings': {
+          for (final key in [
+            'model',
+            'effort',
+            'approvalsReviewer',
+            'approvalPolicy',
+          ])
+            if (actual.containsKey(key)) key: actual[key],
+        },
+      };
+      emit();
+      return;
+    }
     if (method == 'thread/name/updated') {
       _scheduleDetail();
       return;

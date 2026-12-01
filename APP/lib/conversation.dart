@@ -10,6 +10,7 @@ import 'requests.dart';
 import 'attachments.dart';
 import 'user_message.dart';
 import 'image_preview.dart';
+import 'session_settings.dart';
 export 'attachments.dart' show hostPath;
 
 /// 对话列表保存滚动位置；只有用户接近底部时才跟随流式回复，阅读历史不会被抢走。
@@ -156,6 +157,24 @@ class _ConversationState extends State<Conversation> {
                         request: r,
                       ),
                   ],
+                ),
+              ),
+            ),
+          if (w.capable('send'))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: TextButton.icon(
+                  onPressed: w.canWrite && !w.loadingDetail
+                      ? () => editSessionSettings(context, w)
+                      : null,
+                  icon: const Icon(Icons.tune, size: 18),
+                  label: Text(
+                    '${object(w.selected?['settings'])['model'] ?? '模型设置'} · ${effortLabel(object(w.selected?['settings'])['effort']?.toString() ?? '默认')} · ${reviewerLabel(object(w.selected?['settings'])['approvalsReviewer'])}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
             ),

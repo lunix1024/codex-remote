@@ -1,7 +1,7 @@
 name: codex_remote
 description: "连接 Codex Remote 主机的独立安卓客户端。"
 publish_to: 'none'
-version: 0.1.2+3
+version: 0.1.3+4
 
 environment:
   sdk: ^3.13.0

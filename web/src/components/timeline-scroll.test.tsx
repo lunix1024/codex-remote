@@ -27,6 +27,7 @@ class ResizeFixture {
 
 function snapshot(patch: Partial<WorkbenchState> = {}): WorkbenchState {
   return {
+    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false,
     phase: 'ready', loginBusy: false, loginError: '', status: { connected: true }, streamConnected: true,
     projects: [], threads: [], selected: { id: 'chat-one', managed: true, controlTarget: 'shared', status: 'idle', capabilities: { send: true } },
     turns: [{ id: 'turn-one', items: [{ id: 'answer-one', type: 'agentMessage', text: '这是附件附近的对话正文。' }] }],
