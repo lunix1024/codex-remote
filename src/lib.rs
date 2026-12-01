@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod catalog;
 pub mod desktop;
 pub mod error;
+pub mod image_preview;
 pub mod platform;
 pub mod rpc;
 pub mod server;

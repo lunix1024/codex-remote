@@ -289,7 +289,13 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             return Err(AppError::new(400, "附件仅支持预览，不提供下载。"));
         }
         let requested_path = field(&query, "path")?;
-        let attachment = state.bridge.attachment(&requested_path).await?;
+        let mut attachment = state.bridge.attachment(&requested_path).await?;
+        let mut preview_headers = None;
+        if query["preview"] == "image" {
+            let preview = crate::image_preview::prepare(attachment).await?;
+            preview_headers = Some((preview.original_bytes, preview.compressed));
+            attachment = preview.attachment;
+        }
         // 文件可能在并发限额中排队；退出登录后不再把排队完成的正文发给旧会话。
         if !state.auth.authenticated(&session_cookie).await {
             return Err(AppError::new(401, "登录已失效，请重新输入访问口令。"));
@@ -299,6 +305,16 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             "content-type",
             HeaderValue::from_static(attachment.content_type),
         );
+        if let Some((original_bytes, compressed)) = preview_headers {
+            response.headers_mut().insert(
+                "x-image-original-bytes",
+                HeaderValue::from_str(&original_bytes.to_string()).unwrap(),
+            );
+            response.headers_mut().insert(
+                "x-image-preview",
+                HeaderValue::from_static(if compressed { "compressed" } else { "original" }),
+            );
+        }
         // handle 统一补充 no-store 与 nosniff，所有附件响应都禁止缓存和 MIME 猜测。
         return Ok(response);
     }

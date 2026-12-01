@@ -5,6 +5,20 @@ import 'dart:typed_data';
 
 typedef Json = Map<String, dynamic>;
 
+/// 预览响应保留原始字节数和压缩标记；原图与缩略内容不会被界面误认为同一份文件。
+class FilePayload {
+  const FilePayload({
+    required this.bytes,
+    required this.mime,
+    required this.originalSize,
+    this.compressed = false,
+  });
+  final Uint8List bytes;
+  final String mime;
+  final int originalSize;
+  final bool compressed;
+}
+
 /// 将协议中的扩展字段留给具体界面处理，公共入口只接受 JSON 对象。
 Json object(dynamic value) =>
     value is Map ? Map<String, dynamic>.from(value) : {};
@@ -153,11 +167,11 @@ class RemoteApi {
     }
   }
 
-  Future<({Uint8List bytes, String mime})> file(String path) async {
+  Future<FilePayload> file(String path, {bool preview = false}) async {
     return (() async {
       final response = await _open(
         _http,
-        '/api/files?${Uri(queryParameters: {'path': path}).query}',
+        '/api/files?${Uri(queryParameters: {'path': path, if (preview) 'preview': 'image'}).query}',
       );
       final bytes = await response.fold<List<int>>(
         [],
@@ -172,13 +186,50 @@ class RemoteApi {
         }
         _check(response.statusCode, error, '/api/files');
       }
-      return (
+      return FilePayload(
         bytes: Uint8List.fromList(bytes),
         mime:
             response.headers.contentType?.mimeType ??
             'application/octet-stream',
+        originalSize:
+            int.tryParse(
+              response.headers.value('x-image-original-bytes') ?? '',
+            ) ??
+            bytes.length,
+        compressed: response.headers.value('x-image-preview') == 'compressed',
       );
     })().timeout(const Duration(seconds: 30));
+  }
+
+  /// 网络图片使用独立连接池，不携带主机 Cookie，也不会保存到相册或磁盘。
+  static Future<FilePayload> remoteImage(String url) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    try {
+      return await (() async {
+        final request = await client.getUrl(Uri.parse(url));
+        final response = await request.close();
+        if (response.statusCode != 200) {
+          throw ApiException('图片加载失败（${response.statusCode}）');
+        }
+        final bytes = await response.fold<List<int>>(
+          [],
+          (all, chunk) => all..addAll(chunk),
+        );
+        return FilePayload(
+          bytes: Uint8List.fromList(bytes),
+          // 部分图片站点返回通用二进制 MIME；仍交由图片解码器识别，与原有网络图片能力一致。
+          mime:
+              response.headers.contentType?.mimeType.startsWith('image/') ==
+                  true
+              ? response.headers.contentType!.mimeType
+              : 'image/png',
+          originalSize: bytes.length,
+        );
+      })().timeout(const Duration(seconds: 30));
+    } finally {
+      client.close(force: true);
+    }
   }
 
   void closeEvents() {

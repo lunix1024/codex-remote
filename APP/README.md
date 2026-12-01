@@ -1,10 +1,10 @@
 # Codex Remote 安卓客户端
 
-使用 Flutter 实现的独立安卓界面，直接连接仓库现有的 Rust HTTP / SSE 服务。手机不再需要通过浏览器操作工作台，主机仍运行 `remote-codex.exe`。现有网页保留，后端协议无需修改。
+使用 Flutter 实现的独立安卓界面，直接连接仓库的 Rust HTTP / SSE 服务。手机不再需要通过浏览器操作工作台，主机仍运行 `remote-codex.exe`。现有网页保留；新版主机新增兼容的图片压缩预览参数，会话及鉴权协议不变。
 
 ## 使用
 
-可直接安装的个人测试包位于 `build/app/outputs/flutter-apk/app-release.apk`，约 52 MB，包含 ARM64、ARMv7 和 x86_64 架构。
+可直接安装的个人测试包位于 `build/app/outputs/flutter-apk/app-release.apk`，约 55 MB，包含 ARM64、ARMv7 和 x86_64 架构。
 
 1. 主机启动服务，监听手机可访问的地址，例如：`remote-codex.exe --host 192.168.1.100 --port 3210`。
 2. 安装构建生成的 APK，打开 **Codex Remote**。
@@ -13,7 +13,19 @@
 
 普通 Cookie 到期或主机服务重启时，会先使用已保存的 Token 自动重新认证。只有 Token 被拒绝、主机无法访问或手动更换连接时才显示连接页面；网络暂时不可用不会删除仍可能有效的 Token。需要切换时，点击右上角菜单的“更换地址或 Token”；选择“退出并清除登录信息”可停止自动登录。
 
-从 0.1.0 升级后需要成功连接一次，因为旧版本没有保存 Token。新版版本号为 0.1.1，沿用相同应用编号和本机签名，可覆盖安装。
+从 0.1.0 升级后需要成功连接一次，因为旧版本没有保存 Token。新版版本号为 0.1.2，沿用相同应用编号和本机签名，可覆盖安装；从 0.1.1 升级保留已记住的连接。
+
+## 附件与图片预览
+
+带附件的用户消息会显示正常正文和附件名称，桌面添加的完整附件包装不会再混入正文。同一路径的附件会合并显示；内联图片优先保留，只有云端编号但没有图片数据和路径的附件会明确提示无法读取。用户引用的示例、代码和不完整附件说明保持原文。
+
+- 主机图片不超过 **500 KiB（512,000 字节）**时直接查看原图；超过该阈值先显示压缩预览，再提供“查看原图”和“返回压缩图”。
+- 使用主机 **0.2.1** 或更新版本时，手机先请求服务端生成的预览，只有点击“查看原图”才单独读取原始文件；原始文件不会被覆盖。压缩预览最长边为 1600 像素，原图保留原格式和完整内容。
+- 已随对话收到的内联图片、外网图片和旧主机返回的大图，在手机后台生成压缩预览。外网图片仍只在点击后加载，压缩前需要取得图片字节；不经过主机代理，也不携带主机 Cookie。
+- 大幅 GIF/WebP 的压缩预览为静态首帧，透明区域用白底显示；查看原图恢复原格式、透明度和动画。
+- 文件类型与原有限制不变：主机 PNG/JPEG/GIF/WebP 最大 20 MiB，UTF-8 文本最大 1 MiB；PDF、Word、Excel 不增加预览能力，不提供上传或文件下载。
+
+为启用传输前压缩，请停止旧网页服务，将构建生成的 `target/release/remote-codex.exe` 替换到原部署目录，再按原来的配置启动。保留 `remote-codex.json` 和 `.runtime`，不要在同一端口重复启动。安装新版 APP 后即可使用上述预览方式。
 
 请将示例地址替换成主机实际地址。安卓模拟器访问本机服务可用 `http://10.0.2.2:3210`，手机上的 `127.0.0.1` 指向手机自身。网络连通、防火墙和 HTTPS/VPN 的要求与根目录 README 一致。HTTP 用于已有的内网服务，公网请使用 HTTPS 或加密 VPN；不忽略证书错误。
 
@@ -69,10 +81,15 @@ flutter build apk --release --split-per-abi
 | `lib/connection_store.dart` | 安全保存最后成功的连接地址和 Token |
 | `lib/projects.dart` | 与网页版一致的项目归属匹配和名称展示 |
 | `lib/conversation.dart` | 消息、执行过程、Markdown、文件和图片预览 |
+| `lib/attachments.dart` | 图片数据、主机路径、工具附件的来源识别 |
+| `lib/user_message.dart` | 桌面附件包装的展示解析与去重 |
+| `lib/image_preview.dart` | 500 KiB 阈值、压缩图/原图切换与错误恢复 |
 | `lib/requests.dart` | 后端支持的审批与补充问题 |
 | `test/` | 本地 HTTP/SSE 协议回归和手机布局检查 |
 
-自动化检查包括 `flutter analyze`、`flutter test` 和 release APK 构建。测试使用本地假服务，不会向真实 Codex 会话发送任务；覆盖安全保存 Token、重启自动登录、Cookie 过期自动认证、失效 Token、地址不可达、手动切换、项目名称及目录归属，以及原有对话、审批和手机键盘布局。布局图片写入忽略目录 `build/verification/`。安卓真机、真实 Codex 服务联调、长期后台运行及全部上游工具协议尚未完成验收。
+自动化检查包括 `flutter analyze`、`flutter test`、`cargo test --locked` 和 release 构建。测试使用本地假服务，不会向真实 Codex 会话发送任务；覆盖自动登录、项目归属、附件正文与去重、中文编码/行号路径、生成图片来源、500 KiB 边界、压缩预览先于原图加载，以及原有对话和审批。布局图片写入忽略目录 `build/verification/`。安卓真机、真实 Codex 服务联调、长期后台运行及全部上游工具协议尚未完成验收。
+
+0.1.2 本轮验证：安卓 71 项测试、主机端 66 项测试通过，静态检查无问题；带附件消息的手机布局截图已检查。
 
 网络权限及 Cookie 处理参考 [Flutter 网络说明](https://docs.flutter.dev/data-and-backend/networking) 和 [Dart HTTP Cookie 接口](https://api.dart.dev/dart-io/HttpClientResponse/cookies.html)。
 Token 安全存储参考 [flutter_secure_storage 官方说明](https://pub.dev/packages/flutter_secure_storage)。

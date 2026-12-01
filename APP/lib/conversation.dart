@@ -1,15 +1,16 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
-import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
 import 'workbench.dart';
 import 'requests.dart';
+import 'attachments.dart';
+import 'user_message.dart';
+import 'image_preview.dart';
+export 'attachments.dart' show hostPath;
 
 /// 对话列表保存滚动位置；只有用户接近底部时才跟随流式回复，阅读历史不会被抢走。
 class Conversation extends StatefulWidget {
@@ -258,13 +259,11 @@ class Message extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = item['type'] == 'userMessage';
-    final parts = objects(item['content']);
-    final text = user
-        ? parts
-              .map((part) => part['text'] ?? '')
-              .where((t) => t.toString().isNotEmpty)
-              .join('\n')
-        : readable(item['text']);
+    final cwd = w.selected?['cwd']?.toString();
+    final parts = user
+        ? userMessageParts(objects(item['content']), cwd)
+        : <Json>[];
+    final text = user ? '' : readable(item['text']);
     if (!user && text.isEmpty) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 24),
@@ -288,33 +287,37 @@ class Message extends StatelessWidget {
                     ?.copyWith(color: Theme.of(context).colorScheme.primary),
               ),
               const SizedBox(height: 8),
-              if (text.isNotEmpty)
-                MarkdownBody(
-                  data: text,
-                  selectable: true,
-                  onTapLink: (_, href, _) {
-                    if (href != null) openReference(context, w, href);
-                  },
-                  imageBuilder: (uri, title, alt) => AttachmentButton(
-                    w: w,
-                    source: uri.toString(),
-                    name: alt ?? title ?? '图片',
-                  ),
-                ),
-              if (user)
-                for (final part in parts)
-                  if (['localImage', 'image', 'mention'].contains(part['type']))
-                    AttachmentButton(
-                      w: w,
-                      source: part['path'] ?? part['url'] ?? '',
-                      name: part['name'] ?? '图片或文件',
-                    ),
+              if (text.isNotEmpty) _markdown(context, text, cwd),
+              for (final part in parts) ...[
+                if (part['type'] == 'text' && readable(part['text']).isNotEmpty)
+                  _markdown(context, readable(part['text']), cwd),
+                if (userAttachment(part, cwd)
+                    case final AttachmentSource attachment)
+                  AttachmentButton.resolved(w: w, attachment: attachment),
+              ],
             ],
           ),
         ),
       ),
     );
   }
+
+  Widget _markdown(BuildContext context, String text, String? cwd) =>
+      MarkdownBody(
+        data: text,
+        selectable: true,
+        onTapLink: (_, href, _) {
+          if (href != null) openReference(context, w, href);
+        },
+        imageBuilder: (uri, title, alt) => AttachmentButton.resolved(
+          w: w,
+          attachment: imageSource(
+            uri.toString(),
+            cwd,
+            name: alt?.isNotEmpty == true ? alt! : title ?? '图片',
+          ),
+        ),
+      );
 }
 
 class ToolGroup extends StatelessWidget {
@@ -353,6 +356,7 @@ class ToolGroup extends StatelessWidget {
       'imageGeneration': '生成图片',
       'mcpToolCall': '调用工具',
       'dynamicToolCall': '调用工具',
+      'functionCallOutput': '工具结果',
       'autoApprovalReview': '自动审核',
       'collabAgentToolCall': '协作任务',
     };
@@ -362,6 +366,19 @@ class ToolGroup extends StatelessWidget {
         item['result'] ??
         item['error'];
     if (item['type'] == 'imageGeneration') output = item['error'];
+    if (['dynamicToolCall', 'functionCallOutput'].contains(item['type'])) {
+      final parts = item['type'] == 'dynamicToolCall'
+          ? item['contentItems']
+          : item['output'];
+      if (parts is List) {
+        output = objects(parts)
+            .where(
+              (part) => !['inputImage', 'input_image'].contains(part['type']),
+            )
+            .map((part) => part['text'] ?? readable(part))
+            .join('\n');
+      }
+    }
     if (item['type'] == 'fileChange') {
       output = objects(item['changes'])
           .map(
@@ -400,60 +417,27 @@ class ToolGroup extends StatelessWidget {
               ),
             ),
           ),
-        if (item['type'] == 'imageView')
-          AttachmentButton(w: w, source: item['path'] ?? '', name: '查看图片'),
-        if (item['type'] == 'imageGeneration')
-          AttachmentButton(
-            w: w,
-            source: item['savedPath'] ?? item['result'] ?? '',
-            name: '生成的图片',
-            bareImage: item['savedPath'] == null,
-          ),
+        for (final attachment in toolAttachments(
+          item,
+          w.selected?['cwd']?.toString(),
+        ))
+          AttachmentButton.resolved(w: w, attachment: attachment),
         for (final change in objects(item['changes']))
           if (change['path'] != null)
-            AttachmentButton(
+            AttachmentButton.resolved(
               w: w,
-              source: change['path'],
-              name: p.windows.basename(change['path']),
-            ),
-        for (final part in objects(item['contentItems']))
-          if (['inputImage', 'input_image'].contains(part['type']))
-            AttachmentButton(
-              w: w,
-              source: part['imageUrl'] ?? part['image_url'] ?? '',
-              name: '工具图片',
+              attachment: fileSource(
+                change['path'],
+                item['cwd']?.toString() ?? w.selected?['cwd']?.toString(),
+                rawPath: true,
+              ),
             ),
       ],
     );
   }
 }
 
-/// 相对路径始终以主机会话目录解析，不把主机路径当作手机文件路径。
-String? hostPath(String source, String? cwd) {
-  var value = source.trim();
-  if (value.startsWith('file:')) {
-    try {
-      value = Uri.parse(value).toFilePath(windows: true);
-    } catch (_) {
-      return null;
-    }
-  }
-  if (RegExp(r'^[A-Za-z]:[\\/]').hasMatch(value) || value.startsWith('\\\\')) {
-    return p.windows.normalize(value);
-  }
-  if (value.startsWith('/')) return p.posix.normalize(value);
-  if (value.isEmpty ||
-      cwd == null ||
-      cwd.isEmpty ||
-      Uri.tryParse(value)?.hasScheme == true) {
-    return null;
-  }
-  final path = RegExp(r'^[A-Za-z]:').hasMatch(cwd) || cwd.startsWith('\\\\')
-      ? p.windows
-      : p.posix;
-  return path.normalize(path.join(cwd, value));
-}
-
+/// 外部网页仍交给浏览器；本机文件引用统一使用已校验的附件来源。
 Future<void> openReference(
   BuildContext context,
   Workbench w,
@@ -467,7 +451,7 @@ Future<void> openReference(
           .showSnackBar(const SnackBar(content: Text('无法打开链接，请长按复制。')));
     }
   } else {
-    await showAttachment(context, w, source, source);
+    await showAttachment(context, w, source, attachmentName(source));
   }
 }
 
@@ -478,17 +462,35 @@ class AttachmentButton extends StatelessWidget {
     required this.source,
     required this.name,
     this.bareImage = false,
-  });
+  }) : _attachment = null;
+  AttachmentButton.resolved({
+    super.key,
+    required this.w,
+    required AttachmentSource attachment,
+  }) : _attachment = attachment,
+       source = '',
+       name = attachment.name,
+       bareImage = false;
   final Workbench w;
   final String source, name;
   final bool bareImage;
+  final AttachmentSource? _attachment;
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 6),
     child: OutlinedButton.icon(
-      onPressed: () =>
-          showAttachment(context, w, source, name, bareImage: bareImage),
-      icon: const Icon(Icons.attach_file, size: 18),
+      onPressed: () => showAttachment(
+        context,
+        w,
+        source,
+        name,
+        bareImage: bareImage,
+        attachment: _attachment,
+      ),
+      icon: Icon(
+        _attachment?.image == true ? Icons.image_outlined : Icons.attach_file,
+        size: 18,
+      ),
       label: Text(name, maxLines: 2, overflow: TextOverflow.ellipsis),
     ),
   );
@@ -500,91 +502,19 @@ Future<void> showAttachment(
   String source,
   String name, {
   bool bareImage = false,
+  AttachmentSource? attachment,
 }) async {
-  final client = w.api;
   final cwd = w.selected?['cwd']?.toString();
   final uri = Uri.tryParse(source);
-  // 远端图片只在用户主动点击后读取，不附加主机 Cookie。
-  if (uri != null && ['http', 'https'].contains(uri.scheme)) {
-    await showDialog<void>(
-      context: context,
-      builder: (context) => Dialog.fullscreen(
-        child: Scaffold(
-          appBar: AppBar(title: Text(name)),
-          body: Center(
-            child: InteractiveViewer(
-              maxScale: 5,
-              child: Image.network(
-                source,
-                errorBuilder: (_, _, _) => const Text('图片加载失败'),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-    return;
-  }
-  final future = (() async {
-    if (source.startsWith('data:image/') || bareImage) {
-      final bytes = base64Decode(
-        source.contains(',')
-            ? source.substring(source.indexOf(',') + 1)
-            : source,
-      );
-      return (bytes: Uint8List.fromList(bytes), mime: 'image/png');
-    }
-    final path = hostPath(source, cwd);
-    if (path == null || client == null) {
-      throw ApiException('缺少可读取的主机文件路径，请在 Codex 桌面查看。');
-    }
-    return client.file(path);
-  })();
-  if (!context.mounted) return;
+  final resolved =
+      attachment ??
+      (bareImage ||
+              source.startsWith('data:') ||
+              ['http', 'https'].contains(uri?.scheme)
+          ? imageSource(source, cwd, name: name, allowBare: bareImage)
+          : fileSource(source, cwd, name: name));
   await showDialog<void>(
     context: context,
-    builder: (context) => Dialog.fullscreen(
-      child: Scaffold(
-        appBar: AppBar(title: Text(name)),
-        body: FutureBuilder(
-          future: future,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text('无法预览：${snapshot.error}'),
-                ),
-              );
-            }
-            if (!snapshot.hasData) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            final file = snapshot.data!;
-            if (file.mime.startsWith('image/')) {
-              return Center(
-                child: InteractiveViewer(
-                  maxScale: 6,
-                  child: Image.memory(
-                    file.bytes,
-                    errorBuilder: (_, _, _) => const Text('图片格式无法识别'),
-                  ),
-                ),
-              );
-            }
-            if (file.mime.startsWith('text/')) {
-              return SingleChildScrollView(
-                padding: const EdgeInsets.all(20),
-                child: SelectableText(
-                  utf8.decode(file.bytes),
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-                ),
-              );
-            }
-            return const Center(child: Text('此文件格式暂不支持预览。'));
-          },
-        ),
-      ),
-    ),
+    builder: (_) => AttachmentPreview(w: w, source: resolved),
   );
 }

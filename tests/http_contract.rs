@@ -26,6 +26,76 @@ const TOKEN: &str = "http-contract-fixture-private-token-123456789";
 const PASSWORD: &str = "only-for-rust-http-contract-2026";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_preview_compresses_only_large_images_and_original_is_explicit() {
+    let mut app = Harness::start().await;
+    let pixels = image::RgbImage::from_fn(1200, 900, |x, y| {
+        let n = x
+            .wrapping_mul(1664525)
+            .wrapping_add(y.wrapping_mul(1013904223));
+        image::Rgb([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+    });
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let original = encoded.into_inner();
+    assert!(original.len() > remote_codex::image_preview::ORIGINAL_THRESHOLD);
+    let path = app.attachment_fixture("large.png", b"local preflight", &original);
+    let url = app.attachment_url(&path);
+    let preview_url = format!("{url}&preview=image");
+    assert_eq!(
+        app.get(&preview_url, "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(app.backend.count("fs/readFile"), 0);
+    let cookie = app.login().await;
+    let response = app.get(&preview_url, &cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-image-preview"], "compressed");
+    assert_eq!(
+        response.headers()["x-image-original-bytes"],
+        original.len().to_string()
+    );
+    assert_eq!(response.headers()["content-type"], "image/jpeg");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let preview = response.bytes().await.unwrap();
+    assert!(preview.len() < original.len());
+    assert!(image::load_from_memory(&preview).is_ok());
+    let response = app.get(&url, &cookie).await;
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        original.as_slice()
+    );
+
+    let small = b"\x89PNG\r\n\x1a\nsmall fixture";
+    let path = app.attachment_fixture("small.png", small, small);
+    let response = app
+        .get(
+            &format!("{}&preview=image", app.attachment_url(&path)),
+            &cookie,
+        )
+        .await;
+    assert_eq!(response.headers()["x-image-preview"], "original");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), small);
+    let text = "文本附件不压缩";
+    let path = app.attachment_fixture("plain.txt", text.as_bytes(), text.as_bytes());
+    let response = app
+        .get(
+            &format!("{}&preview=image", app.attachment_url(&path)),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(response.text().await.unwrap(), text);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachments_require_auth_and_read_only_safe_preview_through_rpc() {
     let mut app = Harness::start().await;
     let image = b"\x89PNG\r\n\x1a\nfixture-image";

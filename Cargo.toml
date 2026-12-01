@@ -1,6 +1,6 @@
 [package]
 name = "remote-codex"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.89"
 description = "仅使用 Codex App 后端的个人远程操作端"
@@ -13,6 +13,7 @@ base64 = "0.22"
 fs2 = "0.4"
 futures-util = "0.3"
 hostname = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 quick-xml = "0.39"
 rand = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
