@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { AlertCircle, ArrowUp, ArrowUpRight, Check, Clock3, Eye, FolderClosed, Keyboard, LoaderCircle, LogOut, Menu, MessageSquare, Monitor, Plus, RefreshCw, Search, Square, SquareTerminal, WifiOff, X } from 'lucide-react'
+import { AlertCircle, ArrowUp, ArrowUpRight, Check, Clock3, Eye, FolderClosed, Keyboard, LoaderCircle, LogOut, Menu, MessageSquare, Monitor, Plus, RefreshCw, Search, Square, WifiOff, X } from 'lucide-react'
+import { BrandMark } from '@/components/brand-mark'
 import { Timeline } from '@/components/timeline'
 import { Requests } from '@/components/requests'
 import { SessionSettingsControl, SessionSettingsFields } from '@/components/session-settings'
@@ -50,9 +51,7 @@ function Sidebar({ state, mobile = false }: { state: WorkbenchState; mobile?: bo
     <div className="flex h-full min-h-0 flex-col bg-sidebar text-sidebar-foreground">
       <div className="flex h-[76px] shrink-0 items-center justify-between gap-2 px-5">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <SquareTerminal className="size-[18px]" aria-hidden="true" />
-          </div>
+          <BrandMark className="size-8" />
           <span className="truncate text-[15px] font-semibold tracking-tight">Codex <span className="font-normal text-muted-foreground">Remote</span></span>
         </div>
         {mobile && <Button size="icon" variant="ghost" className="size-11 shrink-0" aria-label="关闭会话列表" onClick={() => actions.setSidebar(false)}><X className="size-5" /></Button>}
@@ -174,7 +173,7 @@ function Welcome({ state }: { state: WorkbenchState }) {
   return (
     <section id="conversation" tabIndex={-1} className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10 outline-none sm:px-10" aria-labelledby="welcome-title">
       <div className="w-full max-w-xl pb-8">
-        <div className="mb-7 flex size-12 items-center justify-center rounded-xl border border-primary/10 bg-primary/5 text-primary"><SquareTerminal className="size-6" aria-hidden="true" /></div>
+        <BrandMark className="mb-7 size-12" />
         <p className="mb-3 text-xs font-medium tracking-wider text-muted-foreground">你的远程工作台</p>
         <h2 id="welcome-title" className="text-3xl font-semibold tracking-tight sm:text-4xl">继续手头的事。</h2>
         <p className="mt-4 max-w-md text-sm leading-7 text-muted-foreground">选择一个会话，查看 Codex 的执行进展。<br className="hidden sm:block" />或者开始一项新任务，让工作继续向前。</p>

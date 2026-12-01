@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
-import { AlertCircle, ArrowRight, KeyRound, LoaderCircle, Monitor, SquareTerminal } from 'lucide-react'
+import { AlertCircle, ArrowRight, KeyRound, LoaderCircle, Monitor } from 'lucide-react'
+import { BrandMark } from '@/components/brand-mark'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -22,9 +23,7 @@ export function LoginView({ state }: { state: WorkbenchState }) {
   return (
     <div className="flex min-h-svh flex-col bg-muted/35 px-5 text-foreground sm:px-8">
       <header className="mx-auto flex w-full max-w-6xl items-center gap-2.5 py-7 sm:py-9">
-        <div className="flex size-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-          <SquareTerminal className="size-5" aria-hidden="true" />
-        </div>
+        <BrandMark className="size-9" />
         <span className="text-base font-semibold tracking-tight">Codex <span className="font-normal text-muted-foreground">Remote</span></span>
       </header>
 

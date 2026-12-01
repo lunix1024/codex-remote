@@ -10,6 +10,7 @@ import 'conversation.dart';
 import 'projects.dart';
 import 'ui/theme/remote_theme.dart';
 import 'ui/components/workspace_header.dart';
+import 'ui/components/brand_mark.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -177,7 +178,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.terminal_rounded, size: 48),
+                    const BrandMark(),
                     const SizedBox(height: 24),
                     Text(
                       '继续手头的事。',
@@ -331,11 +332,7 @@ class _LoginPageState extends State<LoginPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(
-                  Icons.terminal_rounded,
-                  size: 44,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
+                const BrandMark(size: 44),
                 const SizedBox(height: 24),
                 Text(
                   'Codex Remote',

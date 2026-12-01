@@ -1,0 +1,7 @@
+<!-- 自适应图标的 108dp 图层只有中间约 72dp 用于静态显示，不能把原图铺满图层。
+     四边各留 18% 后，原图缩放为图层的 64%，接近可见区域的 2/3；
+     这样括号和箭头在桌面上的占比接近用户原图，避免显得拥挤。 -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="18%">
+    <bitmap android:src="@mipmap/ic_launcher" android:gravity="fill" />
+</inset>

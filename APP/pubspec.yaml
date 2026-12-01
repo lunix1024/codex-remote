@@ -23,3 +23,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  # 登录和欢迎页共用绿底白色标识，启动器图标独立放在安卓密度资源目录。
+  assets:
+    - assets/brand/mark.png

@@ -1,0 +1,5 @@
+<!-- 安卓 8 及以上交给系统裁切轮廓；前景额外留白抵消自适应图标外圈裁切。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/launcher_background" />
+    <foreground android:drawable="@drawable/launcher_foreground" />
+</adaptive-icon>

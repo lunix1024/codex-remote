@@ -1,0 +1,4 @@
+<resources>
+    <!-- 底色取自用户提供的新母版边缘，适配系统裁切及前景周围的留白。 -->
+    <color name="launcher_background">#1A6A5C</color>
+</resources>
