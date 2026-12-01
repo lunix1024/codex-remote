@@ -21,7 +21,7 @@ export function LoginView({ state }: { state: WorkbenchState }) {
   }
 
   return (
-    <div className="flex min-h-svh flex-col bg-muted/35 px-5 text-foreground sm:px-8">
+    <div className="remote-backdrop flex min-h-svh flex-col px-5 text-foreground sm:px-8">
       <header className="mx-auto flex w-full max-w-6xl items-center gap-2.5 py-7 sm:py-9">
         <BrandMark className="size-9" />
         <span className="text-base font-semibold tracking-tight">Codex <span className="font-normal text-muted-foreground">Remote</span></span>
@@ -34,7 +34,7 @@ export function LoginView({ state }: { state: WorkbenchState }) {
             <h1 className="text-balance text-3xl font-semibold tracking-tight sm:text-[34px]">不在电脑前，也能继续。</h1>
           </div>
 
-          <Card className="gap-0 overflow-hidden rounded-xl border-border/80 bg-card py-0 shadow-sm">
+          <Card className="glass-panel gap-0 overflow-hidden rounded-[28px] border-border/80 py-0 shadow-sm">
             <CardHeader className="gap-2 px-6 pb-6 pt-7 sm:px-7">
               <CardTitle className="text-lg font-semibold tracking-tight">连接你的工作台</CardTitle>
               <CardDescription className="text-sm leading-6">

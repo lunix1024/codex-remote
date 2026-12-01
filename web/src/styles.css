@@ -13,35 +13,46 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* shadcn 语义色统一控制按钮、表单、浮层与侧栏，青绿色只用于主操作和状态。 */
+/* 与 App RemoteTheme 对齐：雾蓝主色、浅紫背景、半透明浮层与 720px 阅读宽度。
+ * 所有公共组件继续读取语义变量，深色模式只替换主题，不在业务组件里复制颜色。 */
 :root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.205 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.205 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.205 0 0);
-  --primary: oklch(0.43 0.078 166);
-  --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.97 0.002 160);
-  --secondary-foreground: oklch(0.27 0.015 160);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.49 0 0);
-  --accent: oklch(0.95 0.012 160);
-  --accent-foreground: oklch(0.31 0.045 166);
-  --destructive: oklch(0.53 0.2 27);
-  --border: oklch(0.91 0.003 160);
-  --input: oklch(0.87 0.003 160);
-  --ring: oklch(0.5 0.075 166);
-  --sidebar: oklch(0.985 0.002 160);
-  --sidebar-foreground: oklch(0.205 0 0);
+  --radius: 1.125rem;
+  --background: #f1f3fc;
+  --foreground: #222638;
+  --card: #fafbff;
+  --card-foreground: var(--foreground);
+  --popover: #fafbff;
+  --popover-foreground: var(--foreground);
+  --primary: #4f68b0;
+  --primary-foreground: #ffffff;
+  --secondary: #dce5ff;
+  --secondary-foreground: #304778;
+  --muted: #e7ebf6;
+  --muted-foreground: #5c6378;
+  --accent: #dce5ff;
+  --accent-foreground: #304778;
+  --destructive: #b32f46;
+  --border: #c9d0e066;
+  --input: #a4afc6;
+  --ring: #4f68b0;
+  --sidebar: #f1f3fc;
+  --sidebar-foreground: var(--foreground);
   --sidebar-primary: var(--primary);
   --sidebar-primary-foreground: var(--primary-foreground);
   --sidebar-accent: var(--accent);
   --sidebar-accent-foreground: var(--accent-foreground);
   --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
+}
+.dark {
+  --background: #191d2a; --foreground: #e6e8f3;
+  --card: #272c3c; --popover: #272c3c;
+  --primary: #adbeff; --primary-foreground: #203261;
+  --secondary: #303c60; --secondary-foreground: #dce5ff;
+  --muted: #303647; --muted-foreground: #b5bbce;
+  --accent: #303c60; --accent-foreground: #dce5ff;
+  --destructive: #ffb1be; --border: #a7b2d12e; --input: #79849e;
+  --ring: #adbeff; --sidebar: #191d2a;
 }
 
 @theme inline {
@@ -68,7 +79,7 @@
   * { @apply border-border outline-ring/50; }
   body { @apply m-0 bg-background font-sans text-foreground antialiased; font-size: 14px; }
   button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
-  ::selection { background: oklch(0.9 0.03 166); }
+  ::selection { background: var(--secondary); color: var(--secondary-foreground); }
   :focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
   input, textarea, button { font: inherit; }
 }
@@ -77,7 +88,38 @@
 html, body, #root { min-width: 320px; min-height: 100%; }
 * { scrollbar-width: thin; scrollbar-color: #d4d4d4 transparent; }
 .safe-bottom { padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
+/* 背景固定在工作台层，消息流只更新正文；玻璃效果仅用于顶栏、输入条等少量浮动控件。 */
+.remote-backdrop { background: linear-gradient(135deg, #dce6ff, #f3f4fc 52%, #eee8f6); }
+.dark .remote-backdrop { background: linear-gradient(135deg, #222d47, #191d2a 52%, #292237); }
+.glass-panel {
+  background: color-mix(in srgb, var(--card) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--card) 80%, transparent);
+  box-shadow: 0 6px 18px #26345b12;
+  backdrop-filter: blur(14px);
+}
+.remote-reading { max-width: 720px; }
+.workspace-header { margin: 12px 16px 0; border-radius: 28px; }
+.composer-panel { border-radius: 28px; }
+.app-dialog { border-radius: 28px; }
+@media (max-width: 639px) {
+  .workspace-header { margin: 12px 12px 0; }
+  /* 手机表单从底部打开，字段区滚动；按钮在短屏和软键盘打开时仍然可达。 */
+  [data-slot="dialog-content"].app-dialog {
+    /* Tailwind 4 的位移使用独立 translate 属性，清空 transform 不会复位居中偏移。
+     * 同时覆写位移变量，使生产 CSS 优化合并声明后仍能可靠贴齐手机底部。 */
+    --tw-translate-x: 0px; --tw-translate-y: 0px;
+    top: auto; bottom: 0; left: 0; translate: none; transform: none; width: 100%; max-width: 100%;
+    border-radius: 28px 28px 0 0; padding-bottom: max(24px, env(safe-area-inset-bottom));
+  }
+  [data-slot="dialog-content"].app-dialog[data-state="open"] { animation: remote-sheet-enter 160ms ease-out; }
+  [data-slot="dialog-content"].app-dialog[data-state="closed"] { animation: none; }
+}
+@keyframes remote-sheet-enter { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
+  .glass-panel { background: var(--card); backdrop-filter: none; border-color: var(--input); }
+}
 @media (max-width: 767px) { input, textarea, [role="combobox"] { font-size: 16px !important; } }
 @media (prefers-reduced-motion: reduce) {
+  .glass-panel { background: var(--card); backdrop-filter: none; }
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }

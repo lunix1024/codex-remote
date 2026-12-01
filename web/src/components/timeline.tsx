@@ -10,6 +10,8 @@ import { Attachment } from '@/components/attachments';
 import { fileSource, imageSource, resolveLocalPath, toolAttachments, userAttachment } from '@/lib/attachments';
 import { userMessageParts } from '@/lib/user-message';
 import { actions, isThreadActive, threadCapabilities } from '@/lib/controller';
+import { completedTurnId } from '@/lib/thread-activity';
+import { copyText } from '@/lib/clipboard';
 import type { RecordData, WorkbenchState } from '@/lib/types';
 
 /** 协议内容始终作为数据渲染：未知工具仅展示文本，禁止把后端返回值拼入 HTML。 */
@@ -32,22 +34,6 @@ function safeLink(value: string | undefined): string | undefined {
 /** 链接中的图片会渲染成交互式附件，不能再套外层 a，否则点击放大会同时跳转。 */
 function containsMarkdownImage(node: RecordData | undefined): boolean {
   return node?.tagName === 'img' || Boolean(node?.children?.some((child: RecordData) => containsMarkdownImage(child)));
-}
-
-async function copyText(value: string) {
-  if (navigator.clipboard?.writeText) {
-    try { await navigator.clipboard.writeText(value); return; } catch { /* 非安全内网地址继续使用兼容复制。 */ }
-  }
-  const previous = document.activeElement;
-  const field = document.createElement('textarea');
-  field.value = value;
-  field.style.position = 'fixed';
-  field.style.opacity = '0';
-  field.setAttribute('aria-hidden', 'true');
-  document.body.append(field);
-  field.select();
-  try { if (!document.execCommand('copy')) throw new Error('复制失败'); }
-  finally { field.remove(); if (previous instanceof HTMLElement) previous.focus({ preventScroll: true }); }
 }
 
 function CodeBlock({ children }: { children: ReactNode }) {
@@ -230,15 +216,19 @@ function ActivityGroup({ entries, cwd }: { entries: ActivityEntry[]; cwd?: strin
 
 function TimelineItem({ item, cwd }: { item: RecordData; cwd?: string }) {
   const user = item.type === 'userMessage';
-  return <article className={'min-w-0 ' + (user ? 'ml-auto max-w-[94%] rounded-2xl bg-muted/70 px-4 py-3 sm:max-w-[88%] sm:px-5' : 'py-1')}>
+  const parts = user && Array.isArray(item.content) ? userMessageParts(item.content, cwd) : null;
+  const attachments = parts?.map(part => userAttachment(part, cwd)).filter(source => source !== null) || [];
+  const ordered = [...attachments.filter(source => source.image), ...attachments.filter(source => !source.image)];
+  return <article className={'min-w-0 ' + (user ? 'ml-auto max-w-[94%] rounded-[24px] rounded-br-lg border border-primary/5 bg-secondary/65 px-4 py-3 sm:max-w-[88%] sm:px-5' : 'py-1')}>
     <div className={'mb-2 flex items-center gap-2 text-xs font-medium ' + (user ? 'text-muted-foreground' : 'text-foreground')}>
       {!user && <SquareTerminal className="size-4 text-primary" aria-hidden="true" />}<span>{user ? '你' : 'Codex'}</span>
     </div>
-    {user && Array.isArray(item.content) ? userMessageParts(item.content, cwd).map((part: RecordData, index: number) => {
+    {parts ? parts.map((part: RecordData, index: number) => {
       // 只清理已知的桌面附件包装，正文与原有附件仍按顺序展示；不改写原始 UserInput。
       const source = userAttachment(part, cwd);
-      return source ? <Attachment key={index} source={source} /> : part.text ? <MessageBody key={index} text={readable(part.text)} cwd={cwd} /> : null;
+      return !source && part.text ? <MessageBody key={index} text={readable(part.text)} cwd={cwd} /> : null;
     }) : <MessageBody text={contentText(item)} cwd={cwd} />}
+    {ordered.length > 0 && <div className="mt-3 flex max-w-full gap-2 overflow-x-auto overscroll-contain pb-1" aria-label={`消息附件，共 ${ordered.length} 个`}>{ordered.map((source, index) => <Attachment key={index} source={source} compact />)}</div>}
   </article>;
 }
 
@@ -248,6 +238,8 @@ export function Timeline({ state }: { state: WorkbenchState }) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const followBottom = useRef(true);
+  const gesture = useRef(false);
+  const gestureTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const programmaticTop = useRef<number | null>(null);
   const previousThread = useRef<string | undefined>(undefined);
   const initialPending = useRef(true);
@@ -259,6 +251,47 @@ export function Timeline({ state }: { state: WorkbenchState }) {
   const blocked = threadCapabilities(state.selected).approvals && requests.some(request => request.params?.isBlocking !== false);
   const hasContent = state.turns.some(turn => (turn.items || []).some(visibleItem) || ['interrupted', 'failed'].includes(turn.status || ''));
   const scrollState = useRef({ threadId, loadingOlder: state.loadingOlder, hasContent });
+  const latestState = useRef(state);
+  latestState.current = state;
+  function pauseFollowing() {
+    gesture.current = true; followBottom.current = false; initialPending.current = false;
+    programmaticTop.current = null; clearTimeout(gestureTimer.current);
+  }
+  function finishGesture() {
+    clearTimeout(gestureTimer.current);
+    // 等待触摸惯性/滚轮连续事件结束，慢速上滑数像素时也不被流式更新拉回底部。
+    gestureTimer.current = setTimeout(() => {
+      gesture.current = false;
+      const element = viewport.current;
+      if (element) followBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 4;
+      confirmVisibleCompletion();
+    }, 180);
+  }
+  useEffect(() => () => clearTimeout(gestureTimer.current), []);
+
+  // 阅读标记必须晚于 DOM 绘制，并检查最新结果确实进入视口。后台、弹窗遮挡、
+  // 详情失败或仍在旧消息位置时保留蓝点；关闭面板/切回前台后重新检查。
+  function confirmVisibleCompletion() {
+    const snapshot = latestState.current;
+    const completion = completedTurnId(snapshot.selected);
+    const element = viewport.current;
+    if (!element || !completion || !snapshot.selected || document.hidden || document.querySelector('[role="dialog"]')
+      || snapshot.sidebarOpen || snapshot.newDialogOpen || snapshot.loadingDetail || snapshot.detailError) return;
+    const result = Array.from(element.querySelectorAll<HTMLElement>('[data-turn-id]')).find(node => node.dataset.turnId === completion);
+    if (!result || !result.textContent?.trim()) return;
+    const bounds = result.getBoundingClientRect(); const view = element.getBoundingClientRect();
+    if (bounds.bottom > view.top && bounds.bottom <= view.bottom + 1 && element.scrollHeight - element.scrollTop - element.clientHeight < 100) {
+      actions.markRead(snapshot.selected.id, completion);
+    }
+  }
+  useEffect(() => {
+    const check = () => { requestAnimationFrame(confirmVisibleCompletion); };
+    const observer = new MutationObserver(check);
+    observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('visibilitychange', check);
+    return () => { observer.disconnect(); document.removeEventListener('visibilitychange', check); };
+  }, []);
+  useEffect(() => { const frame = requestAnimationFrame(confirmVisibleCompletion); return () => cancelAnimationFrame(frame); });
 
   function setViewportTop(element: HTMLDivElement, target: number) {
     const previous = element.scrollTop;
@@ -293,8 +326,8 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       if (!state.loadingDetail) initialPending.current = false;
     }
     const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
-    followBottom.current = nearBottom;
-    setShowJump(!nearBottom && hasContent);
+    if (!nearBottom) followBottom.current = false;
+    setShowJump(!followBottom.current && hasContent);
   });
 
   useEffect(() => {
@@ -312,8 +345,8 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       // 只延续用户原本的跟底意图；已经上滚阅读时，内容长高也不抢走当前位置。
       if (followBottom.current) setViewportTop(element, element.scrollHeight);
       const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
-      followBottom.current = nearBottom;
-      setShowJump(!nearBottom && current.hasContent);
+      if (!nearBottom) followBottom.current = false;
+      setShowJump(!followBottom.current && current.hasContent);
     });
     observer.observe(body);
     return () => { disposed = true; observer.disconnect(); };
@@ -330,7 +363,7 @@ export function Timeline({ state }: { state: WorkbenchState }) {
   }
 
   return <section className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="会话内容">
-    <div ref={viewport} tabIndex={0} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-4 [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-8" onScroll={() => {
+    <div ref={viewport} tabIndex={0} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-4 [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-8" onPointerDown={pauseFollowing} onPointerUp={finishGesture} onPointerCancel={finishGesture} onWheel={() => { pauseFollowing(); finishGesture(); }} onKeyDown={event => { if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) { pauseFollowing(); finishGesture(); } }} onScroll={() => {
       const element = viewport.current;
       if (!element) return;
       const expected = programmaticTop.current;
@@ -338,11 +371,12 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       // 只忽略仍位于程序目标的事件；用户在事件送达前真正移动了位置时必须立即响应。
       // 这里保留原意图，既不把自动跟底改成上滚，也不把历史分页补偿改成跟底。
       if (expected !== null && Math.abs(element.scrollTop - expected) < 1) return;
-      followBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
+      followBottom.current = !gesture.current && element.scrollHeight - element.scrollTop - element.clientHeight < 4;
       if (!followBottom.current) initialPending.current = false;
       setShowJump(!followBottom.current && hasContent);
+      confirmVisibleCompletion();
     }}>
-      <div ref={content} className="mx-auto w-full min-w-0 max-w-3xl space-y-5 py-6 sm:py-8">
+      <div ref={content} className="remote-reading mx-auto w-full min-w-0 space-y-5 py-6 sm:py-8">
         {!state.selected && <div className="flex min-h-64 flex-col items-center justify-center gap-4 text-center">
           <div className="rounded-2xl border bg-card p-4"><SquareTerminal className="size-7 text-primary" /></div>
           <div><h2 className="text-lg font-medium tracking-tight">从一个任务开始</h2><p className="mt-2 text-sm text-muted-foreground">选择左侧会话，或新建会话交给 Codex 处理。</p></div>
@@ -357,7 +391,7 @@ export function Timeline({ state }: { state: WorkbenchState }) {
         {state.selected && state.turnCursor && <div className="flex justify-center"><Button variant="ghost" size="sm" className="h-10 text-muted-foreground" disabled={state.loadingOlder || state.loadingDetail} onClick={() => void loadOlder()}>
           {state.loadingOlder ? <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" /> : <History className="size-4" />}{state.loadingOlder ? '正在读取较早记录' : '加载更早的记录'}
         </Button></div>}
-        {state.selected && state.turns.map(turn => <div key={threadId + ':' + turn.id} className="min-w-0 space-y-4">
+        {state.selected && state.turns.map(turn => <div key={threadId + ':' + turn.id} data-turn-id={turn.id} className="min-w-0 space-y-4">
           {timelineBlocks(turn.items || []).map(block => <div key={block.key} data-timeline-item={turn.id + ':' + block.key} className="min-w-0">
             {block.kind === 'message' ? <TimelineItem item={block.item} cwd={state.selected?.cwd} /> : <ActivityGroup entries={block.entries} cwd={state.selected?.cwd} />}
           </div>)}

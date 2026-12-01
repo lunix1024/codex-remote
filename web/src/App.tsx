@@ -10,6 +10,13 @@ export default function App() {
 
   // initialize 自行处理 URL 口令和已有 Cookie，卸载时释放订阅，避免页面重复建立连接。
   useEffect(() => actions.initialize(), [])
+  // 跟随系统主题，与 App 的深浅色一致；监听变化，无需刷新页面或另存一份偏好。
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    const sync = () => document.documentElement.classList.toggle('dark', media.matches)
+    sync(); media.addEventListener('change', sync)
+    return () => media.removeEventListener('change', sync)
+  }, [])
 
   return (
     <TooltipProvider delayDuration={350}>

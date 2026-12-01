@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { AlertCircle, ArrowUp, ArrowUpRight, Check, Clock3, Eye, FolderClosed, Keyboard, LoaderCircle, LogOut, Menu, MessageSquare, Monitor, Plus, RefreshCw, Search, Square, WifiOff, X } from 'lucide-react'
+import { AlertCircle, ArrowUp, ArrowUpRight, Check, Clock3, Eye, FolderClosed, Keyboard, LoaderCircle, Menu, MessageSquare, Monitor, Plus, RefreshCw, Search, Square, WifiOff, X } from 'lucide-react'
 import { BrandMark } from '@/components/brand-mark'
 import { Timeline } from '@/components/timeline'
-import { Requests } from '@/components/requests'
+import { RequestPrompt } from '@/components/request-prompt'
 import { SessionSettingsControl, SessionSettingsFields } from '@/components/session-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -17,22 +17,25 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { actions, connected, isThreadActive, relativeTime, statusLabel, threadCapabilities } from '@/lib/controller'
+import { actions, connected, isThreadActive, relativeTime, threadCapabilities } from '@/lib/controller'
 import type { Thread, WorkbenchState } from '@/lib/types'
 import { threadProject } from '@/lib/projects'
 import { cn } from '@/lib/utils'
+import { describeThread, hasUnread } from '@/lib/thread-activity'
+import { ThreadStatusIcon } from './thread-status'
+import { ThreadDetails } from './thread-details'
+import { OutgoingAttachments } from './outgoing-attachments'
+import { HostInfo } from './host-info'
 
 const allProjects = '__all_projects__'
 // Radix Select 不接受空字符串选项；占位值只用于界面，控制层仍以空字符串表示无项目。
 const noProject = '__no_project__'
 
-function ThreadStatus({ thread }: { thread: Thread }) {
-  const writable = threadCapabilities(thread).send
-  const active = writable && isThreadActive(thread)
+function ThreadStatus({ thread, state }: { thread: Thread; state: WorkbenchState }) {
+  const indicator = describeThread(thread, state)
   return (
-    <span className={cn('inline-flex min-w-0 items-center gap-1.5 text-xs', active ? 'text-primary' : 'text-muted-foreground')}>
-      {!writable ? <Eye className="size-3" aria-hidden="true" /> : <span className={cn('size-1.5 rounded-full', active ? 'bg-primary' : 'bg-muted-foreground/45')} />}
-      {!writable ? '仅查看' : statusLabel(thread.status)}
+    <span className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+      {indicator.label}{!threadCapabilities(thread).send && ' · 仅查看'}
     </span>
   )
 }
@@ -48,7 +51,7 @@ function Sidebar({ state, mobile = false }: { state: WorkbenchState; mobile?: bo
     : state.requests.filter(request => request.status !== 'resolved').length
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-sidebar text-sidebar-foreground">
+    <div className="flex h-full min-h-0 flex-col bg-sidebar/60 text-sidebar-foreground">
       <div className="flex h-[76px] shrink-0 items-center justify-between gap-2 px-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <BrandMark className="size-8" />
@@ -108,12 +111,12 @@ function Sidebar({ state, mobile = false }: { state: WorkbenchState; mobile?: bo
             const project = threadProject(thread, state.projects)
             return (
             <Button key={thread.id} variant="ghost" onClick={() => void actions.selectThread(thread.id)} aria-current={state.selected?.id === thread.id ? 'page' : undefined}
-              className={cn('group h-auto min-h-[72px] w-full flex-col items-stretch justify-start gap-2 rounded-lg border border-transparent px-3 py-3 text-left whitespace-normal transition-colors', state.selected?.id === thread.id ? 'border-primary/10 bg-primary/7 text-foreground hover:bg-primary/9' : 'text-foreground/85 hover:bg-muted/80')}>
-              <span className="line-clamp-2 min-w-0 text-[13px] font-medium leading-5 [overflow-wrap:anywhere]">{thread.title || thread.preview || '新会话'}</span>
-              {project && <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-normal text-muted-foreground" title={project.path || project.name}>
-                <FolderClosed className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{project.name || project.path || '未命名项目'}</span>
-              </span>}
-              <span className="flex min-w-0 items-center justify-between gap-2 font-normal"><ThreadStatus thread={thread} /><span className="shrink-0 text-[11px] text-muted-foreground">{relativeTime(thread.updatedAt || thread.createdAt)}</span></span>
+              className={cn('group h-auto min-h-[66px] w-full items-start justify-start gap-3 rounded-2xl border border-transparent px-3 py-3 text-left whitespace-normal transition-colors', state.selected?.id === thread.id ? 'border-primary/10 bg-secondary/80 text-foreground hover:bg-secondary' : 'text-foreground/85 hover:bg-card/70')}>
+              <ThreadStatusIcon indicator={describeThread(thread, state)} className="mt-1" />
+              <span className="min-w-0 flex-1 space-y-1">
+                <span className="flex items-start gap-1.5"><span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-5 [overflow-wrap:anywhere]">{thread.title || thread.preview || '新会话'}</span>{hasUnread(thread.id) && <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary" role="img" aria-label="有未读完成结果" />}</span>
+                <span className="flex min-w-0 items-center gap-1.5 font-normal"><ThreadStatus thread={thread} state={state} />{project && <span className="min-w-0 truncate text-[11px] text-muted-foreground" title={project.path || project.name}>· {project.name || project.path}</span>}<span className="ml-auto shrink-0 text-[10px] text-muted-foreground">{relativeTime(thread.updatedAt || thread.createdAt)}</span></span>
+              </span>
             </Button>
             )
           })}
@@ -123,48 +126,40 @@ function Sidebar({ state, mobile = false }: { state: WorkbenchState; mobile?: bo
 
       <div className="shrink-0 px-4 pb-4 pt-2">
         <Separator className="mb-4" />
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0 space-y-1.5">
-            <div className="flex items-center gap-2 text-xs font-medium">
-              {online ? <span className="size-1.5 rounded-full bg-primary ring-[3px] ring-primary/10" /> : state.status.connected ? <LoaderCircle className="size-3 animate-spin text-muted-foreground" /> : <WifiOff className="size-3 text-muted-foreground" />}
-              {online ? '已连接桌面' : state.status.connected ? '正在同步连接' : '主机连接已断开'}
-            </div>
-            <p className="truncate pl-3.5 text-[11px] text-muted-foreground" title={state.status.version || undefined}>{state.status.hostName || '本机执行环境'}{pendingRequests > 0 ? ` · ${pendingRequests} 项待处理` : ''}</p>
-          </div>
-          <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon" className="size-11 shrink-0 text-muted-foreground lg:size-9" aria-label="退出登录" onClick={() => void actions.logout()}><LogOut className="size-4" /></Button></TooltipTrigger><TooltipContent side="top">退出登录</TooltipContent></Tooltip>
-        </div>
+        <HostInfo state={state} pending={pendingRequests} />
       </div>
     </div>
   )
 }
 
-function WorkspaceHeader({ state }: { state: WorkbenchState }) {
+function WorkspaceHeader({ state, onDetails }: { state: WorkbenchState; onDetails: () => void }) {
   const thread = state.selected
   const project = thread ? threadProject(thread, state.projects) : state.projects.find(item => item.id === state.projectId)
   const capabilities = threadCapabilities(thread)
   const active = isThreadActive(thread)
-  const pending = state.requests.some(request => request.threadId === thread?.id && request.status !== 'resolved')
-  const label = !thread ? '' : state.loadingDetail ? '正在同步' : state.detailError ? '读取失败' : !capabilities.send ? '仅查看' : pending ? '等待处理' : statusLabel(thread.status)
+  const label = !thread ? '' : state.loadingDetail ? '正在同步' : state.detailError ? '读取失败' : describeThread(thread, state).label
   const stopDisabled = !connected(state) || state.stopping || state.loadingDetail || Boolean(state.detailError) || state.sending
     || state.operations.some(operation => operation.threadId === thread?.id)
 
   return (
-    <header className="flex min-h-[76px] shrink-0 items-center gap-3 border-b bg-background px-4 py-3 sm:px-6 lg:px-8">
-      <Button variant="ghost" size="icon" className="-ml-2 size-11 shrink-0 text-muted-foreground lg:hidden" aria-label="打开项目与会话" onClick={() => actions.setSidebar(true)}><Menu className="size-5" /></Button>
-      <div className="min-w-0 flex-1">
+    <header className="workspace-header glass-panel flex min-h-16 shrink-0 items-center gap-2 px-2 py-2 sm:gap-3 sm:px-4">
+      <Button variant="ghost" size="icon" className="size-11 shrink-0 rounded-full text-muted-foreground lg:hidden" aria-label="打开项目与会话" onClick={() => actions.setSidebar(true)}><Menu className="size-5" /></Button>
+      <span className={cn('ml-1 size-2 shrink-0 rounded-full', connected(state) ? 'bg-primary' : 'bg-muted-foreground')} aria-label={connected(state) ? '已连接主机' : '主机未连接'} role="img" />
+      <button type="button" disabled={!thread} onClick={onDetails} aria-label={thread ? '查看会话详情' : '工作台'} className="min-w-0 flex-1 rounded-xl px-1 text-left disabled:cursor-default">
         <div className="mb-1 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
           <FolderClosed className="size-3 shrink-0" aria-hidden="true" />
-          <span className="truncate" title={thread?.cwd || project?.path || undefined}>{project ? project.name || project.path || '未命名项目' : thread?.projectId === null ? '无项目' : thread?.cwd ? thread.cwd.split(/[\\/]/).filter(Boolean).at(-1) : '你的工作空间'}</span>
-          {thread?.cwd && <><span className="hidden text-border sm:inline" aria-hidden="true">/</span><span className="hidden min-w-0 truncate font-mono text-[10px] text-muted-foreground/80 sm:block" title={thread.cwd}>{thread.cwd}</span></>}
+          <span className="truncate" title={project?.path || undefined}>{project ? project.name || project.path || '未命名项目' : thread ? thread.projectId ? '归属未确认' : '无项目' : '你的工作空间'}</span>
         </div>
-        <h1 className="truncate text-base font-semibold leading-6 tracking-tight sm:text-[17px]" title={thread?.title || undefined}>{thread?.title || (thread ? '新会话' : '工作台')}</h1>
-      </div>
-      {thread && <div className="flex shrink-0 items-center gap-2">
+        <h1 className="truncate text-[15px] font-semibold leading-6 tracking-tight" title={thread?.title || undefined}>{thread?.title || (thread ? '新会话' : '工作台')}</h1>
+      </button>
+      {thread && <div className="hidden shrink-0 items-center gap-2 sm:flex">
         <Badge variant="outline" className={cn('hidden h-6 gap-1.5 rounded-md px-2 text-[11px] font-normal sm:inline-flex', active && capabilities.send && !state.detailError ? 'border-primary/15 bg-primary/5 text-primary' : 'text-muted-foreground')}>
           {state.loadingDetail ? <LoaderCircle className="size-3 animate-spin" /> : !capabilities.send ? <Eye className="size-3" /> : <span className={cn('size-1 rounded-full', active ? 'bg-primary' : 'bg-muted-foreground')} />}{label}
         </Badge>
         {capabilities.interrupt && thread.activeTurnId && <Button variant="outline" className="h-11 gap-2 border-destructive/20 text-xs text-destructive hover:bg-destructive/5 hover:text-destructive sm:h-9" disabled={stopDisabled} onClick={() => void actions.stopTask()}>{state.stopping ? <LoaderCircle className="size-3.5 animate-spin" /> : <Square className="size-3 fill-current" />}停止</Button>}
       </div>}
+      <Button variant="ghost" size="icon" className="size-11 shrink-0 rounded-full text-muted-foreground" aria-label="刷新当前会话" disabled={state.loadingDetail} onClick={() => void actions.retryDetail()}><RefreshCw className={cn('size-4', state.loadingDetail && 'animate-spin')} /></Button>
+      <Button variant="ghost" size="icon" className="size-11 shrink-0 rounded-full text-primary" aria-label="在当前项目新建会话" disabled={!connected(state)} onClick={() => actions.openNewDialog()}><Plus className="size-5" /></Button>
     </header>
   )
 }
@@ -191,6 +186,7 @@ function Welcome({ state }: { state: WorkbenchState }) {
 /** 草稿由 controller 按标签页保存；这里只调整输入高度，不复制或提前清空任务内容。 */
 function Composer({ state }: { state: WorkbenchState }) {
   const textarea = useRef<HTMLTextAreaElement>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
   const [focused, setFocused] = useState(false)
   // 空白且未聚焦时收为一行；草稿包含空格/换行也保持展开，失焦不会隐藏已输入的内容。
   const expanded = focused || state.draft.length > 0
@@ -198,8 +194,10 @@ function Composer({ state }: { state: WorkbenchState }) {
   const capabilities = threadCapabilities(thread)
   const pending = state.operations.find(operation => operation.threadId === thread?.id)
   const active = Boolean(thread?.activeTurnId)
-  const writable = connected(state) && capabilities.send && (!active || capabilities.steer) && !state.loadingDetail && !state.detailError && !state.sending && !state.stopping && !pending
-  const canSend = writable && Boolean(state.draft.trim())
+  const writable = connected(state) && capabilities.send && (!active || capabilities.steer) && !state.loadingDetail && !state.detailError && !state.sending && !state.stopping && !pending && !state.upload
+  const attachments = state.attachments || []
+  const canSend = writable && (Boolean(state.draft.trim()) || attachments.length > 0)
+  const canStop = connected(state) && capabilities.interrupt && !state.stopping && !state.loadingDetail && !state.detailError && !state.sending && !pending
 
   useLayoutEffect(() => {
     if (!textarea.current) return
@@ -210,7 +208,8 @@ function Composer({ state }: { state: WorkbenchState }) {
   }, [expanded, state.draft, thread?.id, capabilities.send])
 
   // 收起快捷键提示节省空间，但断线、读取失败、任务状态等反馈仍需明确可见。
-  const statusHint = !connected(state) ? <span className="flex items-center gap-1.5"><WifiOff className="size-3.5 shrink-0" />连接断开，草稿已保留</span>
+  const statusHint = state.upload && state.upload.threadId !== thread?.id ? '其他会话正在上传附件，完成后可继续发送'
+    : !connected(state) ? <span className="flex items-center gap-1.5"><WifiOff className="size-3.5 shrink-0" />连接断开，草稿已保留</span>
     : state.detailError ? '会话读取失败，请重新加载'
       : state.loadingDetail ? '正在确认会话状态…'
         : state.stopping ? '正在停止任务，草稿已保留'
@@ -227,24 +226,29 @@ function Composer({ state }: { state: WorkbenchState }) {
   if (!thread) return null
 
   return (
-    <section className="shrink-0 bg-background px-4 pb-3 pt-3 sm:px-6 sm:pb-4 lg:px-8" aria-label="发送消息">
-      <div className="mx-auto w-full max-w-3xl">
+    <section className="safe-bottom shrink-0 px-3 pt-3 sm:px-6 lg:px-8" aria-label="发送消息">
+      <div className="remote-reading mx-auto w-full">
         {!capabilities.send ? (
           <div className="flex gap-3 rounded-lg border bg-muted/35 px-4 py-3.5 text-sm leading-6">
             {state.loadingDetail ? <LoaderCircle className="mt-1 size-4 shrink-0 animate-spin text-muted-foreground" /> : <Eye className="mt-1 size-4 shrink-0 text-muted-foreground" />}
             <div className="min-w-0"><p className="font-medium">{state.loadingDetail ? '正在确认会话状态' : '当前会话仅供查看'}</p><p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{state.loadingDetail ? '同步完成后显示可用操作。' : thread.controlReason || '请在 Codex 桌面打开此会话，或从本工作台新建会话。'}</p></div>
           </div>
         ) : (
-          <form onSubmit={submit} className="overflow-hidden rounded-xl border border-border bg-card shadow-[0_2px_8px_-4px_rgb(0_0_0/0.12)] transition-shadow focus-within:border-primary/45 focus-within:ring-[3px] focus-within:ring-primary/5">
+          <form onSubmit={submit} className="composer-panel glass-panel overflow-hidden transition-shadow focus-within:border-primary/45 focus-within:ring-[3px] focus-within:ring-primary/5">
             {pending && <div className="flex flex-wrap items-center justify-between gap-x-2 border-b bg-muted/45 px-3 py-1 text-xs text-muted-foreground"><span className="flex items-center gap-1.5"><Clock3 className="size-3.5" />上次操作结果待确认，草稿已保留</span><Button type="button" variant="ghost" className="h-11 px-2 text-xs sm:h-8" onClick={() => void actions.queryOperation(pending.id)}>查询结果</Button></div>}
             <Label htmlFor="message-draft" className="sr-only">给 Codex 的消息</Label>
+            <OutgoingAttachments items={attachments} disabled={state.sending || Boolean(pending)} />
+            {state.upload?.threadId === thread.id && <p role="status" className="flex items-center gap-2 px-4 py-2 text-xs text-primary"><LoaderCircle className="size-3.5 animate-spin" />{state.upload.label}</p>}
             <div className={cn('flex', expanded ? 'flex-col' : 'items-center')}>
               <Textarea ref={textarea} id="message-draft" rows={expanded ? 3 : 1} value={state.draft} maxLength={50000} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} onChange={event => actions.setDraft(event.target.value)} onKeyDown={keyDown} placeholder={active ? '补充指令，继续当前任务…' : '描述你希望 Codex 完成的事…'} className={cn('max-h-[220px] min-h-0 min-w-0 resize-none rounded-none border-0 bg-transparent px-4 py-3 text-base leading-6 shadow-none [field-sizing:fixed] focus-visible:ring-0 dark:bg-transparent sm:text-sm', !expanded && 'flex-1 overflow-hidden whitespace-nowrap')} />
-              <div className={cn('flex items-center', expanded ? 'min-h-14 justify-between gap-3 px-3 pb-2' : 'shrink-0 pr-2')}>
+              <div className={cn('flex items-center', expanded ? 'min-h-14 justify-between gap-2 px-2 pb-2' : 'shrink-0 gap-1 pr-2')}>
+                <input ref={fileInput} type="file" multiple aria-label="选择消息附件" className="sr-only" tabIndex={-1} onChange={event => { actions.addAttachments(Array.from(event.target.files || [])); event.target.value = ''; }} />
+                <Button type="button" variant="ghost" size="icon" className="size-11 shrink-0 rounded-full text-muted-foreground" aria-label="添加图片或文件" disabled={!writable || attachments.length >= 8} onClick={() => fileInput.current?.click()}><Plus className="size-5" /></Button>
+                {active && capabilities.interrupt && <Button type="button" variant="ghost" size="icon" className="size-11 shrink-0 rounded-full text-destructive sm:hidden" aria-label="停止任务" disabled={!canStop} onClick={() => void actions.stopTask()}>{state.stopping ? <LoaderCircle className="size-4 animate-spin" /> : <Square className="size-3.5 fill-current" />}</Button>}
                 {expanded && <div className="min-w-0 pl-1 text-[11px] text-muted-foreground">
                   {statusHint || <span className="hidden items-center gap-1.5 sm:flex"><Keyboard className="size-3.5" />Ctrl / ⌘ + Enter 发送</span>}
                 </div>}
-                <Button type="submit" size="sm" className="h-11 shrink-0 gap-2 rounded-lg px-4 text-xs sm:h-9" disabled={!canSend}>
+                <Button type="submit" size="sm" className="ml-auto h-11 shrink-0 gap-2 rounded-full px-4 text-xs" disabled={!canSend}>
                   {state.sending ? <LoaderCircle className="size-3.5 animate-spin" /> : null}{state.sending ? '提交中…' : active ? '追加指令' : '发送'}{!state.sending && <ArrowUp className="size-3.5" />}
                 </Button>
               </div>
@@ -253,7 +257,6 @@ function Composer({ state }: { state: WorkbenchState }) {
           </form>
         )}
         <SessionSettingsControl state={state} />
-        <div className="mt-2 flex min-w-0 items-center justify-between gap-3 px-1 text-[10px] leading-4 text-muted-foreground/85"><span className="flex items-center gap-1.5"><Monitor className="size-3" />在你的主机上执行</span><span className="hidden sm:inline">草稿仅保存在当前标签页</span>{state.draft.length > 45000 && <span>{state.draft.length.toLocaleString()} / 50,000</span>}</div>
       </div>
     </section>
   )
@@ -263,15 +266,17 @@ function NewThreadDialog({ state }: { state: WorkbenchState }) {
   const project = state.projects.find(value => value.id === state.newProjectId)
   return (
     <Dialog open={state.newDialogOpen} onOpenChange={open => { if (!open && !state.creating) actions.closeNewDialog() }}>
-      <DialogContent showCloseButton={!state.creating} className="max-h-[85svh] overflow-y-auto max-w-[calc(100%_-_32px)] gap-6 rounded-xl p-6 sm:max-w-[460px] [&>[data-slot=dialog-close]]:right-2 [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:flex [&>[data-slot=dialog-close]]:size-11 [&>[data-slot=dialog-close]]:items-center [&>[data-slot=dialog-close]]:justify-center" onInteractOutside={event => { if (state.creating) event.preventDefault() }} onEscapeKeyDown={event => { if (state.creating) event.preventDefault() }}>
+      <DialogContent showCloseButton={!state.creating} className="app-dialog flex max-h-[88svh] flex-col overflow-hidden max-w-[calc(100%_-_32px)] gap-6 p-6 sm:max-w-[460px] [&>[data-slot=dialog-close]]:right-2 [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:flex [&>[data-slot=dialog-close]]:size-11 [&>[data-slot=dialog-close]]:items-center [&>[data-slot=dialog-close]]:justify-center" onInteractOutside={event => { if (state.creating) event.preventDefault() }} onEscapeKeyDown={event => { if (state.creating) event.preventDefault() }}>
         <DialogHeader><DialogTitle className="text-xl tracking-tight">开始一个新会话</DialogTitle><DialogDescription className="pt-1 text-sm leading-6">选择项目，或直接开始一个无项目会话。</DialogDescription></DialogHeader>
-        <form onSubmit={event => { event.preventDefault(); if (!state.creating) void actions.createThread() }} className="space-y-6">
+        <form onSubmit={event => { event.preventDefault(); if (!state.creating) void actions.createThread() }} className="flex min-h-0 flex-col gap-6">
+          <div className="min-h-0 space-y-6 overflow-y-auto overscroll-contain pr-1">
           <div className="space-y-2.5"><Label htmlFor="new-thread-project">项目</Label><Select value={state.newProjectId || noProject} onValueChange={id => actions.setNewProject(id === noProject ? '' : id)} disabled={state.creating}><SelectTrigger id="new-thread-project" className="h-11 w-full"><SelectValue placeholder="选择一个项目" /></SelectTrigger><SelectContent position="popper"><SelectItem value={noProject} className="min-h-11">无项目</SelectItem>{state.projects.map(value => <SelectItem key={value.id} value={value.id} className="min-h-11">{value.name || value.path || '未命名项目'}</SelectItem>)}</SelectContent></Select>
             {!state.newProjectId && <p className="text-xs leading-5 text-muted-foreground">不关联项目，直接开始对话。</p>}
             {project?.path && <div className="flex gap-2 rounded-md bg-muted/60 p-3 text-xs leading-5 text-muted-foreground"><FolderClosed className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all font-mono text-[11px]">{project.path}</span></div>}
           </div>
           {state.newError && <p role="alert" className="flex gap-2 text-sm leading-5 text-destructive"><AlertCircle className="mt-0.5 size-4 shrink-0" /><span>{state.newError}</span></p>}
           <SessionSettingsFields options={state.sessionOptions} value={state.newSettings} onChange={actions.setNewSettings} disabled={state.creating || state.loadingOptions} />
+          </div>
           <DialogFooter className="gap-2"><Button type="button" variant="outline" className="h-11 text-sm sm:h-10" disabled={state.creating} onClick={() => actions.closeNewDialog()}>取消</Button><Button type="submit" className="h-11 gap-2 text-sm sm:h-10" disabled={state.creating || state.loadingOptions || !connected(state)}>{state.creating ? <LoaderCircle className="size-4 animate-spin" /> : <Plus className="size-4" />}{state.creating ? '正在创建…' : '创建会话'}</Button></DialogFooter>
         </form>
       </DialogContent>
@@ -282,6 +287,7 @@ function NewThreadDialog({ state }: { state: WorkbenchState }) {
 /** 业务操作仅调用 actions；解除等待是原有操作确认流程，不会自动重发任务。 */
 export function WorkbenchShell({ state }: { state: WorkbenchState }) {
   const [releaseTarget, setReleaseTarget] = useState<string | null>(null)
+  const [detailsId, setDetailsId] = useState<string | null>(null)
   const requestsVisible = state.requests.some(request => request.threadId === state.selected?.id && request.status !== 'resolved')
 
   useEffect(() => {
@@ -294,7 +300,7 @@ export function WorkbenchShell({ state }: { state: WorkbenchState }) {
   }, [])
 
   return (
-    <div className="flex h-svh min-h-0 w-full overflow-hidden bg-background text-foreground">
+    <div className="remote-backdrop flex h-svh min-h-0 w-full overflow-hidden text-foreground">
       <a href="#conversation" className="sr-only z-50 rounded-md bg-background px-4 py-3 text-sm shadow focus:not-sr-only focus:absolute focus:left-4 focus:top-4">跳到对话内容</a>
       <aside className="hidden h-full w-[300px] shrink-0 border-r border-border/80 lg:block" aria-label="项目与会话"><Sidebar state={state} /></aside>
       <Sheet open={state.sidebarOpen} onOpenChange={open => actions.setSidebar(open)}>
@@ -305,7 +311,7 @@ export function WorkbenchShell({ state }: { state: WorkbenchState }) {
       </Sheet>
 
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <WorkspaceHeader state={state} />
+        <WorkspaceHeader state={state} onDetails={() => setDetailsId(state.selected?.id || null)} />
         {state.notice && <div className="shrink-0 px-4 pt-3 sm:px-6 lg:px-8"><div role={state.notice.kind === 'error' ? 'alert' : 'status'} className={cn('mx-auto flex max-w-3xl items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs leading-5', state.notice.kind === 'error' ? 'border-destructive/20 bg-destructive/5 text-destructive' : 'border-border bg-muted/50 text-muted-foreground')}>
           {state.notice.kind === 'error' ? <AlertCircle className="mt-0.5 size-4 shrink-0" /> : <Clock3 className="mt-0.5 size-4 shrink-0" />}
           <div className="min-w-0 flex-1"><p className="break-words">{state.notice.message}</p>{state.notice.operationId && <div className="mt-1 flex flex-wrap gap-x-2"><Button variant="ghost" className="h-11 px-1 text-xs sm:h-7" onClick={() => void actions.queryOperation(state.notice?.operationId)}>查询结果</Button>{state.notice.canRelease && <Button variant="ghost" className="h-11 gap-1.5 px-1 text-xs sm:h-7" onClick={() => setReleaseTarget(state.notice?.operationId || null)}><Check className="size-3.5" />已核对历史</Button>}</div>}</div>
@@ -313,11 +319,12 @@ export function WorkbenchShell({ state }: { state: WorkbenchState }) {
         </div></div>}
 
         {state.selected ? <div id="conversation" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none"><Timeline state={state} /></div> : <Welcome state={state} />}
-        {requestsVisible && <section className="max-h-[35svh] shrink-0 overflow-y-auto overscroll-contain border-t bg-muted/15 px-4 py-3 sm:px-6 lg:px-8" aria-label="待处理请求"><Requests state={state} /></section>}
+        {requestsVisible && <RequestPrompt key={state.selected?.id} state={state} />}
         <Composer state={state} />
       </main>
 
       <NewThreadDialog state={state} />
+      <ThreadDetails state={state} id={detailsId} onClose={() => setDetailsId(null)} />
       <Dialog open={Boolean(releaseTarget)} onOpenChange={open => { if (!open) setReleaseTarget(null) }}><DialogContent showCloseButton={false} className="max-w-[calc(100%_-_32px)] rounded-xl sm:max-w-md"><DialogHeader><DialogTitle>已核对上次操作结果？</DialogTitle><DialogDescription className="pt-2 leading-6">请先查看会话历史，确认上次操作是否已经执行。解除等待只恢复页面操作，不会自动重新发送任务。</DialogDescription></DialogHeader><DialogFooter className="mt-2 gap-2"><Button variant="outline" className="h-11" onClick={() => setReleaseTarget(null)}>返回核对</Button><Button className="h-11" onClick={() => { if (releaseTarget) void actions.releaseOperation(releaseTarget); setReleaseTarget(null) }}>已核对，解除等待</Button></DialogFooter></DialogContent></Dialog>
     </div>
   )

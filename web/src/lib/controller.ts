@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import type { Operation, RecordData, RequestItem, Thread, Turn, WorkbenchState } from './types';
+import { threadProject } from './projects';
+import { completedTurnId, markCompletionRead, observeCompletion } from './thread-activity';
+import { maxAttachments, uploadAttachment, type OutgoingAttachment } from './outgoing-attachments';
 
 /**
  * 工作台的唯一业务状态源。React 组件只渲染快照和收集输入；所有网络、会话归属、
@@ -35,6 +38,9 @@ let active = false;
 let initializedOnce = false;
 let cleanupGeneration = 0;
 let unbindEvents: (() => void) | null = null;
+// File 对象仅保留在本标签页内存；上传回执可随草稿恢复，不把文件字节写入 Web Storage。
+const attachmentDrafts = new Map<string, OutgoingAttachment[]>();
+let uploadController: AbortController | null = null;
 
 /** sessionStorage 被隐私模式禁用时，当前页内存草稿和操作台账仍能正常工作。 */
 const memoryStorage = new Map<string, string>();
@@ -57,7 +63,7 @@ function update(patch: Partial<WorkbenchState>): void {
   const next = { ...state, ...patch };
   // 正在提交的标记绑定会话；切换会话后不能沿用上一会话的提交按钮状态。
   const current = [...inflight.values()].filter(operation => operation.threadId === next.selected?.id);
-  next.sending = current.some(operation => operation.kind !== 'interrupt');
+  next.sending = current.some(operation => operation.kind !== 'interrupt') || Boolean(next.upload && next.upload.threadId === next.selected?.id);
   next.stopping = current.some(operation => operation.kind === 'interrupt');
   next.creating = [...inflight.values()].some(operation => operation.kind === 'create');
   state = next;
@@ -138,6 +144,20 @@ function operationId(): string {
 function saveDraft(): void {
   if (state.selected) storage.set(`draft:${state.selected.id}`, state.draft);
 }
+function savedAttachments(id: string): OutgoingAttachment[] {
+  if (attachmentDrafts.has(id)) return attachmentDrafts.get(id)!;
+  try {
+    const saved = JSON.parse(storage.get(`attachments:${id}`) || '[]');
+    const items = Array.isArray(saved) ? saved.filter(item => typeof item?.id === 'string' && item.uploaded?.id === item.id && item.uploaded?.threadId === id && typeof item.uploaded.path === 'string').slice(0, maxAttachments) : [];
+    attachmentDrafts.set(id, items); return items;
+  } catch { return []; }
+}
+function saveAttachments(id: string, items: OutgoingAttachment[]): void {
+  attachmentDrafts.set(id, items);
+  // 未上传的 File 无法在刷新后恢复；页面提示这一限制，已上传的回执则可以继续使用。
+  storage.set(`attachments:${id}`, JSON.stringify(items.filter(item => item.uploaded).map(({ file: _file, ...item }) => item)));
+  if (state.selected?.id === id) update({ attachments: items });
+}
 
 interface ApiOptions { method?: string; body?: RecordData; signal?: AbortSignal }
 /** 读取请求可以取消；写请求不能因组件卸载而重试，超时统一进入未知结果台账。 */
@@ -180,6 +200,7 @@ function cancelDetail(): void {
   update({ loadingDetail: false, loadingOlder: false });
 }
 function showLogin(): void {
+  uploadController?.abort(); uploadController = null;
   saveDraft(); sessionGeneration++; listGeneration++; cancelDetail();
   // 旧 HTTP 请求可能仍在网络中。解除的是页面提交标记，操作编号继续保留，
   // 重新登录后只能主动查询；旧请求完成时不能再清草稿、切换会话或覆盖提示。
@@ -187,7 +208,7 @@ function showLogin(): void {
   clearTimeout(listTimer); clearTimeout(searchTimer);
   source?.close(); source = null;
   update({ phase: 'login', streamConnected: false, loginBusy: false, newDialogOpen: false, sidebarOpen: false, loadingThreads: false,
-    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false });
+    sessionOptions: {}, newSettings: { approvalsReviewer: 'auto_review' }, loadingOptions: false, upload: null });
 }
 
 /**
@@ -279,6 +300,7 @@ async function loadThreads(append = false): Promise<void> {
   const generation = ++listGeneration;
   const session = sessionGeneration;
   const params = new URLSearchParams();
+  params.set('activity', '1');
   if (state.projectId) params.set('projectId', state.projectId);
   if (state.search.trim()) params.set('search', state.search.trim());
   if (state.archived) params.set('archived', 'true');
@@ -288,6 +310,7 @@ async function loadThreads(append = false): Promise<void> {
     const result = await api(`/api/threads?${params}`);
     if (generation !== listGeneration || session !== sessionGeneration) return;
     const items: Thread[] = result.data || [];
+    items.forEach(thread => observeCompletion(thread));
     update({ threads: append ? mergeById([...state.threads, ...items]) : items, threadCursor: result.nextCursor || null });
   } catch (error) {
     if (generation === listGeneration && session === sessionGeneration) throw error;
@@ -303,7 +326,7 @@ async function selectThread(threadId: string): Promise<void> {
   const session = sessionGeneration;
   saveDraft(); cancelDetail();
   update({ selected: { ...(state.threads.find(thread => thread.id === threadId) || {}), id: threadId },
-    turns: [], turnCursor: null, detailError: '', draft: storage.get(`draft:${threadId}`) || '', sidebarOpen: false, notice: null });
+    turns: [], turnCursor: null, detailError: '', draft: storage.get(`draft:${threadId}`) || '', attachments: savedAttachments(threadId), sidebarOpen: false, notice: null });
   storage.set('selected-thread', threadId);
   await refreshDetail();
   if (session !== sessionGeneration || state.selected?.id !== threadId) return;
@@ -323,9 +346,14 @@ async function refreshDetail(): Promise<void> {
     if (generation !== detailGeneration || state.selected?.id !== threadId) return;
     const requests: RequestItem[] = (result.requests || []).map((request: RequestItem) => ({ ...request, id: String(request.id) }));
     const previousError = state.detailError;
+    const latest = result.turns?.at(-1);
+    const selected = { ...state.selected, ...result.thread } as Thread;
+    // 兼容没有增强摘要的旧主机，仅用实际读到的最新轮次补齐，绝不从更新时间猜测完成。
+    if (!selected.activity?.lastTurn && latest?.id) selected.activity = { ...selected.activity, lastTurn: { id: latest.id, status: latest.status } };
+    observeCompletion(selected);
     update({
-      selected: { ...state.selected, ...result.thread },
-      threads: state.threads.map(thread => thread.id === threadId ? { ...thread, ...result.thread } : thread),
+      selected,
+      threads: state.threads.map(thread => thread.id === threadId ? { ...thread, ...selected } : thread),
       turns: result.turns || [], turnCursor: result.nextCursor || null, detailError: '',
       requests: [...state.requests.filter(request => request.threadId !== threadId), ...requests],
       notice: previousError && state.notice?.message === previousError ? null : state.notice,
@@ -403,19 +431,49 @@ function finishSentDraft(operation: Operation): void {
   const key = `draft:${operation.threadId}`;
   if ((storage.get(key) || '').trim() === operation.text) storage.remove(key);
   if (state.selected?.id === operation.threadId && state.draft.trim() === operation.text) update({ draft: '' });
+  if (operation.threadId && Array.isArray(operation.attachments)) {
+    // 只清除此操作实际发送的附件；发送期间新加入的内容不被旧回执清空。
+    saveAttachments(operation.threadId, savedAttachments(operation.threadId).filter(item => !operation.attachments.includes(item.id)));
+  }
 }
 async function sendMessage(): Promise<void> {
   const generation = sessionGeneration;
   const thread = state.selected;
   const capabilities = threadCapabilities(thread);
   const text = state.draft.trim();
-  if (!thread || !text || !connected(state) || !capabilities.send || (thread.activeTurnId && !capabilities.steer)
-    || state.loadingDetail || state.detailError || pendingOperation(thread.id)) return;
+  const files = [...(state.attachments || [])];
+  if (!thread || (!text && !files.length) || !connected(state) || !capabilities.send || (thread.activeTurnId && !capabilities.steer)
+    || state.sending || state.upload || state.loadingDetail || state.detailError || pendingOperation(thread.id)) return;
   saveDraft();
+  if (files.length) {
+    const controller = new AbortController(); uploadController = controller;
+    update({ upload: { threadId: thread.id, label: '正在准备附件…' } });
+    try {
+      for (const [index, item] of files.entries()) {
+        if (!item.uploaded) {
+          update({ upload: { threadId: thread.id, label: `正在上传 ${index + 1}/${files.length}：${item.name}` } });
+          const uploaded = await uploadAttachment(thread.id, item, controller.signal);
+          if (generation !== sessionGeneration) return;
+          files[index] = { ...item, uploaded, image: uploaded.image === true };
+          saveAttachments(thread.id, files);
+        }
+      }
+    } catch (caught) {
+      if (generation === sessionGeneration) notice(asError(caught).message || '上传失败，附件和草稿已保留，请重试。', 'error');
+      return;
+    } finally {
+      if (uploadController === controller) { uploadController = null; update({ upload: null }); }
+    }
+    // 上传期间切换会话、掉线或开始新轮次时停在草稿阶段，重新发送时复用已上传编号。
+    if (generation !== sessionGeneration || state.selected?.id !== thread.id || !connected(state)
+      || !threadCapabilities(state.selected).send || state.loadingDetail || state.detailError
+      || state.selected.activeTurnId !== thread.activeTurnId || pendingOperation(thread.id)) return;
+  }
   const controlTarget = thread.controlTarget || 'shared';
-  const operation: Operation = { id: operationId(), threadId: thread.id, kind: 'send', text, controlTarget, createdAt: Date.now() };
+  const attachments = files.map(item => item.id);
+  const operation: Operation = { id: operationId(), threadId: thread.id, kind: 'send', text, attachments, controlTarget, createdAt: Date.now() };
   const result = await writeOperation(`/api/threads/${encodeURIComponent(thread.id)}/send`,
-    { text, expectedControlTarget: controlTarget, expectedTurnId: thread.activeTurnId || null }, operation);
+    { text, ...(attachments.length ? { attachments } : {}), expectedControlTarget: controlTarget, expectedTurnId: thread.activeTurnId || null }, operation);
   if (!result || generation !== sessionGeneration) return;
   finishSentDraft(operation);
   if (state.selected?.id === thread.id) {
@@ -493,7 +551,7 @@ function openEvents(): void {
   stream.onopen = () => {
     if (source !== stream || state.phase !== 'ready') return;
     update({ streamConnected: true, notice: state.notice?.message === disconnectNotice ? null : state.notice });
-    void safe(() => loadStatus()); void refreshDetail();
+    void safe(() => loadStatus()); void safe(() => loadThreads()); void refreshDetail();
   };
   stream.onerror = () => {
     if (source !== stream || state.phase !== 'ready') return;
@@ -516,9 +574,11 @@ function openEvents(): void {
       const request: RequestItem = { ...message.request, id: String(message.request.id) };
       const known = state.requests.some(item => item.id === request.id);
       update({ requests: mergeById([...state.requests, request]), status: { ...state.status, pendingCount: Number(state.status.pendingCount || 0) + (known ? 0 : 1) } });
+      scheduleListRefresh();
     } else if (message.kind === 'request-resolved') {
       const id = String(message.id); const known = state.requests.some(request => request.id === id);
       update({ requests: state.requests.filter(request => request.id !== id), status: { ...state.status, pendingCount: Math.max(0, Number(state.status.pendingCount || 0) - (known ? 1 : 0)) } });
+      scheduleListRefresh();
     } else if (message.kind === 'protocol') processProtocol(message.method, message.params || {});
   };
 }
@@ -529,6 +589,19 @@ function mergeTurn(turns: Turn[], id: string, incoming: Partial<Turn> = {}): Tur
 }
 function processProtocol(method: string, params: RecordData): void {
   const threadId = params.threadId || params.thread?.id;
+  if (['turn/started', 'turn/completed'].includes(method)) {
+    const turn = params.turn || { id: params.turnId, status: method === 'turn/started' ? 'inProgress' : undefined };
+    if (turn.id) {
+      const stamp = (thread: Thread): Thread => ({ ...thread, activity: { ...thread.activity, lastTurn: { id: turn.id, status: turn.status } },
+        status: method === 'turn/started' ? 'active' : thread.activeTurnId === turn.id ? turn.status === 'failed' ? 'systemError' : 'idle' : thread.status,
+        activeTurnId: method === 'turn/started' ? turn.id : thread.activeTurnId === turn.id ? null : thread.activeTurnId });
+      const threads = state.threads.map(thread => thread.id === threadId ? stamp(thread) : thread);
+      const summary = threads.find(thread => thread.id === threadId) || { id: threadId, activity: { lastTurn: turn } };
+      observeCompletion(summary, true);
+      update({ threads, ...(state.selected && state.selected.id === threadId ? { selected: stamp(state.selected) } : {}) });
+      scheduleListRefresh();
+    }
+  }
   if (['thread/started', 'thread/name/updated', 'thread/archived'].includes(method)) scheduleListRefresh();
   if (method === 'thread/name/updated') {
     // 上游名称字段可能随协议演进；以生产 HTTP 详情的标准化 thread.title 为准，
@@ -630,7 +703,7 @@ async function safe(action: () => Promise<unknown>): Promise<void> {
 function bindEvents(): () => void {
   const online = () => { if (state.phase === 'ready') void safe(() => loadStatus()); };
   const offline = () => { update({ streamConnected: false }); };
-  const visibility = () => { if (!document.hidden && state.phase === 'ready') { void safe(() => loadStatus()); void refreshDetail(); } };
+  const visibility = () => { if (!document.hidden && state.phase === 'ready') { void safe(() => loadStatus()); void safe(() => loadThreads()); void refreshDetail(); } };
   window.addEventListener('beforeunload', saveDraft); window.addEventListener('online', online); window.addEventListener('offline', offline);
   document.addEventListener('visibilitychange', visibility);
   return () => {
@@ -652,6 +725,7 @@ function initialize(): () => void {
         const operations: Operation[] = Array.isArray(saved) ? saved.filter(value => value && typeof value.id === 'string' && typeof value.kind === 'string').map(value => ({
           id: value.id, kind: value.kind, threadId: value.threadId, text: value.text,
           requestId: value.requestId, controlTarget: value.controlTarget, createdAt: value.createdAt,
+          attachments: Array.isArray(value.attachments) ? value.attachments.filter((id: unknown) => typeof id === 'string') : [],
         })) : [];
         update({ operations });
       } catch { storage.remove('pending-operations'); }
@@ -668,10 +742,11 @@ function initialize(): () => void {
     queueMicrotask(() => {
       if (mountCount || generation !== cleanupGeneration) return;
       saveDraft(); active = false; sessionGeneration++; listGeneration++;
+      uploadController?.abort(); uploadController = null;
       inflight.clear(); queryingOperation = null;
       cancelDetail(); clearTimeout(listTimer); clearTimeout(searchTimer);
       source?.close(); source = null; unbindEvents?.(); unbindEvents = null;
-      update({ streamConnected: false, loadingThreads: false });
+      update({ streamConnected: false, loadingThreads: false, upload: null });
     });
   };
 }
@@ -706,6 +781,22 @@ export const actions = {
   selectThread: (id: string) => safe(() => selectThread(id)),
   loadOlderTurns: () => safe(loadOlderTurns),
   setDraft(draft: string): void { update({ draft }); saveDraft(); },
+  addAttachments(files: File[]): void {
+    const thread = state.selected;
+    if (!thread || !threadCapabilities(thread).send || state.sending || state.upload || pendingOperation(thread.id)) return;
+    const current = state.attachments || [];
+    if (files.length + current.length > maxAttachments) { notice(`每条消息最多添加 ${maxAttachments} 个附件。`, 'error'); return; }
+    saveAttachments(thread.id, [...current, ...files.map(file => ({ id: operationId(), name: file.name, size: file.size,
+      image: /^image\/(png|jpeg|gif|webp)$/.test(file.type) || /\.(png|jpe?g|gif|webp)$/i.test(file.name), file }))]);
+  },
+  removeAttachment(id: string): void {
+    if (state.selected && !state.sending && !state.upload && !pendingOperation()) saveAttachments(state.selected.id, (state.attachments || []).filter(item => item.id !== id));
+  },
+  markRead(threadId: string, completion: string): void {
+    if (state.selected?.id !== threadId || state.loadingDetail || state.detailError || document.hidden || state.sidebarOpen || state.newDialogOpen
+      || completedTurnId(state.selected) !== completion || !state.turns.some(turn => turn.id === completion && turn.status === 'completed')) return;
+    if (markCompletionRead(threadId, completion)) update({});
+  },
   sendMessage: () => safe(sendMessage),
   stopTask: () => safe(stopTask),
   respondToRequest: (request: RequestItem, response: RecordData) => safe(() => respondToRequest(request, response)),
@@ -720,8 +811,8 @@ export const actions = {
   dismissNotice(): void { update({ notice: null }); },
   openNewDialog(): void {
     if (!connected(state)) return;
-    // 在具体项目内默认沿用该项目；查看全部会话或没有项目时默认“无项目”。
-    const projectId = state.projects.some(project => project.id === state.projectId) ? state.projectId : '';
+    // 顶栏和侧栏都继承当前会话的真实归属；没有选中会话时才沿用项目筛选。
+    const projectId = state.selected ? threadProject(state.selected, state.projects)?.id || '' : state.projects.some(project => project.id === state.projectId) ? state.projectId : '';
     update({ newDialogOpen: true, newProjectId: projectId, newError: '' });
     void safe(loadSessionOptions);
   },

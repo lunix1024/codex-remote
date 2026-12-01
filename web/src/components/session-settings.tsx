@@ -56,12 +56,12 @@ export function SessionSettingsControl({ state }: { state: WorkbenchState }) {
     setEditing({ id: thread.id, draft }); void actions.loadSessionOptions()
   }
   return <>
-    <Button type="button" variant="ghost" className="h-11 max-w-full justify-start gap-2 px-2 text-xs text-muted-foreground" disabled={!connected(state) || state.loadingDetail || state.sending} onClick={open}>
+    <Button type="button" variant="ghost" className="mx-auto flex h-11 max-w-full justify-center gap-2 px-2 text-xs text-muted-foreground" disabled={!connected(state) || state.loadingDetail || state.sending} onClick={open}>
       <SlidersHorizontal className="size-3.5 shrink-0" /><span className="truncate">{actual.model || '模型设置'} · {actual.effort ? effortLabel(actual.effort) : '默认强度'} · {reviewerLabel(actual.approvalsReviewer)}</span>
     </Button>
-    <Dialog open={editing?.id === thread.id} onOpenChange={open => { if (!open && !saving) setEditing(null) }}><DialogContent showCloseButton={!saving} className="max-h-[85svh] max-w-[calc(100%_-_32px)] overflow-y-auto sm:max-w-md [&>[data-slot=dialog-close]]:right-2 [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:flex [&>[data-slot=dialog-close]]:size-11 [&>[data-slot=dialog-close]]:items-center [&>[data-slot=dialog-close]]:justify-center" onInteractOutside={event => { if (saving) event.preventDefault() }} onEscapeKeyDown={event => { if (saving) event.preventDefault() }}>
+    <Dialog open={editing?.id === thread.id} onOpenChange={open => { if (!open && !saving) setEditing(null) }}><DialogContent showCloseButton={!saving} className="app-dialog flex max-h-[88svh] max-w-[calc(100%_-_32px)] flex-col overflow-hidden sm:max-w-md [&>[data-slot=dialog-close]]:right-2 [&>[data-slot=dialog-close]]:top-2 [&>[data-slot=dialog-close]]:flex [&>[data-slot=dialog-close]]:size-11 [&>[data-slot=dialog-close]]:items-center [&>[data-slot=dialog-close]]:justify-center" onInteractOutside={event => { if (saving) event.preventDefault() }} onEscapeKeyDown={event => { if (saving) event.preventDefault() }}>
       <DialogHeader><DialogTitle>会话设置</DialogTitle><DialogDescription>{isThreadActive(thread) ? '任务正在执行，修改从下一轮生效。当前步骤和已弹出的审批保持原设置。' : '保存后用于本会话后续发送的任务。'}</DialogDescription></DialogHeader>
-      {editing && <SessionSettingsFields options={state.sessionOptions} value={editing.draft} disabled={saving || state.loadingOptions} onChange={draft => setEditing({ ...editing, draft })} />}
+      <div className="min-h-0 overflow-y-auto overscroll-contain pr-1">{editing && <SessionSettingsFields options={state.sessionOptions} value={editing.draft} disabled={saving || state.loadingOptions} onChange={draft => setEditing({ ...editing, draft })} />}</div>
       <DialogFooter><Button variant="outline" className="h-11" disabled={saving} onClick={() => setEditing(null)}>取消</Button><Button className="h-11" disabled={saving || state.loadingOptions || !connected(state)} onClick={async () => {
         if (!editing) return; setSaving(true)
         try { if (await actions.updateSessionSettings(editing.id, editing.draft)) setEditing(null) } finally { setSaving(false) }

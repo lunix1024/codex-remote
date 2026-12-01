@@ -71,7 +71,7 @@ beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEvents);
   vi.stubGlobal('fetch', vi.fn(async (input: string, options: RequestInit = {}) => {
     const url = new URL(input, window.location.origin);
-    const body = options.body ? JSON.parse(String(options.body)) : undefined;
+    const body = typeof options.body === 'string' ? JSON.parse(options.body) : undefined;
     calls.push({ path: url.pathname, method: options.method || 'GET', body });
     const handler = routes.get(url.pathname);
     if (!handler) return json({ error: `缺少夹具：${url.pathname}` }, 500);
@@ -86,6 +86,72 @@ afterEach(async () => {
 });
 
 describe('React 控制层迁移后的网络与恢复合同', () => {
+  it('仅附件消息先上传再发送，重复点击不会多传，成功后清除本次附件', async () => {
+    await start(); await select();
+    controller.actions.addAttachments([new File(['中文正文'], '说明.txt', { type: 'text/plain' })]);
+    const item = controller.useWorkbench().attachments![0];
+    const upload = deferred<Response>();
+    routes.set(`/api/threads/thread-one/attachments/${item.id}`, () => upload.promise);
+    routes.set('/api/threads/thread-one/send', (_url, body) => { expect(body?.attachments).toEqual([item.id]); expect(body?.text).toBe(''); return json({ turnId: 'sent' }); });
+    const sending = controller.actions.sendMessage(); await flush();
+    expect(controller.useWorkbench().sending).toBe(true);
+    await controller.actions.sendMessage();
+    expect(calls.filter(call => call.path.includes('/attachments/'))).toHaveLength(1);
+    upload.resolve(json({ attachment: { id: item.id, threadId: writable.id, path: 'D:/uploaded/说明.txt', image: false } }));
+    await sending;
+    expect(calls.filter(call => call.path.endsWith('/send'))).toHaveLength(1);
+    expect(controller.useWorkbench().attachments).toEqual([]);
+    const uploadCall = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes('/attachments/'))!;
+    expect(uploadCall[1]?.body).toBeInstanceOf(File);
+  });
+
+  it('上传失败保留草稿，重试复用编号；发送结果未知时只查询并按回执清理附件', async () => {
+    await start(); await select(); controller.actions.setDraft('检查附件');
+    controller.actions.addAttachments([new File(['file'], 'test.txt')]);
+    const item = controller.useWorkbench().attachments![0];
+    const route = `/api/threads/thread-one/attachments/${item.id}`;
+    routes.set(route, () => json({ error: '上传暂时失败' }, 503));
+    await controller.actions.sendMessage();
+    expect(controller.useWorkbench().draft).toBe('检查附件');
+    expect(controller.useWorkbench().attachments![0].id).toBe(item.id);
+    expect(calls.some(call => call.path.endsWith('/send'))).toBe(false);
+    routes.set(route, () => json({ attachment: { id: item.id, threadId: writable.id, path: 'D:/uploaded/test.txt', image: false } }));
+    routes.set('/api/threads/thread-one/send', () => json({ status: 'unknown' }));
+    await controller.actions.sendMessage();
+    const operation = controller.useWorkbench().operations[0];
+    expect(operation.attachments).toEqual([item.id]);
+    await controller.actions.sendMessage();
+    expect(calls.filter(call => call.path === route)).toHaveLength(2);
+    expect(calls.filter(call => call.path.endsWith('/send'))).toHaveLength(1);
+    routes.set(`/api/operations/${operation.id}`, () => json({ status: 'completed' }));
+    await controller.actions.queryOperation(operation.id);
+    expect(controller.useWorkbench().attachments).toEqual([]);
+    expect(controller.useWorkbench().draft).toBe('');
+  });
+
+  it('上传时切换会话不会误发送，返回后保留上传回执；附件草稿按会话隔离', async () => {
+    await start(); await select();
+    controller.actions.addAttachments([new File(['file'], 'scope.txt')]);
+    const item = controller.useWorkbench().attachments![0];
+    const upload = deferred<Response>();
+    routes.set(`/api/threads/thread-one/attachments/${item.id}`, () => upload.promise);
+    const sending = controller.actions.sendMessage(); await flush();
+    await select({ ...writable, id: 'second' });
+    expect(controller.useWorkbench().attachments).toEqual([]);
+    upload.resolve(json({ attachment: { id: item.id, threadId: writable.id, path: 'D:/uploaded/scope.txt' } }));
+    await sending;
+    expect(calls.some(call => call.path.endsWith('/send'))).toBe(false);
+    await select();
+    expect(controller.useWorkbench().attachments![0].uploaded?.id).toBe(item.id);
+  });
+
+  it('顶栏新建继承当前会话项目，完成事件更新未打开会话的增强摘要', async () => {
+    await start(); await select({ ...writable, projectId: 'project-one' });
+    controller.actions.openNewDialog();
+    expect(controller.useWorkbench().newProjectId).toBe('project-one');
+    streams.at(-1)!.message({ kind: 'protocol', method: 'turn/completed', params: { threadId: writable.id, turn: { id: 'completion', status: 'completed' } } });
+    expect(controller.useWorkbench().threads[0].activity.lastTurn).toEqual({ id: 'completion', status: 'completed' });
+  });
   it('新建会话显式传递三项设置，保存后显示主机实际审核人并接收桌面更新', async () => {
     await start();
     const created = { ...writable, id: 'configured', settings: { model: 'fixture', effort: 'high', approvalsReviewer: 'user' } };
@@ -194,7 +260,7 @@ describe('React 控制层迁移后的网络与恢复合同', () => {
     await controller.actions.queryOperation(operation.id);
     expect(controller.useWorkbench().projectId).toBe('');
     expect(controller.useWorkbench().threadCursor).toBeNull();
-    expect(listQueries.at(-1)).toBe('');
+    expect(listQueries.at(-1)).toBe('?activity=1');
     expect(controller.useWorkbench().selected?.id).toBe('unassigned');
     expect(controller.useWorkbench().operations).toHaveLength(0);
   });

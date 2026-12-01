@@ -137,8 +137,8 @@ export function toolAttachments(item: RecordData, cwd?: string): AttachmentSourc
   return [];
 }
 
-export function fileUrl(path: string): string {
-  const params = new URLSearchParams({ path });
+export function fileUrl(path: string, options: Record<string, string> = {}): string {
+  const params = new URLSearchParams({ path, ...options });
   return '/api/files?' + params.toString();
 }
 
@@ -147,8 +147,8 @@ export class FileRequestError extends Error {
 }
 
 /** 文件和登录接口共用 Cookie；先判断 HTTP 结果，错误 JSON 不能被当作图片或文件内容。 */
-export async function requestFile(path: string, signal?: AbortSignal): Promise<Response> {
-  const response = await fetch(fileUrl(path), { credentials: 'same-origin', cache: 'no-store', signal });
+export async function requestFile(path: string, signal?: AbortSignal, options: Record<string, string> = {}): Promise<Response> {
+  const response = await fetch(fileUrl(path, options), { credentials: 'same-origin', cache: 'no-store', signal });
   if (!response.ok) {
     let body: RecordData = {};
     try { body = await response.json(); } catch { /* 非 JSON 网关错误保留清楚的回退提示。 */ }

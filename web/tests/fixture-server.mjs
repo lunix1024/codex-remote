@@ -13,6 +13,7 @@ const password = 'shadcn-local-fixture-2026'
 const streams = new Set()
 const operations = new Map()
 const calls = []
+const uploads = new Map()
 const projects = [{ id: 'remote', name: 'codex-remote', path: 'D:\\work\\my\\codex-remote' }, { id: 'design', name: 'design-system', path: 'D:\\work\\design-system' }]
 const capabilities = { send: true, steer: true, interrupt: true, approvals: true }
 const now = Math.floor(Date.now() / 1000)
@@ -142,17 +143,20 @@ let requests = [
 const status = () => ({ connected: true, hostName: '本机 · Windows', version: 'fixture', pendingCount: requests.length, executionMode: 'desktop-shared' })
 function emit(event) { for (const client of streams) client.write(`data: ${JSON.stringify(event)}\n\n`) }
 function json(res, value, code = 200) { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)) }
-/** 文件接口沿用生产 JSON 错误格式；仅接受预览，不创建附件保存入口。 */
+/** 文件接口沿用生产参数；预览、大小查询和下载均只读取此夹具的内存内容。 */
 function attachmentError(res, message, status) { return json(res, { error: message, code: 'REQUEST_FAILED' }, status) }
 function serveAttachment(req, res, url) {
   if (req.method !== 'GET') return attachmentError(res, '不支持此请求方法', 405)
-  if (url.searchParams.has('download')) return attachmentError(res, '当前仅支持文件预览。', 400)
   const file = (url.searchParams.get('path') || '').replaceAll('\\', '/')
   if (!/^[a-z]:\//i.test(file) || file.includes('\0') || file.split('/').includes('..')) return attachmentError(res, '请提供有效的本机绝对路径。', 400)
   const attachment = attachmentFiles.get(file.toLowerCase())
   if (!attachment) return attachmentError(res, '文件不存在或无法读取。', 404)
-  if (attachment.previewUnsupported) return attachmentError(res, '该文件暂不支持预览，请在本机查看。', 415)
+  if (url.pathname === '/api/files/info') return json(res, { size: attachment.bytes.length })
+  const download = url.searchParams.get('download') === '1'
+  if (attachment.previewUnsupported && !download) return attachmentError(res, '该文件暂不支持预览，请下载原件查看。', 415)
   const headers = { 'content-type': attachment.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': attachment.bytes.length }
+  if (download) headers['content-disposition'] = "attachment; filename*=UTF-8''" + encodeURIComponent(path.basename(file))
+  if (url.searchParams.get('preview') === 'image') { headers['x-image-preview'] = 'compressed'; headers['x-image-original-bytes'] = 600000 }
   res.writeHead(200, headers); res.end(attachment.bytes)
 }
 async function body(req) { let data = ''; for await (const chunk of req) data += chunk; return data ? JSON.parse(data) : {} }
@@ -177,7 +181,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, { ok: true })
     }
     if (!authenticated) return json(res, { error: '请先登录' }, 401)
-    if (route === '/api/files') return serveAttachment(req, res, url)
+    if (route === '/api/files' || route === '/api/files/info') return serveAttachment(req, res, url)
     if (route === '/api/logout') { res.setHeader('set-cookie', 'fixture_session=; Max-Age=0; Path=/'); return json(res, { ok: true }) }
     if (route === '/api/status') return json(res, status())
     if (route === '/api/events') {
@@ -186,9 +190,24 @@ const server = http.createServer(async (req, res) => {
       streams.add(res); req.on('close', () => streams.delete(res)); return
     }
     if (route === '/api/projects') return json(res, { data: projects })
+    if (route === '/api/session-options') return json(res, { models: [{ id: 'fixture-model', name: 'Fixture model', defaultEffort: 'medium', efforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }], defaults: { model: 'fixture-model', effort: 'medium', approvalsReviewer: 'auto_review' } })
     if (route === '/api/threads' && req.method === 'GET') {
       const search = url.searchParams.get('search') || ''
-      return json(res, { data: threads.filter(row => row.name.includes(search) && (!url.searchParams.get('projectId') || row.projectId === url.searchParams.get('projectId')) && (url.searchParams.get('archived') !== 'true' || row.id === 'history')), nextCursor: null })
+      return json(res, { data: threads.filter(row => row.name.includes(search) && (!url.searchParams.get('projectId') || row.projectId === url.searchParams.get('projectId')) && (url.searchParams.get('archived') !== 'true' || row.id === 'history')).map(row => ({ ...row, activity: { lastTurn: turns.get(row.id)?.at(-1) ? { id: turns.get(row.id).at(-1).id, status: turns.get(row.id).at(-1).status } : null, pendingRequests: requests.filter(item => item.threadId === row.id).map(item => ({ id: item.id, method: item.method })) } })), nextCursor: null })
+    }
+    const attachmentMatch = route.match(/^\/api\/threads\/([^/]+)\/attachments\/([^/]+)$/)
+    if (attachmentMatch && req.method === 'POST') {
+      const chunks = []; for await (const chunk of req) chunks.push(chunk)
+      const bytes = Buffer.concat(chunks); const name = url.searchParams.get('name') || 'file'
+      const storedPath = 'D:/fixture-uploads/' + attachmentMatch[2] + '/' + name
+      const attachment = { id: attachmentMatch[2], threadId: attachmentMatch[1], path: storedPath, name, image: url.searchParams.get('image') === '1', size: bytes.length }
+      attachmentFiles.set(storedPath.toLowerCase(), { bytes, type: attachment.image ? 'image/png' : 'text/plain; charset=utf-8' }); uploads.set(attachment.id, attachment)
+      calls.push({ path: route, size: bytes.length }); return json(res, { attachment })
+    }
+    const settingsMatch = route.match(/^\/api\/threads\/([^/]+)\/settings$/)
+    if (settingsMatch && req.method === 'POST') {
+      const data = await body(req); const thread = threads.find(row => row.id === settingsMatch[1]); thread.settings = data.settings
+      return json(res, { settings: thread.settings })
     }
     const match = route.match(/^\/api\/threads\/([^/]+)(?:\/(send|interrupt|turns))?$/)
     if (match && req.method === 'GET') {
@@ -204,11 +223,11 @@ const server = http.createServer(async (req, res) => {
       let result = { ok: true }
       if (route === '/api/threads') {
         // 无项目创建仍有后端默认工作目录；显式 null 表示没有项目归属。
-        const row = { id: `new-${threads.length}`, name: '新会话', title: '新会话', projectId: data.projectId || null, cwd: projects.find(row => row.id === data.projectId)?.path || 'D:\\fixture-default', updatedAt: now, managed: true, controlTarget: 'shared', capabilities, status: 'idle' }
+        const row = { id: `new-${threads.length}`, name: '新会话', title: '新会话', settings: data.settings, projectId: data.projectId || null, cwd: projects.find(row => row.id === data.projectId)?.path || 'D:\\fixture-default', updatedAt: now, managed: true, controlTarget: 'shared', capabilities, status: 'idle' }
         threads.unshift(row); result = { thread: row }
       } else if (match?.[2] === 'send') {
         const thread = threads.find(row => row.id === match[1])
-        const turn = { id: data.expectedTurnId || `turn-${calls.length}`, status: 'completed', items: [{ id: `user-${calls.length}`, type: 'userMessage', content: [{ type: 'text', text: data.text }] }, { id: `answer-${calls.length}`, type: 'agentMessage', text: '已收到。这是独立页面验收环境的模拟回复，没有发送模型请求。' }] }
+        const turn = { id: data.expectedTurnId || `turn-${calls.length}`, status: 'completed', items: [{ id: `user-${calls.length}`, type: 'userMessage', content: [{ type: 'text', text: data.text }, ...(data.attachments || []).map(id => { const item = uploads.get(id); return { type: item.image ? 'localImage' : 'mention', path: item.path, name: item.name } })] }, { id: `answer-${calls.length}`, type: 'agentMessage', text: '已收到。这是独立页面验收环境的模拟回复，没有发送模型请求。' }] }
         turns.set(thread.id, [...(turns.get(thread.id) || []), turn]); thread.status = 'idle'; thread.activeTurnId = null; result = { turnId: turn.id }
       } else if (match?.[2] === 'interrupt') {
         const thread = threads.find(row => row.id === match[1]); thread.status = 'idle'; thread.activeTurnId = null

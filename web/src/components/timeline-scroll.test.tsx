@@ -64,6 +64,17 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('附件延迟加载时的会话滚动', () => {
+  it('手势开始即暂停跟随，小步上滑时流式更新和图片增高都不拉回底部', () => {
+    const initial = snapshot(); const { container, rerender } = render(<Timeline state={initial} />);
+    const layout = geometry(container, 1200); act(() => layout.observer.deliver());
+    expect(layout.viewport.scrollTop).toBe(1000);
+    fireEvent.pointerDown(layout.viewport);
+    layout.scroll(996);
+    rerender(<Timeline state={{ ...initial, turns: [{ ...initial.turns[0], items: [{ id: 'answer-one', type: 'agentMessage', text: '流式新内容' }] }] }} />);
+    expect(layout.viewport.scrollTop).toBe(996);
+    layout.resize(1260); expect(layout.viewport.scrollTop).toBe(996);
+    fireEvent.pointerUp(layout.viewport);
+  });
   it('原本位于底部时，图片异步增加内容高度后继续贴底', () => {
     const { container } = render(<Timeline state={snapshot()} />);
     const layout = geometry(container);

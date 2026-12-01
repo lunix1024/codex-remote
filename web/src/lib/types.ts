@@ -15,4 +15,6 @@ export interface WorkbenchState {
   draft: string; sending: boolean; stopping: boolean; operations: Operation[]; notice: Notice | null;
   newDialogOpen: boolean; newProjectId: string; newError: string; creating: boolean; sidebarOpen: boolean;
   sessionOptions: RecordData; newSettings: RecordData; loadingOptions: boolean;
+  attachments?: import('./outgoing-attachments').OutgoingAttachment[];
+  upload?: { threadId: string; label: string } | null;
 }

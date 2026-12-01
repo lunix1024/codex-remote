@@ -99,7 +99,7 @@ it('预览中切换附件取消旧请求，SVG 文件由后端以纯文本展示
   expect(await screen.findByText('<svg><script>不执行</script></svg>')).toBeTruthy();
   expect(document.querySelector('script')).toBeNull();
   expect(document.querySelector('a[download]')).toBeNull();
-  expect(screen.queryByRole('button', { name: /下载/ })).toBeNull();
+  expect(screen.getByRole('button', { name: '下载原文件' })).toBeTruthy();
   expect(request.mock.calls.every(([url]) => !new URL(url, 'http://localhost').searchParams.has('download'))).toBe(true);
 });
 
@@ -112,4 +112,50 @@ it('图片读取在卸载后完成也不会创建或遗留 Blob URL', async () =
   await act(async () => { finish(new Response('late image', { headers: { 'Content-Type': 'image/png' } })); });
   expect(signal.aborted).toBe(true);
   expect(createObjectURL).not.toHaveBeenCalled();
+});
+
+it('压缩图先显示，主动查看原图才读取原始文件，返回后重新使用预览接口', async () => {
+  request.mockImplementation(async (url: string) => new Response('image', { headers: {
+    'Content-Type': 'image/png', 'X-Image-Preview': new URL(url, 'http://localhost').searchParams.has('preview') ? 'compressed' : 'original',
+  } }));
+  render(<Attachment source={localImage} />);
+  fireEvent.click(await screen.findByRole('button', { name: '放大图片：设计图.png' }));
+  expect(new URL(request.mock.calls[0][0], 'http://localhost').searchParams.get('preview')).toBe('image');
+  fireEvent.click(screen.getByRole('button', { name: '查看原图' }));
+  await screen.findByText('正在查看原图');
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+  expect(new URL(request.mock.calls[1][0], 'http://localhost').searchParams.has('preview')).toBe(false);
+  await waitFor(() => expect((screen.getByRole('button', { name: '返回压缩图' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: '返回压缩图' }));
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+  expect(new URL(request.mock.calls[2][0], 'http://localhost').searchParams.get('preview')).toBe('image');
+});
+
+it('大文件下载先查大小，取消不读正文，大小变化时重新确认，浏览器下载使用原件地址', async () => {
+  let size = 30 * 1024 * 1024;
+  request.mockImplementation(async (url: string) => String(url).includes('/info?')
+    ? new Response(JSON.stringify({ size }), { headers: { 'Content-Type': 'application/json' } })
+    : new Response('unsupported', { status: 415 }));
+  const clicks: { href: string; download: string }[] = [];
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { clicks.push({ href: this.href, download: this.download }); });
+  render(<Attachment source={fileSource('D:/资料/report.pdf')} />);
+  fireEvent.click(screen.getByRole('button', { name: '预览文件：report.pdf' }));
+  await screen.findByText('此文件暂不支持预览。');
+  fireEvent.click(screen.getByRole('button', { name: '下载原文件' }));
+  await screen.findByText(/30.0 MiB/);
+  fireEvent.click(screen.getByRole('button', { name: '取消下载' }));
+  expect(clicks).toEqual([]);
+  fireEvent.click(screen.getByRole('button', { name: '下载原文件' }));
+  await screen.findByText(/30.0 MiB/);
+  size = 32 * 1024 * 1024;
+  fireEvent.click(screen.getByRole('button', { name: '确认下载' }));
+  await screen.findByText(/32.0 MiB/); expect(clicks).toEqual([]);
+  await waitFor(() => expect((screen.getByRole('button', { name: '确认下载' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: '确认下载' }));
+  await waitFor(() => expect(clicks).toHaveLength(1));
+  const url = new URL(clicks[0].href);
+  expect(url.searchParams.get('download')).toBe('1');
+  expect(url.searchParams.get('confirmedSize')).toBe(String(size));
+  expect(url.searchParams.has('preview')).toBe(false);
+  expect(clicks[0].download).toBe('report.pdf');
 });
