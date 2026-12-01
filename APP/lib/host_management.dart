@@ -1,0 +1,363 @@
+import 'package:flutter/material.dart';
+
+import 'api.dart';
+import 'connection_store.dart';
+import 'ui/theme/remote_theme.dart';
+import 'workbench.dart';
+
+/// 所有入口共用同一个面板；即使当前主机离线，也能管理本机保存的主机列表。
+Future<void> showHostManagement(BuildContext context, Workbench w) =>
+    showRemoteSheet<void>(
+      context: context,
+      builder: (_) => _HostManagement(w: w),
+    );
+
+/// Emoji 使用与名称相同的文字样式，齿轮按同一字号经过系统 TextScaler 计算。
+/// 不使用固定行高，让系统大字号自然撑开点击区域，名称始终保持单行省略。
+class HostManagementEntry extends StatelessWidget {
+  const HostManagementEntry({super.key, required this.w});
+  final Workbench w;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodyMedium!;
+    final iconSize = MediaQuery.textScalerOf(context).scale(style.fontSize!);
+    void open() => showHostManagement(context, w);
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: open,
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: Row(
+              children: [
+                ExcludeSemantics(
+                  child: Text(
+                    '🖥️',
+                    style: style.copyWith(
+                      // 采用各系统现有的 emoji 字体，字号与右侧主机名完全一致。
+                      fontFamilyFallback: const [
+                        'Noto Color Emoji',
+                        'Apple Color Emoji',
+                        'Segoe UI Emoji',
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    w.hostLabel,
+                    style: style,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                IconButton(
+                  tooltip: '主机管理',
+                  onPressed: open,
+                  icon: Icon(
+                    Icons.settings_outlined,
+                    size: iconSize,
+                    applyTextScaling: false,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HostManagement extends StatefulWidget {
+  const _HostManagement({required this.w});
+  final Workbench w;
+  @override
+  State<_HostManagement> createState() => _HostManagementState();
+}
+
+class _HostManagementState extends State<_HostManagement> {
+  String error = '';
+  Workbench get w => widget.w;
+
+  Future<void> edit([ConnectionCredentials? host]) async {
+    final connected = await showRemoteSheet<bool>(
+      context: context,
+      builder: (_) => _HostEditor(w: w, host: host),
+    );
+    if (connected == true && mounted) Navigator.pop(context);
+  }
+
+  Future<void> connect(ConnectionCredentials host) async {
+    if (host.token.isEmpty) return edit(host);
+    // 当前主机直接返回，避免无意义地重连并打断正在阅读的会话。
+    if (w.ready && w.address == host.address) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() => error = '');
+    try {
+      await w.connectHost(host);
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      if (mounted) setState(() => error = _connectionError(e));
+    }
+  }
+
+  Future<void> remove(ConnectionCredentials host) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除主机？'),
+        content: Text(
+          '将删除“${host.label}”的地址和 Token。'
+          '${w.address == host.address ? '当前连接会断开。' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await w.deleteHost(host);
+      if (mounted) setState(() => error = '');
+    } catch (e) {
+      if (mounted) setState(() => error = _connectionError(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: w,
+    builder: (context, _) {
+      final busy = w.hostBusy || w.loginBusy;
+      final iconSize = MediaQuery.textScalerOf(context)
+          .scale(Theme.of(context).textTheme.bodyLarge!.fontSize!);
+      return PopScope(
+        canPop: !busy,
+        child: RemoteFormSheet(
+          title: const Text('主机管理'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (w.hosts.isEmpty) const Text('还没有保存的主机，添加后即可快速切换。'),
+                for (final host in w.hosts)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      host.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      [
+                        if (host.name.isNotEmpty) host.address,
+                        if (w.ready && w.address == host.address) '当前使用',
+                        if (host.token.isEmpty) '请更新 Token',
+                      ].join('\n'),
+                    ),
+                    onTap: busy ? null : () => connect(host),
+                    trailing: PopupMenuButton<String>(
+                      tooltip: '管理 ${host.label}',
+                      enabled: !busy,
+                      icon: Icon(Icons.more_horiz, size: iconSize),
+                      onSelected: (action) =>
+                          action == 'edit' ? edit(host) : remove(host),
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'edit', child: Text('编辑')),
+                        PopupMenuItem(value: 'delete', child: Text('删除')),
+                      ],
+                    ),
+                  ),
+                if (busy)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text('正在连接…'),
+                  ),
+                if (error.isNotEmpty)
+                  Text(
+                    error,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(context),
+              child: const Text('关闭'),
+            ),
+            FilledButton(
+              onPressed: busy ? null : () => edit(),
+              child: const Text('添加主机'),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+/// 表单自行持有控制器，登录失败或存储失败都保留输入，方便直接修正重试。
+class _HostEditor extends StatefulWidget {
+  const _HostEditor({required this.w, this.host});
+  final Workbench w;
+  final ConnectionCredentials? host;
+  @override
+  State<_HostEditor> createState() => _HostEditorState();
+}
+
+class _HostEditorState extends State<_HostEditor> {
+  late final name = TextEditingController(text: widget.host?.name ?? '');
+  late final address = TextEditingController(text: widget.host?.address ?? '');
+  late final token = TextEditingController(text: widget.host?.token ?? '');
+  bool hidden = true, saving = false;
+  String error = '';
+
+  @override
+  void dispose() {
+    name.dispose();
+    address.dispose();
+    token.dispose();
+    super.dispose();
+  }
+
+  /// 与登录页保持一致：完整链接中的 Token 优先，未完成的输入暂不报错。
+  void extractLink() {
+    try {
+      final input = connectionInput(address.text);
+      if (input.token == null) return;
+      token.text = input.token!;
+      address.text = input.address.toString();
+    } on ApiException {
+      // 最终提交时统一验证，输入过程中不打断用户。
+    }
+  }
+
+  Future<void> save() async {
+    setState(() {
+      saving = true;
+      error = '';
+    });
+    extractLink();
+    try {
+      await widget.w.connectHost(
+        ConnectionCredentials(address.text, token.text, name: name.text),
+        replacingAddress: widget.host?.address,
+      );
+      if (mounted) {
+        setState(() => saving = false);
+        Navigator.pop(context, true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          saving = false;
+          error = _connectionError(e);
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !saving,
+    child: RemoteFormSheet(
+      title: Text(widget.host == null ? '添加主机' : '编辑主机'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: name,
+              enabled: !saving,
+              decoration: const InputDecoration(
+                labelText: '主机名称（可选）',
+                hintText: '例如：家里电脑',
+              ),
+            ),
+            const SizedBox(height: 20),
+            TextField(
+              controller: address,
+              enabled: !saving,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              onChanged: (_) => extractLink(),
+              decoration: const InputDecoration(
+                labelText: '主机地址',
+                helperText: '粘贴登录链接，自动填写 Token',
+                helperMaxLines: 2,
+                hintText: 'http://192.168.1.100:3210',
+              ),
+            ),
+            const SizedBox(height: 20),
+            TextField(
+              controller: token,
+              enabled: !saving,
+              obscureText: hidden,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(
+                labelText: 'Token（访问口令）',
+                suffixIcon: IconButton(
+                  tooltip: hidden ? '显示口令' : '隐藏口令',
+                  onPressed: saving
+                      ? null
+                      : () => setState(() => hidden = !hidden),
+                  icon: Icon(
+                    hidden
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                    size: MediaQuery.textScalerOf(
+                      context,
+                    ).scale(Theme.of(context).textTheme.bodyLarge!.fontSize!),
+                  ),
+                ),
+              ),
+              onSubmitted: saving ? null : (_) => save(),
+            ),
+            if (error.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: Text(
+                  error,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: saving ? null : () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: saving ? null : save,
+          child: Text(saving ? '正在连接…' : '保存并连接'),
+        ),
+      ],
+    ),
+  );
+}
+
+/// 仅展示协议层提供的用户提示，存储等内部异常不直接泄露到界面。
+String _connectionError(Object error) =>
+    error is ApiException ? error.message : '主机操作失败，请检查网络或安全存储后重试。';

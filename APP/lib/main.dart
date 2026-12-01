@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
+import 'host_management.dart';
 import 'workbench.dart';
 import 'session_settings.dart';
 import 'conversation.dart';
@@ -158,8 +159,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                   const Text('正在使用上次的连接…'),
                   const SizedBox(height: 8),
                   TextButton(
-                    onPressed: w.changeConnection,
-                    child: const Text('更换地址或 Token'),
+                    onPressed: () {
+                      w.changeConnection();
+                      showHostManagement(context, w);
+                    },
+                    child: const Text('主机管理'),
                   ),
                 ],
               ),
@@ -326,6 +330,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> submit() async {
+    if (widget.w.loginBusy || widget.w.hostBusy) return;
     extractLoginLink();
     await widget.w.login(server.text, password.text);
     if (mounted && widget.w.ready) password.clear();
@@ -408,7 +413,9 @@ class _LoginPageState extends State<LoginPage> {
                         width: double.infinity,
                         height: 52,
                         child: FilledButton(
-                          onPressed: widget.w.loginBusy ? null : submit,
+                          onPressed: widget.w.loginBusy || widget.w.hostBusy
+                              ? null
+                              : submit,
                           child: Text(widget.w.loginBusy ? '正在连接…' : '连接主机'),
                         ),
                       ),
@@ -416,6 +423,12 @@ class _LoginPageState extends State<LoginPage> {
                   ),
                 ),
                 const SizedBox(height: 24),
+                TextButton(
+                  onPressed: widget.w.loginBusy || widget.w.hostBusy
+                      ? null
+                      : () => showHostManagement(context, widget.w),
+                  child: const Text('主机管理'),
+                ),
                 Text(
                   '主机先运行 codex-remote.exe。口令见主机的 .runtime/access.txt。公网连接请使用 HTTPS 或加密 VPN。',
                   style: Theme.of(context).textTheme.bodySmall,
@@ -562,10 +575,7 @@ class ThreadList extends StatelessWidget {
             ),
           ),
         ),
-        const Padding(
-          padding: EdgeInsets.all(16),
-          child: Text('与 Codex 桌面共享同一个任务', style: TextStyle(fontSize: 12)),
-        ),
+        HostManagementEntry(w: w),
       ],
     ),
   );

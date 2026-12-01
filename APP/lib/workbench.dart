@@ -34,6 +34,11 @@ class Workbench extends ChangeNotifier {
   final SharedPreferences prefs;
   final ConnectionStore _connections = const ConnectionStore();
   ConnectionCredentials? _remembered;
+  List<ConnectionCredentials> hosts = [];
+  bool hostBusy = false;
+  String get hostLabel =>
+      hosts.where((host) => host.address == address).firstOrNull?.label ??
+      (address.isEmpty ? '添加主机' : address);
   bool _initialized = false, _renewing = false;
   bool restoring = false;
   String get rememberedToken =>
@@ -107,6 +112,7 @@ class Workbench extends ChangeNotifier {
     emit();
     final generation = _session;
     try {
+      hosts = await _connections.readAll();
       final saved = await _connections.read();
       if (generation != _session || _disposed) return;
       _remembered = saved;
@@ -128,6 +134,18 @@ class Workbench extends ChangeNotifier {
     String password, {
     bool automatic = false,
     String? resumeThread,
+  }) =>
+      _login(input, password, automatic: automatic, resumeThread: resumeThread);
+
+  /// 主机管理已验证的客户端直接移交给工作台，复用 Cookie，避免重复登录。
+  Future<void> _login(
+    String input,
+    String password, {
+    bool automatic = false,
+    String? resumeThread,
+    String? name,
+    String? replacingAddress,
+    RemoteApi? authenticatedClient,
   }) async {
     if (loginBusy) return;
     _initialized = true;
@@ -143,19 +161,31 @@ class Workbench extends ChangeNotifier {
       final base = connection.address;
       password = connection.token ?? password;
       api?.close();
-      final client = RemoteApi(base);
+      final client = authenticatedClient ?? RemoteApi(base);
       api = client;
       client.onUnauthorized = () {
         if (identical(api, client)) _unauthorized();
       };
       address = base.toString();
-      await client.json('/api/login', body: {'password': password});
+      if (authenticatedClient == null) {
+        await client.json('/api/login', body: {'password': password});
+      }
       if (generation != _session) return;
-      final saved = ConnectionCredentials(address, password);
+      final saved = ConnectionCredentials(
+        address,
+        password,
+        name:
+            name ??
+            hosts.where((host) => host.address == address).firstOrNull?.name ??
+            '',
+      );
       _remembered = saved;
       // 只记忆服务端已接受的凭据。输入错误的新地址或 Token 不覆盖此前成功的连接。
       try {
-        await _connections.save(saved);
+        hosts = await _connections.save(
+          saved,
+          replacingAddress: replacingAddress,
+        );
       } catch (_) {
         notice = '已连接，但无法保存登录信息，下次启动可能需要重新输入。';
       }
@@ -186,7 +216,7 @@ class Workbench extends ChangeNotifier {
             _remembered?.token == password) {
           _remembered = null;
           try {
-            await _connections.clear();
+            hosts = await _connections.remove(address, keepAddress: true);
           } catch (_) {
             /* 当前页面仍保持未登录，允许手动更新。 */
           }
@@ -271,6 +301,65 @@ class Workbench extends ChangeNotifier {
     emit();
   }
 
+  /// 管理面板先用独立客户端验证目标主机，错误地址或口令不会中断当前会话。
+  /// 验证成功后沿用正式登录流程；旧 SSE、草稿和操作台账仍按主机隔离。
+  Future<void> connectHost(
+    ConnectionCredentials host, {
+    String? replacingAddress,
+  }) async {
+    if (hostBusy || loginBusy) throw ApiException('正在连接，请稍候。');
+    hostBusy = true;
+    emit();
+    final generation = _session;
+    RemoteApi? probe;
+    try {
+      final input = connectionInput(host.address);
+      final token = input.token ?? host.token;
+      if (token.isEmpty) throw ApiException('请输入 Token（访问口令）。');
+      probe = RemoteApi(input.address);
+      await probe.json('/api/login', body: {'password': token});
+      if (_disposed || generation != _session) {
+        throw ApiException('连接状态已变化，请重试。');
+      }
+      changeConnection();
+      // 认证客户端由正式工作台接管后不再由探测 finally 关闭。
+      final authenticated = probe;
+      probe = null;
+      await _login(
+        input.address.toString(),
+        token,
+        name: host.name.trim(),
+        replacingAddress: replacingAddress,
+        authenticatedClient: authenticated,
+      );
+      if (!ready) throw ApiException(error);
+      if (notice.isNotEmpty) throw ApiException(notice);
+    } finally {
+      probe?.close();
+      hostBusy = false;
+      emit();
+    }
+  }
+
+  /// 删除当前主机仅断开该连接；其他主机仍可在管理面板中选择。
+  Future<void> deleteHost(ConnectionCredentials host) async {
+    if (hostBusy || loginBusy) throw ApiException('正在连接，请稍候。');
+    hostBusy = true;
+    emit();
+    try {
+      hosts = await _connections.remove(host.address);
+      if (_remembered?.address == host.address) _remembered = null;
+      if (address == host.address) {
+        changeConnection();
+        address = '';
+        await prefs.remove('server');
+      }
+    } finally {
+      hostBusy = false;
+      emit();
+    }
+  }
+
   Future<void> logout() async {
     final client = api;
     try {
@@ -281,6 +370,7 @@ class Workbench extends ChangeNotifier {
       return;
     }
     _remembered = null;
+    hosts = [];
     if (_disposed) return;
     if (client != null) client.onUnauthorized = null;
     _expire();

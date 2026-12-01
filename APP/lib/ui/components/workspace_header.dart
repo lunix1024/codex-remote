@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../host_management.dart';
+
 import '../../projects.dart';
 import '../../workbench.dart';
 import '../theme/remote_theme.dart';
@@ -221,6 +223,8 @@ class WorkspaceHeader extends StatelessWidget {
 
   /// 完整标题、真实状态与连接管理保留在详情面板，避免主屏堆积低频操作。
   void _showDetails(BuildContext context, String status) {
+    // 详情面板关闭后仍使用页面上下文打开管理面板，避免访问已销毁的路由。
+    final pageContext = context;
     showRemoteSheet<void>(
       context: context,
       builder: (context) => SingleChildScrollView(
@@ -243,15 +247,15 @@ class WorkspaceHeader extends StatelessWidget {
             const SizedBox(height: 20),
             ListTile(
               leading: const Icon(Icons.dns_outlined),
-              title: const Text('更换地址或 Token'),
+              title: const Text('主机管理'),
               onTap: () {
                 Navigator.pop(context);
-                w.changeConnection();
+                showHostManagement(pageContext, w);
               },
             ),
             ListTile(
               leading: const Icon(Icons.logout),
-              title: const Text('退出并清除登录信息'),
+              title: const Text('退出并清除全部登录信息'),
               onTap: () {
                 Navigator.pop(context);
                 w.logout();

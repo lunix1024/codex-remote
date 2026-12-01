@@ -1,0 +1,207 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:codex_remote/connection_store.dart';
+import 'package:codex_remote/main.dart';
+import 'package:codex_remote/ui/theme/remote_theme.dart';
+import 'package:codex_remote/workbench.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  Future<Workbench> create() async {
+    final w = Workbench(await SharedPreferences.getInstance())
+      ..address = 'http://home:3210/'
+      ..ready = true
+      ..hosts = const [
+        ConnectionCredentials('http://home:3210/', 'home-secret', name: '家里电脑'),
+        ConnectionCredentials(
+          'http://company:3210/',
+          'company-secret',
+          name: '公司电脑',
+        ),
+      ];
+    addTearDown(w.dispose);
+    return w;
+  }
+
+  Future<void> mount(
+    WidgetTester tester,
+    Workbench w, {
+    double scale = 1,
+    GlobalKey? boundary,
+  }) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: RemoteTheme.build(Brightness.light),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(scale)),
+            child: RemoteBackdrop(child: child!),
+          ),
+          home: Scaffold(
+            body: SizedBox(
+              width: 300,
+              child: ThreadList(w: w, onNew: () {}),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('侧栏替换标语，emoji 与齿轮跟随名称字号缩放且长名称保持单行', (tester) async {
+    final w = await create();
+    for (final scale in [1.0, 1.6, 2.4]) {
+      await mount(tester, w, scale: scale);
+      final text = tester.widget<Text>(find.text('家里电脑'));
+      final emoji = tester.widget<Text>(find.text('🖥️'));
+      final icon = tester.widget<Icon>(find.byIcon(Icons.settings_outlined));
+      expect(emoji.style!.fontSize, text.style!.fontSize);
+      expect(icon.size, text.style!.fontSize! * scale);
+      expect(text.maxLines, 1);
+      expect(find.text('与 Codex 桌面共享同一个任务'), findsNothing);
+      expect(tester.takeException(), isNull);
+    }
+    w.hosts = [
+      ConnectionCredentials(
+        w.address,
+        'secret',
+        name: '一个非常长的主机名称用于检查超大字号单行省略',
+      ),
+    ];
+    await mount(tester, w, scale: 2.4);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('管理列表不显示口令，编辑可提取链接，失败保留输入，删除当前主机可继续管理其他主机', (tester) async {
+    final w = await create();
+    // 删除路径使用真实安全存储，避免下一次读列表时只有内存中的假数据。
+    for (final host in w.hosts) {
+      await const ConnectionStore().save(host);
+    }
+    await mount(tester, w);
+    await tester.tap(find.byTooltip('主机管理'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前使用'), findsNothing); // 名称存在时状态与地址位于同一段副标题。
+    expect(find.textContaining('当前使用'), findsOneWidget);
+    expect(find.textContaining('home-secret'), findsNothing);
+    await tester.tap(find.byTooltip('管理 家里电脑'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    final addressField = find.byWidgetPredicate(
+      (widget) => widget is TextField && widget.decoration?.labelText == '主机地址',
+    );
+    final tokenField = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField && widget.decoration?.labelText == 'Token（访问口令）',
+    );
+    expect(tester.widget<TextField>(tokenField).obscureText, isTrue);
+    await tester.enterText(
+      addressField,
+      'http://new-host:3210/#token=new-secret',
+    );
+    expect(
+      tester.widget<TextField>(addressField).controller!.text,
+      'http://new-host:3210/',
+    );
+    expect(tester.widget<TextField>(tokenField).controller!.text, 'new-secret');
+    await tester.enterText(addressField, '错误地址');
+    await tester.tap(find.text('保存并连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('请输入完整的 HTTP 或 HTTPS 主机地址。'), findsOneWidget);
+    expect(tester.widget<TextField>(addressField).controller!.text, '错误地址');
+    expect(w.ready, isTrue);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('管理 家里电脑'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(w.ready, isFalse);
+    expect(w.hosts.single.name, '公司电脑');
+    expect(find.text('主机管理'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('大字号管理与键盘表单可滚动，并输出实际 Flutter 渲染截图', (tester) async {
+    await tester.runAsync(() async {
+      // 仅在测试渲染中加载本机字体，应用仍使用安卓系统字体与 emoji。
+      for (final entry in {
+        'Roboto': 'C:/Windows/Fonts/msyh.ttc',
+        'Segoe UI Emoji': 'C:/Windows/Fonts/seguiemj.ttf',
+        'MaterialIcons':
+            '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts/materialicons-regular.otf',
+      }.entries) {
+        final font = File(entry.value);
+        if (await font.exists()) {
+          await (FontLoader(entry.key)..addFont(
+                Future.value(ByteData.sublistView(await font.readAsBytes())),
+              ))
+              .load();
+        }
+      }
+    });
+    final boundary = GlobalKey();
+    final w = await create();
+    await mount(tester, w, scale: 1.6, boundary: boundary);
+    Future<void> capture(String name) async {
+      await tester.runAsync(() async {
+        final image =
+            await (boundary.currentContext!.findRenderObject()
+                    as RenderRepaintBoundary)
+                .toImage();
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        final file = File('build/verification/$name.png');
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(data!.buffer.asUint8List());
+        image.dispose();
+      });
+    }
+
+    await capture('host-entry-large-text');
+    await tester.tap(find.byTooltip('主机管理'));
+    await tester.pumpAndSettle();
+    await capture('host-management-large-text');
+    await tester.tap(find.widgetWithText(FilledButton, '添加主机'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('保存并连接'), findsOneWidget);
+    await capture('host-editor-large-text');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.resetViewInsets);
+    final nameField = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField && widget.decoration?.labelText == '主机名称（可选）',
+    );
+    await tester.ensureVisible(nameField);
+    await tester.tap(nameField);
+    await tester.pumpAndSettle();
+    await capture('host-editor-large-text-keyboard');
+    expect(find.text('保存并连接').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+}

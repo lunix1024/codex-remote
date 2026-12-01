@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/api.dart';
+import 'package:codex_remote/connection_store.dart';
 import 'package:codex_remote/conversation.dart';
 import 'package:codex_remote/workbench.dart';
 
@@ -323,6 +324,82 @@ void main() {
     await reopened.initialize();
     expect(reopened.ready, isFalse);
     expect(loginCount, 1);
+  });
+
+  test('主机验证失败保留当前连接、会话与草稿，也不写入错误口令', () async {
+    await w.select('thread-a');
+    w.setDraft('当前主机的草稿');
+    final previousApi = w.api;
+    rejectLogin = true;
+    await expectLater(
+      w.connectHost(ConnectionCredentials(w.address, '错误口令', name: '家里电脑')),
+      throwsA(isA<ApiException>()),
+    );
+    expect(w.ready, isTrue);
+    expect(w.api, same(previousApi));
+    expect(w.selected?['id'], 'thread-a');
+    expect(w.draft, '当前主机的草稿');
+    expect(w.hostBusy, isFalse);
+    expect((await const ConnectionStore().read())!.token, 'secret');
+    expect(writes, isEmpty);
+  });
+
+  test('保存备注复用验证 Cookie，删除当前主机后不再自动登录', () async {
+    final host = ConnectionCredentials(w.address, 'secret', name: '家里电脑');
+    await w.connectHost(host);
+    await waitFor(() => w.connected);
+    expect(loginCount, 2, reason: '一次切换只认证一次，后续请求复用验证得到的 Cookie');
+    expect(w.hosts.single.name, '家里电脑');
+    expect(w.hostLabel, '家里电脑');
+    expect(cookieSeen, isTrue);
+    await w.deleteHost(host);
+    expect(w.ready, isFalse);
+    expect(w.hosts, isEmpty);
+    expect(w.address, isEmpty);
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.initialize();
+    expect(reopened.ready, isFalse);
+    expect(reopened.hosts, isEmpty);
+    expect(loginCount, 2);
+  });
+
+  test('多主机切换与重启保留列表，草稿按主机隔离', () async {
+    // 同一个测试服务的两种回环地址模拟两台主机，不访问真实个人服务。
+    final first = ConnectionCredentials(w.address, 'secret', name: '家里电脑');
+    final second = ConnectionCredentials(
+      'http://localhost:${server.port}/',
+      'company-secret',
+      name: '公司电脑',
+    );
+    await w.connectHost(first);
+    await w.select('thread-a');
+    w.setDraft('家里的草稿');
+    await w.connectHost(second);
+    await w.select('thread-a');
+    expect(w.draft, isEmpty);
+    w.setDraft('公司的草稿');
+    expect(w.hosts, hasLength(2));
+    expect(w.hostLabel, '公司电脑');
+    await w.connectHost(first);
+    await w.select('thread-a');
+    expect(w.draft, '家里的草稿');
+    final reopened = Workbench(prefs);
+    addTearDown(reopened.dispose);
+    await reopened.initialize();
+    expect(reopened.ready, isTrue);
+    expect(reopened.hosts, hasLength(2));
+    expect(reopened.hostLabel, '家里电脑');
+    expect(
+      prefs.getKeys().any(
+        (key) => prefs.get(key).toString().contains('company-secret'),
+      ),
+      isFalse,
+    );
+    await w.deleteHost(second);
+    expect(w.ready, isTrue);
+    expect(w.hosts.single.name, '家里电脑');
+    expect(writes, isEmpty);
   });
   test('未知结果保留草稿和编号，连续点击不会重发；查询确认后清除', () async {
     await w.select('thread-a');
