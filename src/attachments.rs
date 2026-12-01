@@ -148,6 +148,24 @@ fn check_epoch(rpc: &Rpc, epoch: u64) -> Result<()> {
 /// 再查询上游 metadata；读取期间文件仍可能变化，因此 encoded/decoded 大小都需检查。
 /// 此路径不创建或恢复会话，也不会发出模型请求。
 pub async fn read(rpc: &Rpc, requested_path: &str) -> Result<Attachment> {
+    let bytes = read_bytes(rpc, requested_path).await?;
+    let content_type = preview_type(&bytes)?;
+    Ok(Attachment {
+        bytes,
+        content_type,
+    })
+}
+
+/// 下载复用相同路径校验、文件限额与桌面读取，只取消预览格式限制。
+/// HTTP 层必须附加 attachment 响应头，二进制正文不能作为主动网页内容返回。
+pub async fn download(rpc: &Rpc, requested_path: &str) -> Result<Attachment> {
+    Ok(Attachment {
+        bytes: read_bytes(rpc, requested_path).await?,
+        content_type: "application/octet-stream",
+    })
+}
+
+async fn read_bytes(rpc: &Rpc, requested_path: &str) -> Result<Vec<u8>> {
     validate_path(requested_path)?;
     let epoch = rpc.epoch();
     check_epoch(rpc, epoch)?;
@@ -182,13 +200,7 @@ pub async fn read(rpc: &Rpc, requested_path: &str) -> Result<Attachment> {
         .await
         .map_err(rpc_error)?;
     check_epoch(rpc, epoch)?;
-    let bytes = decode_contents(&response)?;
-    // 只返回可安全预览的内容；不提供绕过类型检查的二进制下载分支。
-    let content_type = preview_type(&bytes)?;
-    Ok(Attachment {
-        bytes,
-        content_type,
-    })
+    decode_contents(&response)
 }
 
 fn decode_contents(response: &Value) -> Result<Vec<u8>> {

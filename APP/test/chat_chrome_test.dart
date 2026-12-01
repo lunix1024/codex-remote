@@ -1,0 +1,395 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:codex_remote/main.dart';
+import 'package:codex_remote/workbench.dart';
+
+/// 使用实际工作台与页面验证覆盖式布局，避免只检查控件颜色而遗漏交互回归。
+void main() {
+  Future<Workbench> mount(
+    WidgetTester tester, {
+    Workbench Function(SharedPreferences)? create,
+  }) async {
+    SharedPreferences.setMockInitialValues({});
+    final w = (create ?? Workbench.new)(await SharedPreferences.getInstance())
+      ..ready = true
+      ..streamConnected = true
+      ..status = {'connected': true}
+      ..sessionOptions = {
+        'models': [
+          {
+            'id': 'provider/long-model-id',
+            'name': '常用模型',
+            'efforts': [
+              {'reasoningEffort': 'high'},
+            ],
+          },
+        ],
+      }
+      ..selected = {
+        'id': 'chat',
+        'title': '一个很长的中文会话标题用于检查窄屏布局',
+        'managed': true,
+        'controlTarget': 'shared',
+        'capabilities': {'send': true, 'interrupt': true},
+        'settings': {
+          'model': 'provider/long-model-id',
+          'effort': 'high',
+          'approvalsReviewer': 'user',
+        },
+      }
+      ..turns = [
+        for (var i = 0; i < 24; i++)
+          {
+            'id': 'turn-$i',
+            'items': [
+              {
+                'id': 'reply-$i',
+                'type': 'agentMessage',
+                'text': '第 $i 段回复。\n\n这里是可阅读的历史内容，用于验证滚动锚点。',
+              },
+            ],
+          },
+      ];
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(RemoteApp(workbench: w));
+    await tester.pumpAndSettle();
+    return w;
+  }
+
+  testWidgets('顶栏展示目录名称，新建直接可达且取消不修改会话', (tester) async {
+    final w = await mount(tester);
+    // 模型设置只保留底部摘要入口，顶部空出的宽度交给标题与刷新按钮。
+    expect(find.text('常用模型'), findsNothing);
+    expect(find.textContaining('常用模型 · 高 · 请求批准'), findsOneWidget);
+    expect(find.byTooltip('刷新会话'), findsOneWidget);
+    expect(find.textContaining('provider/long-model-id'), findsNothing);
+    await tester.tap(find.byTooltip('新建会话'));
+    await tester.pumpAndSettle();
+    expect(find.text('开始新会话'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(w.selected?['id'], 'chat');
+    expect(w.selected?['settings']['model'], 'provider/long-model-id');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('消息视口位于浮动顶栏下层，上翻后新回复不抢走阅读位置', (tester) async {
+    final w = await mount(tester);
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    expect(tester.getTopLeft(timeline).dy, 0);
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(of: timeline, matching: find.byType(Scrollable)).first,
+    );
+    expect(scrollable.position.extentAfter, lessThan(1));
+    await tester.drag(timeline, const Offset(0, 550));
+    await tester.pumpAndSettle();
+    final before = scrollable.position.pixels;
+    w.turns = [
+      ...w.turns,
+      {
+        'id': 'new',
+        'items': [
+          {
+            'id': 'new-text',
+            'type': 'agentMessage',
+            'text': '新收到的流式回复，不应该抢走历史阅读位置。',
+          },
+        ],
+      },
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(scrollable.position.pixels, closeTo(before, 1));
+    expect(find.byTooltip('回到最新消息'), findsOneWidget);
+    // 减少动画模式也必须能回到底部，不能向 animateTo 传入零时长。
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('回到最新消息'));
+    await tester.pumpAndSettle();
+    expect(scrollable.position.extentAfter, lessThan(1));
+    expect(find.byTooltip('回到最新消息'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('手指小步拖动可以离开底部，不被布局同步拉回', (tester) async {
+    await mount(tester);
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(of: timeline, matching: find.byType(Scrollable))
+              .first,
+        )
+        .position;
+    final before = position.pixels;
+    // 模拟真实手指逐帧移动，避免一次大位移直接跨过 120dp 阈值而漏掉抢滚动问题。
+    final gesture = await tester.startGesture(tester.getCenter(timeline));
+    for (var i = 0; i < 35; i++) {
+      await gesture.moveBy(const Offset(0, 8));
+      await tester.pump(const Duration(milliseconds: 32));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(position.pixels, lessThan(before - 200));
+    expect(find.byTooltip('回到最新消息'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('慢拖过程中收到更新不抢手势，历史可连续向两个方向滚动', (tester) async {
+    final w = await mount(tester);
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(of: timeline, matching: find.byType(Scrollable))
+              .first,
+        )
+        .position;
+    final before = position.pixels;
+    final gesture = await tester.startGesture(tester.getCenter(timeline));
+    for (var i = 0; i < 35; i++) {
+      await gesture.moveBy(const Offset(0, 8));
+      // SSE 状态或流式正文会引发重建；每次手指移动之间都覆盖一次通知。
+      w.emit();
+      await tester.pump(const Duration(milliseconds: 32));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(position.pixels, lessThan(before - 200));
+    final readingOlder = position.pixels;
+    final reverseGesture = await tester.startGesture(
+      tester.getCenter(timeline),
+    );
+    for (var i = 0; i < 20; i++) {
+      await reverseGesture.moveBy(const Offset(0, -8));
+      w.emit();
+      await tester.pump(const Duration(milliseconds: 32));
+    }
+    await reverseGesture.up();
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(readingOlder + 100));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('执行中不支持追加时不作错误承诺，短屏键盘下停止仍可达', (tester) async {
+    final w = await mount(tester);
+    w.selected = {...w.selected!, 'activeTurnId': 'active'};
+    w.setDraft('保留的草稿');
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(find.text('正在执行 · 请等待任务完成'), findsOneWidget);
+    expect(find.text('正在执行 · 可以继续追加指令'), findsNothing);
+    expect(w.canSend, isFalse);
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('停止任务').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    expect(w.draft, '保留的草稿');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('顶部刷新仅读取会话，加载时禁用重复点击，底部设置入口保留', (tester) async {
+    final w = await mount(
+      tester,
+      create: _RefreshingWorkbench.new,
+    ) as _RefreshingWorkbench;
+    w.setDraft('刷新时保留的草稿');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('刷新会话'));
+    await tester.pump();
+    expect(w.readCalls, 1);
+    expect(w.loadingDetail, isTrue);
+    await tester.tap(find.byTooltip('刷新会话'));
+    await tester.pump();
+    expect(w.readCalls, 1);
+    w.finishRefresh.complete();
+    await tester.pumpAndSettle();
+    expect(w.draft, '刷新时保留的草稿');
+    expect(w.selected?['settings']['model'], 'provider/long-model-id');
+    await tester.tap(find.byIcon(Icons.tune));
+    await tester.pumpAndSettle();
+    expect(find.text('会话设置'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('全宽键盘逐帧顶起消息时仍跟随末条，阅读历史时保持原位', (tester) async {
+    final w = await mount(tester);
+    w.setDraft('键盘检查草稿');
+    await tester.pumpAndSettle();
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(of: timeline, matching: find.byType(Scrollable))
+              .first,
+        )
+        .position;
+    // 键盘动画主要改变 Scaffold 的内部约束，不应依赖外部工作台发出通知。
+    await tester.showKeyboard(find.byType(TextField).last);
+    addTearDown(tester.view.resetViewInsets);
+    for (final inset in [80.0, 160.0, 240.0, 320.0]) {
+      tester.view.viewInsets = FakeViewPadding(bottom: inset);
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    await tester.pumpAndSettle();
+    expect(position.extentAfter, lessThan(1));
+    expect(find.byTooltip('回到最新消息'), findsNothing);
+    await tester.drag(timeline, const Offset(0, 500));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<EditableText>(find.byType(EditableText).last)
+          .focusNode
+          .hasFocus,
+      isFalse,
+    );
+    expect(w.draft, '键盘检查草稿');
+    final before = position.pixels;
+    tester.view.viewInsets = const FakeViewPadding(bottom: 220);
+    await tester.pumpAndSettle();
+    expect(position.pixels, closeTo(before, 1));
+    expect(find.byTooltip('回到最新消息'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('当前会话插入更早消息后保持原消息的阅读锚点', (tester) async {
+    final w = await mount(
+      tester,
+      create: _DelayedHistoryWorkbench.new,
+    ) as _DelayedHistoryWorkbench;
+    w.turnCursor = 'older';
+    w.olderTurns = [
+      for (var i = 0; i < 4; i++)
+        {
+          'id': 'older-$i',
+          'items': [
+            {
+              'id': 'older-reply-$i',
+              'type': 'agentMessage',
+              'text': '更早的测试消息 $i',
+            },
+          ],
+        },
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(of: timeline, matching: find.byType(Scrollable))
+              .first,
+        )
+        .position;
+    await tester.drag(timeline, const Offset(0, 300));
+    await tester.pumpAndSettle();
+    position.jumpTo(0);
+    await tester.pumpAndSettle();
+    final anchor = find.byKey(const ValueKey('chat_reply-0'));
+    final beforeY = tester.getTopLeft(anchor).dy;
+    await tester.tap(find.text('加载更早的消息'));
+    await tester.pump();
+    w.finishHistory.complete();
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(0));
+    expect(tester.getTopLeft(anchor).dy, closeTo(beforeY, 1));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('旧会话分页完成后不能改变新会话的历史阅读位置', (tester) async {
+    final w = await mount(
+      tester,
+      create: _DelayedHistoryWorkbench.new,
+    ) as _DelayedHistoryWorkbench;
+    w.turnCursor = 'older';
+    w.emit();
+    await tester.pumpAndSettle();
+    final timeline = find.byKey(const ValueKey('chat-timeline'));
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(of: timeline, matching: find.byType(Scrollable))
+              .first,
+        )
+        .position;
+    // 先通过真实手势退出自动跟随，再定位分页入口。
+    await tester.drag(timeline, const Offset(0, 300));
+    await tester.pumpAndSettle();
+    position.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('加载更早的消息'));
+    await tester.pump();
+    expect(w.loadingOlder, isTrue);
+    // 模拟用户在请求等待期间切到另一个会话，然后上翻阅读。
+    w.selected = {...w.selected!, 'id': 'another-chat'};
+    w.turnCursor = null;
+    w.emit();
+    await tester.pumpAndSettle();
+    await tester.drag(timeline, const Offset(0, 500));
+    await tester.pumpAndSettle();
+    final before = position.pixels;
+    expect(before, greaterThan(0));
+    w.finishHistory.complete();
+    await tester.pumpAndSettle();
+    expect(position.pixels, closeTo(before, 1));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+}
+
+/// 只延迟分页结束时机，复现切换会话时旧界面回调晚到的场景，不发真实请求。
+class _DelayedHistoryWorkbench extends Workbench {
+  _DelayedHistoryWorkbench(super.prefs);
+  final finishHistory = Completer<void>();
+  List<Map<String, dynamic>> olderTurns = [];
+
+  @override
+  Future<void> older() async {
+    final id = selected?['id'];
+    loadingOlder = true;
+    emit();
+    await finishHistory.future;
+    if (id == selected?['id'] && olderTurns.isNotEmpty) {
+      turns = [...olderTurns, ...turns];
+      turnCursor = null;
+    }
+    loadingOlder = false;
+    emit();
+  }
+}
+
+/// 顶部刷新沿用真实工作台状态字段，用延迟回执检查重复点击与草稿隔离。
+class _RefreshingWorkbench extends Workbench {
+  _RefreshingWorkbench(super.prefs);
+  final finishRefresh = Completer<void>();
+  int readCalls = 0;
+
+  @override
+  Future<void> refreshDetail() async {
+    readCalls++;
+    loadingDetail = true;
+    emit();
+    await finishRefresh.future;
+    loadingDetail = false;
+    emit();
+  }
+}

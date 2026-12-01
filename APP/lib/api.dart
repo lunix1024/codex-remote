@@ -167,11 +167,16 @@ class RemoteApi {
     }
   }
 
-  Future<FilePayload> file(String path, {bool preview = false}) async {
+  Future<FilePayload> file(
+    String path, {
+    bool preview = false,
+    bool download = false,
+  }) async {
+    if (preview && download) throw ArgumentError('下载不能使用压缩预览');
     return (() async {
       final response = await _open(
         _http,
-        '/api/files?${Uri(queryParameters: {'path': path, if (preview) 'preview': 'image'}).query}',
+        '/api/files?${Uri(queryParameters: {'path': path, if (preview) 'preview': 'image', if (download) 'download': '1'}).query}',
       );
       final bytes = await response.fold<List<int>>(
         [],

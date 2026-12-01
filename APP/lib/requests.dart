@@ -2,6 +2,59 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'workbench.dart';
+import 'ui/theme/remote_theme.dart';
+
+/// 聊天中保留简短提示，完整表单放到独立面板，避免审批挤压消息与输入区。
+/// 面板持续监听工作台：桌面处理或切换会话后，旧请求不会继续显示可提交表单。
+class RequestLauncher extends StatelessWidget {
+  const RequestLauncher({super.key, required this.w, required this.request});
+  final Workbench w;
+  final Json request;
+
+  @override
+  Widget build(BuildContext context) {
+    final question = request['method'] == 'item/tool/requestUserInput';
+    return Card(
+      child: ListTile(
+        leading: Icon(
+          question ? Icons.chat_outlined : Icons.shield_outlined,
+          color: Theme.of(context).colorScheme.primary,
+        ),
+        title: Text(question ? '需要你的回答' : '等待你的审批'),
+        subtitle: const Text('点击查看详情并处理'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => showRemoteSheet<void>(
+          context: context,
+          builder: (context) => ListenableBuilder(
+            listenable: w,
+            builder: (context, _) {
+              final current = w.requests.where(
+                (r) =>
+                    r['id'] == request['id'] &&
+                    r['threadId'] == request['threadId'] &&
+                    r['status'] != 'resolved',
+              );
+              if (current.isEmpty || w.selected?['id'] != request['threadId']) {
+                return const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text('此请求已处理或会话已切换，请返回查看最新状态。'),
+                );
+              }
+              return SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                child: RequestCard(
+                  key: ValueKey(request['id']),
+                  w: w,
+                  request: current.first,
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// 审批只展示后端支持的决定；会话级授权和未知请求均不擅自扩展为允许按钮。
 class RequestCard extends StatefulWidget {

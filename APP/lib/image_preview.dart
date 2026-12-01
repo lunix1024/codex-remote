@@ -2,10 +2,12 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 
 import 'api.dart';
 import 'attachments.dart';
+import 'attachment_download.dart';
 import 'workbench.dart';
 
 const imagePreviewThreshold = 500 * 1024;
@@ -74,6 +76,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
   Future<FilePayload>? _future;
   FilePayload? _preview, _original;
   bool _showOriginal = false;
+  bool _downloading = false;
   @override
   void initState() {
     super.initState();
@@ -153,15 +156,72 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
     });
   }
 
+  /// 下载始终重新读取主机原文件；PDF 等不支持预览时，下载按钮依然可用。
+  /// 保存选择器的取消是正常退出，不重发请求，也不伪报“下载成功”。
+  Future<void> _download() async {
+    if (_downloading) return;
+    setState(() => _downloading = true);
+    try {
+      final source = widget.source;
+      FilePayload original;
+      if (source.kind == AttachmentKind.local) {
+        final api = widget.w.api;
+        if (api == null) throw ApiException('主机连接不可用，请重新连接后下载。');
+        original = await api.file(source.path!, download: true);
+      } else {
+        original = await _loadOriginal();
+      }
+      if (!mounted) return;
+      final saved = await AttachmentDownload.save(source, original);
+      if (!mounted || !saved) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已保存到所选位置')));
+    } catch (error) {
+      if (!mounted) return;
+      final message =
+          error is ApiException &&
+              error.status == 400 &&
+              error.message.contains('仅支持预览')
+          ? '主机版本不支持下载，请更新主机程序后重试。'
+          : error is PlatformException
+          ? '下载失败：${error.message ?? '无法保存，请重试。'}'
+          : error is MissingPluginException
+          ? '当前平台暂不支持保存附件。'
+          : '下载失败：$error';
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Dialog.fullscreen(
     child: Scaffold(
       appBar: AppBar(
         title: Text(
-          widget.source.name,
+          // Markdown 展示标签可能仍带 URL 编码；主机附件用已解析路径的真实文件名。
+          widget.source.kind == AttachmentKind.local
+              ? attachmentName(widget.source.path!)
+              : widget.source.name,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
+        actions: [
+          if (widget.source.kind != AttachmentKind.unavailable)
+            TextButton.icon(
+              onPressed: _downloading ? null : _download,
+              icon: _downloading
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.download_outlined),
+              label: Text(_downloading ? '正在下载…' : '下载'),
+            ),
+          const SizedBox(width: 8),
+        ],
       ),
       body: widget.source.kind == AttachmentKind.unavailable
           ? Center(

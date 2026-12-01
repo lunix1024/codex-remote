@@ -7,3 +7,7 @@ target/
 /*.exe
 web/node_modules/
 web/tsconfig.tsbuildinfo
+
+# 本机模拟器验收夹具、截屏、下载副本与构建日志只保留在本地。
+verification/android-emulator/
+verification/*.log

@@ -1,8 +1,8 @@
 //! 使用独立本机 WebSocket 模拟 app-server，穿过真实 HTTP、SSE、鉴权、台账与 Bridge。
 //! 所有项目、会话和审批都是内存 fixture；不启动桌面、不读取用户运行目录、不请求模型。
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::{SinkExt, StreamExt};
 use codex_remote::{desktop::AttachedConnection, server};
+use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use std::{
@@ -261,18 +261,45 @@ async fn attachments_require_auth_and_read_only_safe_preview_through_rpc() {
         .as_str()
         .unwrap()
         .contains("主机"));
-    // 旧下载 URL 必须在读取前失败；不能把不支持预览的二进制作为下载正文返回。
+    // 显式下载可读取非预览格式，但必须保持原始字节、鉴权与强制附件响应头。
+    for (path, expected) in [
+        (&binary_path, binary.as_slice()),
+        (&text_path, text.as_bytes()),
+    ] {
+        let url = format!("{}&download=1", app.attachment_url(path));
+        assert_eq!(app.get(&url, "").await.status(), StatusCode::UNAUTHORIZED);
+        let cross_origin = app
+            .client
+            .get(format!("{}{url}", app.base))
+            .header("Cookie", &cookie)
+            .header("Origin", "http://untrusted.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        let response = app.get(&url, &cookie).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let disposition = response.headers()["content-disposition"].to_str().unwrap();
+        assert!(disposition.starts_with("attachment;"));
+        if path == &text_path {
+            assert!(disposition.contains("%E4%B8%AD%E6%96%87%20%E7%A9%BA%E6%A0%BC.svg"));
+        }
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    }
+    // 错误参数与下载/预览混用必须在读取前被拒绝。
     let reads = app.backend.count("fs/readFile");
-    for value in ["1", "0", ""] {
-        let old_url = format!("{}&download={value}", app.attachment_url(&binary_path));
-        let response = app.get(&old_url, &cookie).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(response.headers().get("content-disposition").is_none());
-        assert_eq!(response.headers()["content-type"], "application/json");
-        assert!(response.json::<Value>().await.unwrap()["error"]
-            .as_str()
-            .unwrap()
-            .contains("仅支持预览"));
+    for suffix in ["download=0", "download=", "download=1&preview=image"] {
+        let url = format!("{}&{suffix}", app.attachment_url(&binary_path));
+        assert_eq!(
+            app.get(&url, &cookie).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
     assert_eq!(app.backend.count("fs/readFile"), reads);
 
@@ -284,6 +311,14 @@ async fn attachments_require_auth_and_read_only_safe_preview_through_rpc() {
             .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    let downloaded = app
+        .get(
+            &format!("{}&download=1", app.attachment_url(&text_path)),
+            &cookie,
+        )
+        .await;
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_eq!(downloaded.bytes().await.unwrap().as_ref(), text.as_slice());
     // 附件路由没有暗中建立聊天或触发任何一轮模型任务。
     assert_eq!(app.backend.count("thread/start"), 0);
     assert_eq!(app.backend.count("turn/start"), 0);

@@ -284,12 +284,18 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
     }
     if path == "/api/files" && method == "GET" {
         // 复用上面的来源与 Cookie 检查；不允许静态文件路由绕过鉴权访问主机目录。
-        // 明确拒绝旧下载参数，避免旧页面或手工构造的 URL 绕过预览类型和文本限额。
-        if query.get("download").is_some() {
-            return Err(AppError::new(400, "附件仅支持预览，不提供下载。"));
-        }
+        // 只有显式 download=1 才返回原始文件，禁止与压缩预览混用。
+        let download = match query.get("download") {
+            None => false,
+            Some(value) if value == "1" && query.get("preview").is_none() => true,
+            _ => return Err(AppError::new(400, "下载参数无效，不能同时请求预览。")),
+        };
         let requested_path = field(&query, "path")?;
-        let mut attachment = state.bridge.attachment(&requested_path).await?;
+        let mut attachment = if download {
+            state.bridge.attachment_download(&requested_path).await?
+        } else {
+            state.bridge.attachment(&requested_path).await?
+        };
         let mut preview_headers = None;
         if query["preview"] == "image" {
             let preview = crate::image_preview::prepare(attachment).await?;
@@ -305,6 +311,23 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             "content-type",
             HeaderValue::from_static(attachment.content_type),
         );
+        if download {
+            // 文件名按 UTF-8 百分号编码，中文和引号均不能注入 HTTP 响应头。
+            let name = requested_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("attachment");
+            let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20");
+            response.headers_mut().insert(
+                "content-disposition",
+                HeaderValue::from_str(&format!(
+                    "attachment; filename=\"attachment\"; filename*=UTF-8''{encoded}"
+                ))
+                .map_err(|_| AppError::new(400, "附件文件名无效。"))?,
+            );
+        }
         if let Some((original_bytes, compressed)) = preview_headers {
             response.headers_mut().insert(
                 "x-image-original-bytes",

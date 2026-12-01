@@ -139,13 +139,24 @@ impl Bridge {
     }
     /// 限制整文件 base64 读取的并发内存开销；不把任意 RPC 方法暴露给 HTTP 层。
     pub async fn attachment(&self, path: &str) -> Result<Attachment> {
+        self.read_attachment(path, false).await
+    }
+    /// 下载与预览共用并发限制，不能同时发起无限量的整文件 base64 读取。
+    pub async fn attachment_download(&self, path: &str) -> Result<Attachment> {
+        self.read_attachment(path, true).await
+    }
+    async fn read_attachment(&self, path: &str, download: bool) -> Result<Attachment> {
         self.require_connected()?;
         let _permit = self
             .attachment_reads
             .acquire()
             .await
             .map_err(|_| AppError::new(503, "附件读取服务已停止。"))?;
-        attachments::read(&self.rpc, path).await
+        if download {
+            attachments::download(&self.rpc, path).await
+        } else {
+            attachments::read(&self.rpc, path).await
+        }
     }
     async fn reset(&self, epoch: u64) {
         let mut state = self.state.lock().await;

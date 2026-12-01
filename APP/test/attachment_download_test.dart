@@ -1,0 +1,188 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:codex_remote/api.dart';
+import 'package:codex_remote/attachment_download.dart';
+import 'package:codex_remote/attachments.dart';
+import 'package:codex_remote/image_preview.dart';
+import 'package:codex_remote/workbench.dart';
+
+/// 用真实 HTTP 与原生保存通道替身验证“预览失败仍能下载”、原字节和用户取消行为。
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+  late HttpServer server;
+  late Workbench w;
+  final saves = <Map<Object?, Object?>>[];
+  late Completer<bool> saveReply;
+  var downloads = 0;
+  var cookieSeen = false;
+  var failDownload = false;
+  var failSave = false;
+  final original = Uint8List.fromList(
+    utf8.encode('%PDF-1.7\n原始文件内容\u0000\u00ff'),
+  );
+  const source = AttachmentSource(
+    AttachmentKind.local,
+    '需求文档',
+    path: r'D:\repo\中文 需求.pdf',
+  );
+
+  setUp(() async {
+    downloads = 0;
+    cookieSeen = false;
+    failDownload = false;
+    failSave = false;
+    saves.clear();
+    saveReply = Completer<bool>();
+    SharedPreferences.setMockInitialValues({});
+    w = Workbench(await SharedPreferences.getInstance());
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      await request.drain<void>();
+      if (request.uri.path == '/api/login') {
+        request.response.cookies.add(Cookie('session', 'download-fixture'));
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{}');
+      } else if (request.uri.queryParameters['download'] == '1') {
+        downloads++;
+        cookieSeen = request.cookies.any((c) => c.value == 'download-fixture');
+        expect(request.uri.queryParameters['preview'], isNull);
+        expect(request.uri.queryParameters['path'], source.path);
+        if (failDownload) {
+          request.response.statusCode = 404;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode({'error': '文件不存在'}));
+        } else {
+          request.response.headers.contentType = ContentType.binary;
+          request.response.add(original);
+        }
+      } else {
+        request.response.statusCode = 415;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode({'error': 'PDF 暂不支持预览'}));
+      }
+      await request.response.close();
+    });
+    w.api = RemoteApi(Uri.parse('http://127.0.0.1:${server.port}/'));
+    await w.api!.json('/api/login', body: {'password': 'fixture'});
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(AttachmentDownload.channel, (call) async {
+          expect(call.method, 'save');
+          saves.add(Map<Object?, Object?>.from(call.arguments as Map));
+          if (failSave) {
+            throw PlatformException(code: 'SAVE_FAILED', message: '文件保存失败');
+          }
+          return saveReply.future;
+        });
+  });
+  tearDown(() async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(AttachmentDownload.channel, null);
+    w.dispose();
+    await server.close(force: true);
+  });
+
+  Future<void> until(WidgetTester tester, bool Function() done) async {
+    for (var i = 0; i < 40 && !done(); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(done(), isTrue);
+  }
+
+  Future<void> open(WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AttachmentPreview(w: w, source: source),
+      ),
+    );
+    await until(
+      tester,
+      () => find.textContaining('无法预览').evaluate().isNotEmpty,
+    );
+    expect(find.text('下载'), findsOneWidget);
+    expect(find.text('中文 需求.pdf'), findsOneWidget);
+  }
+
+  testWidgets('不支持预览的 PDF 可下载原始字节，取消不报错且可重试', (tester) async {
+    await open(tester);
+    await tester.tap(find.text('下载'));
+    await until(tester, () => saves.isNotEmpty);
+    expect(downloads, 1);
+    expect(cookieSeen, isTrue);
+    expect(saves.single['name'], '中文 需求.pdf');
+    expect(saves.single['mime'], 'application/pdf');
+    expect(saves.single['bytes'], orderedEquals(original));
+    await tester.tap(find.text('正在下载…'));
+    await tester.pump();
+    expect(downloads, 1);
+    saveReply.complete(false);
+    await until(tester, () => find.text('下载').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(find.text('已保存到所选位置'), findsNothing);
+    expect(find.textContaining('下载失败'), findsNothing);
+    saveReply = Completer<bool>();
+    await tester.tap(find.text('下载'));
+    await until(tester, () => saves.length == 2);
+    saveReply.complete(true);
+    await until(tester, () => find.text('已保存到所选位置').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(downloads, 2);
+    expect(find.text('已保存到所选位置'), findsOneWidget);
+    w.api!.close();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('网络失败不打开保存器，保存失败给出可读提示并恢复按钮', (tester) async {
+    await open(tester);
+    failDownload = true;
+    await tester.tap(find.text('下载'));
+    await until(
+      tester,
+      () => find.textContaining('下载失败').evaluate().isNotEmpty,
+    );
+    expect(saves, isEmpty);
+    expect(find.text('下载'), findsOneWidget);
+    // 清理上一条提示，再验证原生保存失败不会泄漏平台异常的内部编号。
+    ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
+        .removeCurrentSnackBar();
+    failDownload = false;
+    failSave = true;
+    await tester.tap(find.text('下载'));
+    await until(tester, () => find.text('下载失败：文件保存失败').evaluate().isNotEmpty);
+    expect(find.textContaining('PlatformException'), findsNothing);
+    expect(find.text('下载'), findsOneWidget);
+    w.api!.close();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('文件名保留真实扩展名，内联图片补后缀，拒绝把压缩图保存为原件', () async {
+    expect(
+      AttachmentDownload.fileName(source, 'application/octet-stream'),
+      '中文 需求.pdf',
+    );
+    const inline = AttachmentSource(AttachmentKind.data, '../图片', image: true);
+    expect(AttachmentDownload.fileName(inline, 'image/png'), '.._图片.png');
+    await expectLater(
+      AttachmentDownload.save(
+        source,
+        FilePayload(
+          bytes: original,
+          mime: 'image/jpeg',
+          originalSize: original.length,
+          compressed: true,
+        ),
+      ),
+      throwsFormatException,
+    );
+    expect(saves, isEmpty);
+  });
+}

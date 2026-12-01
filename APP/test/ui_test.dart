@@ -140,6 +140,35 @@ void main() {
     expect(find.text('Codex'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await capture('conversation');
+    // 同一真实控件树验证深色、宽屏与抽屉；亮度变化不替换业务状态。
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await capture('conversation-dark');
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.menu));
+    await tester.pumpAndSettle();
+    await capture('thread-drawer');
+    Navigator.of(tester.element(find.text('会话'))).pop();
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(1100, 800);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await capture('workspace-wide');
+    // 大字号会隐藏顶栏的次级模型胶囊，验证核心操作仍然完整布局。
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await capture('conversation-large-text');
+    tester.platformDispatcher.clearTextScaleFactorTestValue();
+
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+
     w.turns = [
       ...w.turns,
       {
@@ -196,6 +225,16 @@ void main() {
     w.emit();
     await tester.pumpAndSettle();
     expect(find.text('需要你的回答'), findsOneWidget);
+    // 打开新审批面板验证实际表单；关闭面板不产生审批或取消请求。
+    await tester.tap(find.text('需要你的回答'));
+    await tester.pumpAndSettle();
+    expect(find.text('使用哪种方案？'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await capture('approval-sheet');
+    Navigator.of(tester.element(find.text('使用哪种方案？'))).pop();
+    await tester.pumpAndSettle();
+    expect(w.requests, hasLength(1));
+
     expect(tester.takeException(), isNull);
     // 再覆盖小屏安卓手机：键盘占用一半屏幕时，审批区和输入框仍不能溢出。
     tester.view.physicalSize = const Size(360, 640);

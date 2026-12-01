@@ -80,7 +80,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('first-model · 高 · 请求批准'), findsOneWidget);
+    expect(find.textContaining('常用模型 · 高 · 请求批准'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.tune));
     await tester.pumpAndSettle();
     expect(find.text('会话设置'), findsOneWidget);

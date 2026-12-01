@@ -2,6 +2,18 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'workbench.dart';
+import 'ui/theme/remote_theme.dart';
+
+/// 显示名只用于界面；保存、创建和请求始终使用主机返回的原始模型编号。
+/// 目录尚未加载或模型已下架时保留编号，避免用臆测的名称替换真实设置。
+String modelDisplayName(Workbench w) {
+  final id = object(w.selected?['settings'])['model']?.toString();
+  if (id == null || id.isEmpty) return '模型设置';
+  final model = objects(w.sessionOptions['models'])
+      .where((model) => model['id'] == id)
+      .firstOrNull;
+  return model?['name']?.toString() ?? id;
+}
 
 /// 标签只负责翻译，协议值始终使用主机返回的原值，避免模型和强度被显示名替换。
 String effortLabel(String value) =>
@@ -160,10 +172,10 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
   };
   var saving = false;
   var saveError = '';
-  await showDialog<void>(
+  await showRemoteSheet<void>(
     context: context,
     builder: (context) => StatefulBuilder(
-      builder: (context, update) => AlertDialog(
+      builder: (context, update) => RemoteFormSheet(
         title: const Text('会话设置'),
         content: SingleChildScrollView(
           child: SizedBox(

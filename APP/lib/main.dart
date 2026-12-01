@@ -8,6 +8,8 @@ import 'workbench.dart';
 import 'session_settings.dart';
 import 'conversation.dart';
 import 'projects.dart';
+import 'ui/theme/remote_theme.dart';
+import 'ui/components/workspace_header.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -20,24 +22,13 @@ Future<void> main() async {
 class RemoteApp extends StatelessWidget {
   const RemoteApp({super.key, required this.workbench});
   final Workbench workbench;
-  ThemeData _theme(Brightness brightness) => ThemeData(
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: const Color(0xff24644b),
-      brightness: brightness,
-    ),
-    useMaterial3: true,
-    inputDecorationTheme: const InputDecorationTheme(
-      border: OutlineInputBorder(),
-      alignLabelWithHint: true,
-    ),
-    appBarTheme: const AppBarTheme(centerTitle: false),
-  );
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Codex Remote',
     debugShowCheckedModeBanner: false,
-    theme: _theme(Brightness.light),
-    darkTheme: _theme(Brightness.dark),
+    theme: RemoteTheme.build(Brightness.light),
+    darkTheme: RemoteTheme.build(Brightness.dark),
+    builder: (context, child) => RemoteBackdrop(child: child!),
     home: Workspace(workbench: workbench),
   );
 }
@@ -80,10 +71,10 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     if (!mounted) return;
     var project = w.projectId;
     var settings = {...w.newSettings};
-    final chosen = await showDialog<({String project, Json settings})>(
+    final chosen = await showRemoteSheet<({String project, Json settings})>(
       context: context,
       builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
+        builder: (context, update) => RemoteFormSheet(
           title: const Text('开始新会话'),
           content: SingleChildScrollView(
             child: SizedBox(
@@ -201,88 +192,17 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 ),
               ),
             )
-          : Conversation(w: w);
+          : Conversation(
+              w: w,
+              topInset:
+                  (w.notice.isNotEmpty ||
+                      !w.connected ||
+                      w.operations.isNotEmpty
+                  ? 0
+                  : RemoteTheme.headerHeight(context)),
+            );
       return Scaffold(
-        appBar: AppBar(
-          toolbarHeight: selected != null ? 80 : kToolbarHeight,
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (selected != null)
-                Tooltip(
-                  message:
-                      selected['cwd']?.toString() ??
-                      threadProjectName(selected, w.projects),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.folder_outlined, size: 13),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          threadProjectName(selected, w.projects),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.labelSmall,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              Text(
-                selected?['title'] ?? 'Codex Remote',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              Text(
-                !w.streamConnected
-                    ? '连接断开 · 正在重连'
-                    : w.status['connected'] != true
-                    ? '等待 Codex 桌面连接'
-                    : selected == null
-                    ? '已连接主机'
-                    : w.capable('send')
-                    ? statusLabel(selected['status'])
-                    : '当前会话仅供查看',
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-            ],
-          ),
-          actions: [
-            if (w.active && w.capable('interrupt'))
-              TextButton(
-                onPressed: w.canWrite ? w.stop : null,
-                child: const Text('停止'),
-              ),
-            IconButton(
-              tooltip: '刷新',
-              onPressed: () {
-                w.refreshAll();
-                w.refreshDetail();
-              },
-              icon: const Icon(Icons.refresh),
-            ),
-            PopupMenuButton<String>(
-              tooltip: '连接设置',
-              onSelected: (value) {
-                if (value == 'logout') w.logout();
-                if (value == 'change') w.changeConnection();
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(enabled: false, child: Text(w.address)),
-                const PopupMenuItem(
-                  value: 'change',
-                  child: Text('更换地址或 Token'),
-                ),
-                const PopupMenuItem(value: 'logout', child: Text('退出并清除登录信息')),
-              ],
-            ),
-          ],
-        ),
-        drawer: wide ? null : Drawer(child: sidebar),
+        drawer: wide ? null : Drawer(child: RemoteBackdrop(child: sidebar)),
         body: SafeArea(
           top: false,
           child: Row(
@@ -290,37 +210,64 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               if (wide) SizedBox(width: 300, child: sidebar),
               if (wide) const VerticalDivider(width: 1),
               Expanded(
-                child: Column(
+                child: Stack(
                   children: [
-                    if (w.notice.isNotEmpty)
-                      Material(
-                        color: Theme.of(context).colorScheme.secondaryContainer,
-                        child: ListTile(
-                          dense: true,
-                          title: Text(w.notice),
-                          trailing: IconButton(
-                            tooltip: '关闭提示',
-                            icon: const Icon(Icons.close),
-                            onPressed: w.dismissNotice,
-                          ),
-                        ),
+                    Padding(
+                      padding: EdgeInsets.only(
+                        top:
+                            selected == null ||
+                                w.notice.isNotEmpty ||
+                                !w.connected ||
+                                w.operations.isNotEmpty
+                            ? RemoteTheme.headerHeight(context)
+                            : 0,
                       ),
-                    if (!w.connected)
-                      Padding(
-                        padding: const EdgeInsets.all(10),
-                        child: Text(
-                          !w.streamConnected
-                              ? '实时连接断开，正在重连。草稿已保留。'
-                              : '主机尚未连接 Codex 桌面，暂时无法发送。',
-                        ),
+                      child: Column(
+                        children: [
+                          if (w.notice.isNotEmpty)
+                            Material(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .secondaryContainer,
+                              child: ListTile(
+                                dense: true,
+                                title: Text(w.notice),
+                                trailing: IconButton(
+                                  tooltip: '关闭提示',
+                                  icon: const Icon(Icons.close),
+                                  onPressed: w.dismissNotice,
+                                ),
+                              ),
+                            ),
+                          if (!w.connected)
+                            Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: Text(
+                                !w.streamConnected
+                                    ? '实时连接断开，正在重连。草稿已保留。'
+                                    : '主机尚未连接 Codex 桌面，暂时无法发送。',
+                              ),
+                            ),
+                          for (final op in w.operations.where(
+                            (op) =>
+                                op['threadId'] == '__new__' ||
+                                op['threadId'] == selected?['id'],
+                          ))
+                            PendingOperation(w: w, op: op),
+                          Expanded(child: content),
+                        ],
                       ),
-                    for (final op in w.operations.where(
-                      (op) =>
-                          op['threadId'] == '__new__' ||
-                          op['threadId'] == selected?['id'],
-                    ))
-                      PendingOperation(w: w, op: op),
-                    Expanded(child: content),
+                    ),
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: WorkspaceHeader(
+                        w: w,
+                        wide: wide,
+                        onNew: _newThread,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -390,56 +337,66 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 10),
                 const Text('连接你的主机，让工作继续。'),
                 const SizedBox(height: 36),
-                TextField(
-                  controller: server,
-                  enabled: !widget.w.loginBusy,
-                  keyboardType: TextInputType.url,
-                  autocorrect: false,
-                  decoration: const InputDecoration(
-                    labelText: '主机地址',
-                    hintText: 'http://192.168.1.100:3210',
-                    helperText: '手机和主机需在同一网络或通过 VPN 互通',
-                  ),
-                ),
-                const SizedBox(height: 20),
-                TextField(
-                  controller: password,
-                  enabled: !widget.w.loginBusy,
-                  obscureText: hidden,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: InputDecoration(
-                    labelText: 'Token（访问口令）',
-                    helperText: '连接成功后自动记住，下次打开无需再次输入',
-                    suffixIcon: IconButton(
-                      tooltip: hidden ? '显示口令' : '隐藏口令',
-                      onPressed: () => setState(() => hidden = !hidden),
-                      icon: Icon(
-                        hidden
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
+                // 连接字段共用轻量材质，长文和键盘由外层滚动区处理。
+                GlassPanel(
+                  blur: false,
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: server,
+                        enabled: !widget.w.loginBusy,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: '主机地址',
+                          hintText: 'http://192.168.1.100:3210',
+                          helperText: '手机和主机需在同一网络或通过 VPN 互通',
+                        ),
                       ),
-                    ),
-                  ),
-                  onSubmitted: (_) => submit(),
-                ),
-                if (widget.w.error.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 16),
-                    child: Text(
-                      widget.w.error,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
+                      const SizedBox(height: 20),
+                      TextField(
+                        controller: password,
+                        enabled: !widget.w.loginBusy,
+                        obscureText: hidden,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        decoration: InputDecoration(
+                          labelText: 'Token（访问口令）',
+                          helperText: '连接成功后自动记住，下次打开无需再次输入',
+                          suffixIcon: IconButton(
+                            tooltip: hidden ? '显示口令' : '隐藏口令',
+                            onPressed: () => setState(() => hidden = !hidden),
+                            icon: Icon(
+                              hidden
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                            ),
+                          ),
+                        ),
+                        onSubmitted: (_) => submit(),
                       ),
-                    ),
-                  ),
-                const SizedBox(height: 24),
-                SizedBox(
-                  width: double.infinity,
-                  height: 52,
-                  child: FilledButton(
-                    onPressed: widget.w.loginBusy ? null : submit,
-                    child: Text(widget.w.loginBusy ? '正在连接…' : '连接主机'),
+                      if (widget.w.error.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 16),
+                          child: Text(
+                            widget.w.error,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 24),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 52,
+                        child: FilledButton(
+                          onPressed: widget.w.loginBusy ? null : submit,
+                          child: Text(widget.w.loginBusy ? '正在连接…' : '连接主机'),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 24),
@@ -551,28 +508,39 @@ class ThreadList extends StatelessWidget {
                   );
                 }
                 final thread = w.threads[i];
-                return ListTile(
-                  selected: thread['id'] == w.selected?['id'],
-                  selectedTileColor: Theme.of(context)
-                      .colorScheme
-                      .secondaryContainer,
-                  leading: const Icon(Icons.chat_bubble_outline, size: 20),
-                  title: Text(
-                    thread['title'] ?? thread['preview'] ?? '新会话',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                return Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 3,
                   ),
-                  subtitle: Text(
-                    '${threadProjectName(thread, w.projects)} · ${statusLabel(thread['status'])}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  child: ListTile(
+                    selected: thread['id'] == w.selected?['id'],
+                    selectedTileColor: Theme.of(context)
+                        .colorScheme
+                        .secondaryContainer,
+                    leading: const Icon(Icons.chat_bubble_outline, size: 20),
+                    title: Text(
+                      thread['title'] ?? thread['preview'] ?? '新会话',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${threadProjectName(thread, w.projects)} · ${statusLabel(thread['status'])}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onTap: () {
+                      if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
+                        Navigator.pop(context);
+                      }
+                      // 选择成功后预取只读模型目录，顶栏才能显示名称而非协议编号。
+                      w.select(thread['id']).then((_) {
+                        if (w.capable('send')) {
+                          unawaited(w.guard(w.loadSessionOptions));
+                        }
+                      });
+                    },
                   ),
-                  onTap: () {
-                    if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
-                      Navigator.pop(context);
-                    }
-                    w.select(thread['id']);
-                  },
                 );
               },
             ),
