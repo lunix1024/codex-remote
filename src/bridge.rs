@@ -453,6 +453,17 @@ impl Bridge {
                 break;
             }
         }
+        // 历史接口可能没有项目 ID；把 Git 登记的 Worktree 纳入公共根目录，
+        // 让 App、网页展示和 Catalog 目录筛选取得同一份关联信息。
+        // 辅助读取最多并发四个项目，避免项目较多时同时启动大量 Git 进程。
+        let data = stream::iter(data)
+            .map(crate::project_roots::enrich)
+            .buffered(4)
+            .collect::<Vec<_>>()
+            .await;
+        if !self.rpc.connected() || self.rpc.epoch() != epoch {
+            return Err(AppError::new(503, "连接已变化，请刷新项目列表"));
+        }
         Ok(json!({"data":data}))
     }
     async fn normalize(&self, thread: &Value) -> Value {
@@ -1315,6 +1326,100 @@ mod tests {
     use super::*;
     use crate::rpc::test_support;
     use std::sync::Mutex as StdMutex;
+
+    /// 重现桌面已有项目、历史接口却返回空项目 ID 的 Worktree 会话。
+    /// 使用真实 Git 登记，验证项目展示根目录和服务端项目筛选共用同一份关联信息。
+    #[tokio::test]
+    async fn worktree_history_belongs_to_project_without_changing_thread_identity() {
+        let fixture = tempfile::tempdir().unwrap();
+        let main = fixture.path().join("主项目");
+        let linked = fixture.path().join("独立工作树");
+        std::fs::create_dir(&main).unwrap();
+        let git = |args: &[&std::ffi::OsStr]| {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(&main).args(args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init".as_ref()]);
+        git(&[
+            "-c".as_ref(),
+            "user.name=fixture".as_ref(),
+            "-c".as_ref(),
+            "user.email=fixture@example.invalid".as_ref(),
+            "-c".as_ref(),
+            "commit.gpgsign=false".as_ref(),
+            "commit".as_ref(),
+            "--allow-empty".as_ref(),
+            "-m".as_ref(),
+            "测试初始提交".as_ref(),
+        ]);
+        git(&[
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "--detach".as_ref(),
+            linked.as_os_str(),
+        ]);
+        // Git 的 Windows 输出使用正斜杠；断言同时覆盖上游常见的反斜杠目录。
+        let main_path = main.to_str().unwrap().to_owned();
+        let linked_path = linked.to_str().unwrap().to_owned();
+        let expected_linked = linked_path.clone();
+        let (rpc, _, calls, task) = test_support::mock(move |method, params| {
+            let result = match method {
+                "project/list" => json!({"data":[{"id":"project","name":"主项目","roots":[{"path":main_path,"kind":"原生根目录"}]}]}),
+                "thread/loaded/list" => json!({"data":[]}),
+                "thread/list" => {
+                    let included = params.get("projectId").is_none()
+                        && params["cwd"].as_array().is_none_or(|roots| roots.iter().any(|root| {
+                            root.as_str() == Some(linked_path.as_str())
+                        }));
+                    json!({"data":if included {vec![json!({"id":"running","name":"Worktree 任务","cwd":linked_path,"projectId":null,"status":{"type":"active"}})]} else {vec![]}})
+                }
+                _ => panic!("项目归属查询不应操作正在执行的任务：{method}"),
+            };
+            json!({"result":result})
+        }).await;
+        let bridge = Bridge::new(rpc.clone());
+        let projects = bridge.projects().await.unwrap();
+        assert!(
+            projects["data"][0]["roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|root| {
+                    root["path"].as_str().is_some_and(|path| {
+                        path.replace('\\', "/") == expected_linked.replace('\\', "/")
+                    })
+                }),
+            "Worktree 应纳入项目根目录，否则客户端会将任务归入无项目"
+        );
+        assert_eq!(projects["data"][0]["roots"][0]["kind"], "原生根目录");
+        let filtered = bridge.list(json!({"projectId":"project"})).await.unwrap();
+        assert_eq!(filtered["data"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["data"][0]["cwd"], expected_linked);
+        assert!(filtered["data"][0]["projectId"].is_null());
+        assert!(calls.lock().unwrap().iter().all(|call| matches!(
+            call["method"].as_str(),
+            Some(
+                "initialize"
+                    | "initialized"
+                    | "project/list"
+                    | "thread/list"
+                    | "thread/loaded/list"
+            )
+        )));
+        rpc.close();
+        task.abort();
+    }
 
     #[tokio::test]
     async fn list_activity_is_cached_private_and_does_not_take_over_external_history() {

@@ -8,6 +8,7 @@ mod desktop_process;
 pub mod error;
 pub mod image_preview;
 pub mod platform;
+mod project_roots;
 pub mod rpc;
 pub mod server;
 pub mod session_settings;
