@@ -1,25 +1,115 @@
-# Codex Remote
+<p align="center">
+  <b>简体中文</b> · <a href="README.en.md">English</a>
+</p>
 
-项目仓库：[lunix1024/codex-remote](https://github.com/lunix1024/codex-remote)。
+<p align="center">
+  <img src="assets/brand/icon-preview.png" width="96" height="96" alt="Codex Remote 标识">
+</p>
 
-通过安卓 APP 远程使用 Windows 主机上的 Codex App，在电脑和手机之间继续同一个任务。APP 与桌面连接同一个后端，可查看实时回复、发送消息和处理审批；网页入口可按需开启。
+<h1 align="center">Codex Remote</h1>
 
-这是一个非官方的个人工具，与 OpenAI 无隶属关系。当前仅支持 Windows 主机，依赖 Codex App 的实验性 app-server 能力；桌面更新后可能需要适配，已验证范围见[验收记录](docs/首版验收记录.md)。
+<h3 align="center">离开电脑，工作继续</h3>
 
-主机端使用 Rust，日常运行无需安装 Node.js 或独立 Codex CLI。默认仅提供 [APP 安卓客户端](APP/README.md) 所需的接口，不提供网页，也不自动打开浏览器。React + TypeScript 网页仍内嵌在 EXE 中，需要时可通过 `--web` 开启。
+<p align="center">
+  在安卓手机上接着用 Windows 电脑里的 Codex App。<br>
+  同一个会话，查看回复、追加要求、处理审批，随时接回手里的工作。
+</p>
 
-## 功能
+<p align="center">
+  <img alt="Android 7.0 及以上" src="https://img.shields.io/badge/Android-7.0%2B-6485AB?style=flat-square&logo=android&logoColor=white&labelColor=29394D">
+  <img alt="Windows 主机" src="https://img.shields.io/badge/Host-Windows-6485AB?style=flat-square&labelColor=29394D">
+  <img alt="Rust 与 Flutter" src="https://img.shields.io/badge/Rust%20%2B%20Flutter-6485AB?style=flat-square&labelColor=29394D">
+  <a href="LICENSE"><img alt="许可证 MIT" src="https://img.shields.io/badge/License-MIT-6485AB?style=flat-square&labelColor=29394D"></a>
+</p>
 
-- 浏览项目、会话历史和归档会话，搜索并继续已有对话。
-- 新建会话时选择项目，或选择“无项目”使用后端的默认工作目录。
-- 查看实时回复和工具进展，发送消息、执行中追加或停止任务。
-- 将连续命令、工具调用和文件修改收进可展开的“执行过程”。
-- 预览对话中的本机图片和 UTF-8 文本文件，放大查看图片。
-- 安卓客户端整理附件消息与文件链接；大于 500 KiB 的图片先显示压缩预览，可单独查看原图。
-- 处理后端支持的命令、文件和权限审批，以及补充问题。
-- 新建及对话内选择模型、思考强度和审核模式；新建默认“帮我批准”，显示主机实际保存的设置，执行中修改从下一轮生效。
+<p align="center">
+  <a href="#开始使用">开始使用</a> · <a href="#功能一览">功能一览</a> · <a href="APP/README.md">安卓客户端</a> · <a href="#源码构建">源码构建</a> · <a href="#常见问题">常见问题</a>
+</p>
 
-## 快速开始
+<p align="center">
+  <sub>社区开发的非官方个人工具，与 OpenAI 无隶属关系。当前支持 Android 客户端与 Windows 主机。</sub>
+</p>
+
+<br>
+
+<h3 align="center">电脑上的任务，手机接着聊</h3>
+
+<p align="center">查看回复、阅读代码，继续追加要求。命令、工具调用和文件修改收进可展开的「执行过程」。</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/conversation.png" width="32%" alt="安卓聊天界面：Markdown 回复、代码块与折叠的执行过程">
+  &ensp;
+  <img src="docs/assets/screenshots/conversation-dark.png" width="32%" alt="同一会话的系统深色模式">
+</p>
+
+<br>
+
+<h3 align="center">项目、会话和主机，随手切换</h3>
+
+<p align="center">按项目筛选、搜索历史、查看任务状态。保存多台主机的连接信息，一次连接一台，切换后继续工作。</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/threads.png" width="32%" alt="会话侧栏：项目筛选、搜索、会话状态与主机入口">
+  &ensp;
+  <img src="docs/assets/screenshots/hosts.png" width="32%" alt="主机管理：当前主机、添加主机与退出登录">
+</p>
+
+<br>
+
+<h3 align="center">模型和审批，都在当前对话里</h3>
+
+<p align="center">按任务选择模型、思考强度与审核模式。遇到需要确认的命令、文件修改或补充问题，直接在手机处理。</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/settings.png" width="32%" alt="会话设置：模型、思考强度与审核模式">
+  &ensp;
+  <img src="docs/assets/screenshots/approval.png" width="32%" alt="命令审批：查看操作说明并选择本次允许、拒绝或取消">
+</p>
+
+<br>
+
+<h3 align="center">附件看得清，会话信息随时查</h3>
+
+<p align="center">发送图片与文件，查看缩略图、预览和原件。点击会话标题，核对完整名称、所属项目、工作目录与当前状态。</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/attachments.png" width="32%" alt="对话中的图片附件与文件卡片">
+  &ensp;
+  <img src="docs/assets/screenshots/thread-details.png" width="32%" alt="会话详情：完整名称、所属项目、工作目录与状态">
+</p>
+
+<p align="center">
+  <sub>以上为 Android Studio 模拟器中运行当前 APP 的实际截图，使用独立演示数据；模型名称、任务和审批均为示例。<a href="docs/assets/screenshots/README.md">截图说明</a></sub>
+</p>
+
+<br>
+
+## 可以做什么
+
+Codex Remote 让安卓 APP 与电脑上的 Codex App 使用同一个后端，在两端继续同一个会话。主机程序使用 Rust，日常运行无需安装 Node.js 或独立 Codex CLI；需要浏览器入口时，也能通过 `--web` 开启内嵌网页。
+
+<a id="功能一览"></a>
+
+| 场景 | 功能 |
+| --- | --- |
+| 继续电脑上的工作 | 浏览项目、历史和归档会话；按项目筛选、搜索，打开已有对话或新建项目／无项目会话 |
+| 跟进任务进展 | 实时查看回复与工具进展，执行中追加要求或停止；连续工具活动折叠展示，详情随时展开 |
+| 查看会话状态 | 区分执行中、完成、待审批和待补充信息等状态；未读完成结果在本机按主机与会话保存 |
+| 调整本轮偏好 | 新建及对话内选择模型、思考强度和审核模式；展示主机实际保存值，执行中修改从下一轮生效 |
+| 在手机确认操作 | 处理后端支持的命令、文件和权限审批，以及单选、多选、自由和私密补充回答 |
+| 发送与查看附件 | 每条消息最多 8 个附件；图片缩略图、文件卡片、UTF-8 文本预览，原件可通过安卓系统另存为 |
+| 管理多台主机 | 添加、编辑、删除和切换主机；连接信息存入系统安全存储，启动自动恢复最后成功使用的主机 |
+| 适应不同屏幕 | 跟随系统深浅色；手机抽屉导航，宽屏双栏；点击标题查看会话名称、项目、目录与状态 |
+
+本项目依赖 Codex App 实验性的 app-server 能力，桌面更新后可能需要适配。具体支持边界见[使用限制](#使用限制)，验证范围见[验收记录](docs/首版验收记录.md)。
+
+## 开始使用
+
+### 获取安装包
+
+从 [GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 获取已发布版本的 Windows EXE 和 Android APK；也可在 [GitHub Actions](https://github.com/lunix1024/codex-remote/actions) 下载构建产物，或按[源码构建](#源码构建)自行生成。主机程序与 APP 建议使用同一版本。
+
+安卓端要求 **Android 7.0（API 24）及以上**。仅手机安装 APK 无法单独运行任务，还需要一台已安装并登录 Codex App 的 Windows 电脑。
 
 ### 运行条件
 
@@ -142,11 +232,11 @@ codex-remote.exe --host 192.168.1.100 --port 3210
 
 ## 使用限制
 
-- 历史可见不代表可以控制。会话尚未加载时，需先在共享的 Codex 桌面打开，或从网页新建；由其他独立实例占用的会话仅支持查看。
+- 历史可见不代表可以控制。会话尚未加载时，需先在共享的 Codex 桌面打开，或从 APP／网页新建；由其他独立实例占用的会话仅支持查看。
 - 未支持的工具及 MCP 表单需回到 Codex 桌面处理，并非所有桌面能力都已在网页提供。
 - 网页附件提供安全预览，安卓 APP 0.1.8 配合主机 0.2.5 可从相册或文件选择器添加附件，并展示图片缩略图、文件卡片。每条消息最多 8 个附件，上传、下载不设单个文件大小硬限制；超过 20 MiB 会提示，下载需二次确认。图片自动预览预算为 20 MiB，UTF-8 文本预览最多 1 MiB，其他格式下载后用对应应用查看。主机上传缓存在 `.runtime/uploads`，历史消息依赖该目录，请随运行数据保留。
 - 文件预览读取的是主机当前文件。已删除的临时文件、失效链接和仅有云端文件编号的附件无法恢复。
-- 当前面向个人使用，不提供多用户隔离，也暂不支持模型切换和自动化管理。拥有网页登录权限的人可以使用该共享连接提供的任务与文件能力。
+- 当前面向个人使用，不提供多用户隔离，也暂不支持自动化管理。模型与思考强度选项由主机提供；拥有登录权限的人可以使用该共享连接提供的任务与文件能力。
 - 手机布局已有浏览器模拟视口验证，真机软键盘、长时间运行及桌面升级后的兼容性仍需持续验证。
 
 ## 源码构建
@@ -221,3 +311,7 @@ copy /Y target\release\codex-remote.exe codex-remote.exe
 - [验收记录](docs/首版验收记录.md)：自动回归、真实联调及尚未覆盖的边界。
 - [开源接入参考](docs/开源接入参考.md)：连接设计的参考来源和固定提交记录。
 - [网页工作台](web/README.md)：前端开发与页面验证方式。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。第三方组件和素材保留各自的许可证与版权声明，界面设计来源及相关许可见 [第三方声明](APP/THIRD_PARTY_NOTICES.md)。
