@@ -493,6 +493,27 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             }
             return Ok(json_response(json!({"attachment":uploaded})));
         }
+        if method == "POST" && segments.len() == 4 && segments[3] == "execute-plan" {
+            let value = body(request).await?;
+            let operation = field(&value, "operationId")?;
+            let source = field(&value, "sourceTurnId")?;
+            let item = field(&value, "planItemId")?;
+            if source.is_empty() || item.is_empty() || source.len() > 200 || item.len() > 200 {
+                return Err(AppError::new(400, "计划来源编号无效"));
+            }
+            let bridge = state.bridge.clone();
+            let plans = state.operations.clone();
+            let payload =
+                json!({"action":"execute-plan","id":id,"sourceTurnId":source,"planItemId":item});
+            return Ok(json_response(
+                state
+                    .operations
+                    .execute(&operation, payload, async move {
+                        bridge.execute_plan(&id, &source, &item, plans).await
+                    })
+                    .await?,
+            ));
+        }
         if method == "POST" && segments.len() == 4 && segments[3] == "settings" {
             let value = body(request).await?;
             let operation = field(&value, "operationId")?;

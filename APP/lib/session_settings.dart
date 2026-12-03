@@ -44,9 +44,14 @@ class SessionSettingsFields extends StatelessWidget {
     required this.options,
     required this.value,
     required this.onChanged,
+    this.showMode = false,
+    this.modeEnabled = true,
+    this.modeUnavailable = '',
   });
   final Json options, value;
   final ValueChanged<Json> onChanged;
+  final bool showMode, modeEnabled;
+  final String modeUnavailable;
 
   @override
   Widget build(BuildContext context) {
@@ -64,6 +69,32 @@ class SessionSettingsFields extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (showMode) ...[
+          // 模式与模型共用入口，只编辑本会话；新建偏好中不记忆 Plan。
+          DropdownButtonFormField<String>(
+            key: ValueKey('mode-${value['mode'] ?? 'default'}'),
+            initialValue: value['mode']?.toString() ?? 'default',
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: '模式'),
+            items: const [
+              DropdownMenuItem(value: 'default', child: Text('普通')),
+              DropdownMenuItem(value: 'plan', child: Text('Plan')),
+            ],
+            onChanged: modeEnabled
+                ? (mode) {
+                    if (mode != null) onChanged({...value, 'mode': mode});
+                  }
+                : null,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            modeUnavailable.isNotEmpty
+                ? modeUnavailable
+                : '先讨论并制定计划，点击“开始执行”后恢复普通模式。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 16),
+        ],
         DropdownButtonFormField<String>(
           key: ValueKey('model-$model'),
           initialValue: model,
@@ -172,7 +203,7 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
   if (!context.mounted || w.selected?['id'] != id) return;
   final actual = object(w.selected?['settings']);
   var draft = <String, dynamic>{
-    for (final key in ['model', 'effort', 'approvalsReviewer'])
+    for (final key in ['model', 'effort', 'approvalsReviewer', 'mode'])
       if (actual[key] is String) key: actual[key],
   };
   var saving = false;
@@ -191,6 +222,14 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
                 SessionSettingsFields(
                   options: w.sessionOptions,
                   value: draft,
+                  showMode: true,
+                  modeEnabled:
+                      !saving && !w.active && actual.containsKey('mode'),
+                  modeUnavailable: !actual.containsKey('mode')
+                      ? '当前主机未提供模式能力，请更新主机与 Codex 桌面。'
+                      : w.active
+                      ? '本轮结束后可切换模式。'
+                      : '',
                   onChanged: saving
                       ? (_) {}
                       : (value) => update(() => draft = value),

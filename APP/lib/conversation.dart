@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -32,6 +33,7 @@ class Conversation extends StatefulWidget {
 class _ConversationState extends State<Conversation> {
   final scroll = ScrollController();
   final input = TextEditingController();
+  final _inputFocus = FocusNode();
   String? threadId;
   String? _host;
   final _seenMessages = <String>{};
@@ -63,6 +65,7 @@ class _ConversationState extends State<Conversation> {
     _showLatest.dispose();
     scroll.dispose();
     input.dispose();
+    _inputFocus.dispose();
     super.dispose();
   }
 
@@ -517,16 +520,33 @@ class _ConversationState extends State<Conversation> {
                                   ? () => editSessionSettings(context, w)
                                   : null,
                               style: TextButton.styleFrom(
-                                minimumSize: const Size(0, 36),
+                                minimumSize: const Size(48, 48),
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 8,
                                 ),
                               ),
                               icon: const Icon(Icons.tune, size: 15),
-                              label: Text(
-                                '${modelDisplayName(w)} · ${effortLabel(object(w.selected?['settings'])['effort']?.toString() ?? '默认')} · ${reviewerLabel(object(w.selected?['settings'])['approvalsReviewer'])}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                              // Plan 独立保留空间，大字号下不能随模型名称一起被省略。
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      '${modelDisplayName(w)} · ${effortLabel(object(w.selected?['settings'])['effort']?.toString() ?? '默认')} · ${reviewerLabel(object(w.selected?['settings'])['approvalsReviewer'])}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  if (w.planning) ...[
+                                    const SizedBox(width: 8),
+                                    const Text(
+                                      'Plan',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
                           ),
@@ -629,6 +649,7 @@ class _ConversationState extends State<Conversation> {
                                             Expanded(
                                               child: TextField(
                                                 controller: input,
+                                                focusNode: _inputFocus,
                                                 minLines: 1,
                                                 maxLines:
                                                     constraints.maxHeight < 400
@@ -640,6 +661,8 @@ class _ConversationState extends State<Conversation> {
                                                   counterText: '',
                                                   hintText: w.active
                                                       ? '补充指令…'
+                                                      : w.planning
+                                                      ? '描述需求，先制定计划…'
                                                       : '描述你的任务…',
                                                   filled: false,
                                                   border: InputBorder.none,
@@ -796,7 +819,10 @@ class _ConversationState extends State<Conversation> {
     for (final item in objects(turn['items'])) {
       final type = item['type'];
       if (['reasoning', 'contextCompaction'].contains(type)) continue;
-      if (['userMessage', 'agentMessage'].contains(type)) {
+      if (type == 'plan') {
+        flush();
+        result.add(_plan(turn, item, w));
+      } else if (['userMessage', 'agentMessage'].contains(type)) {
         flush();
         result.add(
           RemoteEntrance(
@@ -828,6 +854,151 @@ class _ConversationState extends State<Conversation> {
       );
     }
     return result;
+  }
+
+  /// 结构化最终计划单独呈现，避免混入可折叠的工具日志而导致手机看不到方案。
+  /// 正文保持完整；执行入口只属于最新完成方案，按钮提交不消耗输入框草稿。
+  Widget _plan(Json turn, Json item, Workbench w) {
+    final text = readable(item['text']);
+    final complete = turn['status'] == 'completed';
+    final current =
+        w.turns.lastOrNull?['id'] == turn['id'] &&
+        objects(turn['items'])
+                .where((entry) => entry['type'] == 'plan')
+                .lastOrNull?['id'] ==
+            item['id'];
+    return Padding(
+      key: ValueKey('${threadId}_${item['id']}'),
+      padding: const EdgeInsets.only(bottom: 20),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.assignment_outlined),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      complete
+                          ? '计划'
+                          : turn['status'] == 'inProgress'
+                          ? '正在制定计划…'
+                          : '未完成的计划',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '复制计划',
+                    onPressed: text.isEmpty
+                        ? null
+                        : () async {
+                            await Clipboard.setData(ClipboardData(text: text));
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('计划已复制')),
+                              );
+                            }
+                          },
+                    icon: const Icon(Icons.copy_outlined),
+                  ),
+                ],
+              ),
+              if (text.isNotEmpty)
+                MarkdownBody(
+                  data: text,
+                  selectable: true,
+                  styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
+                      .copyWith(
+                        p: Theme.of(context).textTheme.bodyLarge
+                            ?.copyWith(height: 1.65),
+                        code: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 13,
+                          color: Theme.of(context).colorScheme.onSurface,
+                        ),
+                        codeblockDecoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                  onTapLink: (_, href, _) {
+                    if (href != null) openReference(context, w, href);
+                  },
+                ),
+              TextButton.icon(
+                onPressed: text.isEmpty
+                    ? null
+                    : () => showDialog<void>(
+                        context: context,
+                        builder: (context) => Dialog.fullscreen(
+                          child: Scaffold(
+                            appBar: AppBar(
+                              title: const Text('计划全文'),
+                              leading: IconButton(
+                                tooltip: '关闭',
+                                icon: const Icon(Icons.close),
+                                onPressed: () => Navigator.pop(context),
+                              ),
+                            ),
+                            body: SafeArea(
+                              child: Markdown(
+                                data: text,
+                                selectable: true,
+                                onTapLink: (_, href, _) {
+                                  if (href != null) {
+                                    openReference(context, w, href);
+                                  }
+                                },
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                icon: const Icon(Icons.open_in_full, size: 18),
+                label: const Text('展开查看'),
+              ),
+              if (current && complete && w.capable('send')) ...[
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      onPressed: w.canExecutePlan(turn, item)
+                          ? () => w.executePlan(turn, item)
+                          : null,
+                      icon: const Icon(Icons.play_arrow),
+                      label: Text(
+                        w.pending(w.selected!['id'])?['kind'] == 'execute-plan'
+                            ? '正在确认执行…'
+                            : '开始执行',
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: w.canWrite && !w.active && w.planning
+                          ? () {
+                              // 使用现有输入框承载修改意见，保留已经输入的草稿，不自动发送。
+                              FocusScope.of(context).requestFocus(_inputFocus);
+                            }
+                          : null,
+                      child: const Text('继续调整'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

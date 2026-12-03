@@ -22,6 +22,8 @@ void main() {
   final writes = <Json>[];
   final streams = <HttpResponse>[];
   var sendUnknown = false;
+  Json? planSettings;
+  List<Json>? planTurns;
   var detailDelay = false;
   var cookieSeen = false;
   var operationId = '';
@@ -67,6 +69,8 @@ void main() {
     writes.clear();
     streams.clear();
     sendUnknown = false;
+    planSettings = null;
+    planTurns = null;
     detailDelay = false;
     cookieSeen = false;
     loginCount = 0;
@@ -166,6 +170,19 @@ void main() {
             'approvalsReviewer': 'user',
           },
         };
+      } else if (path.endsWith('/execute-plan')) {
+        writes.add(body);
+        operationId = body['operationId'];
+        // 即使手机没有拿到回执，主机也可能已接受执行；查询只读实际结果。
+        planSettings = {...?planSettings, 'mode': 'default'};
+        planTurns = [
+          {'id': 'execution', 'status': 'inProgress', 'items': <Json>[]},
+        ];
+        result = {'turnId': 'execution', 'settings': planSettings};
+        if (sendUnknown) {
+          request.response.statusCode = 502;
+          result = {'error': '执行回执丢失'};
+        }
       } else if (path == '/api/threads' && request.method == 'GET') {
         result = {
           'data': [thread],
@@ -194,10 +211,18 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 150));
         }
         result = {
-          'thread': {...thread, 'id': path.split('/').last},
-          'turns': [
-            {'id': 'turn', 'items': []},
-          ],
+          'thread': {
+            ...thread,
+            'id': path.split('/').last,
+            'settings': ?planSettings,
+            if (planTurns?.lastOrNull?['status'] == 'inProgress')
+              'activeTurnId': planTurns!.last['id'],
+          },
+          'turns':
+              planTurns ??
+              [
+                {'id': 'turn', 'items': []},
+              ],
           'requests': [],
         };
       }
@@ -214,6 +239,140 @@ void main() {
       unawaited(response.close().catchError((_) {}));
     }
     await server.close(force: true);
+  });
+
+  test('计划执行只提交最终计划身份，恢复普通模式并保留草稿', () async {
+    planSettings = {'model': 'fixture', 'effort': 'high', 'mode': 'plan'};
+    planTurns = [
+      {
+        'id': 'source',
+        'status': 'completed',
+        'items': [
+          {'id': 'final', 'type': 'plan', 'text': '# 最终方案\n修改接口并验证。'},
+        ],
+      },
+    ];
+    await w.select('thread-a');
+    w.setDraft('尚未发送的补充文字');
+    final turn = w.turns.last, item = objects(w.turns.last['items']).last;
+    expect(w.planning, isTrue);
+    expect(w.canExecutePlan(turn, item), isTrue);
+    await w.executePlan(turn, item);
+    expect(writes.single['sourceTurnId'], 'source');
+    expect(writes.single['planItemId'], 'final');
+    expect(writes.single.containsKey('text'), isFalse);
+    expect(writes.single.containsKey('attachments'), isFalse);
+    expect(w.planning, isFalse);
+    expect(w.active, isTrue);
+    expect(w.draft, '尚未发送的补充文字');
+    await w.executePlan(turn, item);
+    expect(writes, hasLength(1));
+    expect(w.newSettings.containsKey('mode'), isFalse);
+  });
+
+  test('执行计划结果未知只查询原操作，不自动重发，也不消耗草稿', () async {
+    planSettings = {'model': 'fixture', 'mode': 'plan'};
+    planTurns = [
+      {
+        'id': 'source',
+        'status': 'completed',
+        'items': [
+          {'id': 'final', 'type': 'plan', 'text': '最终方案'},
+        ],
+      },
+    ];
+    await w.select('thread-a');
+    w.setDraft('保留这条草稿');
+    sendUnknown = true;
+    final turn = w.turns.last, item = objects(w.turns.last['items']).last;
+    await w.executePlan(turn, item);
+    expect(w.operations.single['kind'], 'execute-plan');
+    await w.executePlan(turn, item);
+    expect(writes, hasLength(1));
+    await w.query(w.operations.single);
+    expect(w.operations, isEmpty);
+    expect(w.planning, isFalse);
+    expect(w.draft, '保留这条草稿');
+    expect(writes, hasLength(1));
+  });
+
+  test('计划流式正文可见，完成条目覆盖草稿，迟到增量不能污染最终方案', () async {
+    planSettings = {'model': 'fixture', 'mode': 'plan'};
+    planTurns = [];
+    await w.select('thread-a');
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/started',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'source', 'status': 'inProgress'},
+      },
+    });
+    await event({
+      'kind': 'protocol',
+      'method': 'item/plan/delta',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'source',
+        'itemId': 'final',
+        'delta': '草稿内容',
+      },
+    });
+    await waitFor(
+      () => objects(w.turns.last['items']).lastOrNull?['text'] == '草稿内容',
+    );
+    await event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'source',
+        'item': {'id': 'final', 'type': 'plan', 'text': '最终权威内容'},
+      },
+    });
+    await waitFor(
+      () => objects(w.turns.last['items']).lastOrNull?['text'] == '最终权威内容',
+    );
+    await event({
+      'kind': 'protocol',
+      'method': 'item/plan/delta',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'source',
+        'itemId': 'final',
+        'delta': '迟到增量',
+      },
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(objects(w.turns.last['items']).last['text'], '最终权威内容');
+    await event({
+      'kind': 'protocol',
+      'method': 'thread/settings/updated',
+      'params': {
+        'threadId': 'thread-a',
+        'threadSettings': {'model': 'fixture', 'mode': 'default'},
+      },
+    });
+    await waitFor(() => !w.planning);
+  });
+
+  test('迟到详情快照不能把已收到的普通模式通知恢复成 Plan', () async {
+    planSettings = {'model': 'fixture', 'mode': 'plan'};
+    await w.select('thread-a');
+    detailDelay = true;
+    final refreshing = w.refreshDetail();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await event({
+      'kind': 'protocol',
+      'method': 'thread/settings/updated',
+      'params': {
+        'threadId': 'thread-a',
+        'threadSettings': {'model': 'fixture', 'mode': 'default'},
+      },
+    });
+    await waitFor(() => !w.planning);
+    await refreshing;
+    expect(w.planning, isFalse);
   });
 
   test('额度通过真实 HTTP 和 SSE 刷新，失败不影响聊天，断线和账户变更清理旧快照', () async {

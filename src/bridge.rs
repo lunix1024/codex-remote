@@ -9,6 +9,7 @@ use crate::{
 };
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -95,7 +96,8 @@ pub struct Bridge {
     sync_revision: AtomicU64,
     watch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     attachment_reads: Semaphore,
-    settings_update: Mutex<()>,
+    /// 同一会话的模式修改与启动串行，不阻塞其他会话的独立任务。
+    write_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// 账户或额度通知使在途快照失效，不让旧账户的读取结果越过变更事件。
     codex_info_revision: AtomicU64,
 }
@@ -116,7 +118,7 @@ impl Bridge {
             sync_revision: AtomicU64::new(0),
             watch_locks: Mutex::new(HashMap::new()),
             attachment_reads: Semaphore::new(4),
-            settings_update: Mutex::new(()),
+            write_locks: Mutex::new(HashMap::new()),
             codex_info_revision: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&result);
@@ -164,6 +166,14 @@ impl Bridge {
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }
+    async fn write_gate(&self, id: &str) -> Arc<Mutex<()>> {
+        self.write_locks
+            .lock()
+            .await
+            .entry(id.into())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
     fn emit(&self, event: Value) {
         let _ = self.events.send(event);
     }
@@ -175,11 +185,26 @@ impl Bridge {
         self.require_connected()?;
         let epoch = self.rpc.epoch();
         let revision = self.codex_info_revision.load(Ordering::SeqCst);
-        let result = self.rpc.call_timeout("account/rateLimits/read", Value::Null, Duration::from_secs(15)).await
-            .map_err(|error| AppError::new(error.status, "无法读取 Codex 额度，请确认桌面版本和账户状态后重试"))?;
-        if !self.rpc.connected() || self.rpc.epoch() != epoch
-            || self.codex_info_revision.load(Ordering::SeqCst) != revision {
-            return Err(AppError::new(409, "Codex 账户或连接已变化，请重新读取额度").with_code("CODEX_INFO_CHANGED"));
+        let result = self
+            .rpc
+            .call_timeout(
+                "account/rateLimits/read",
+                Value::Null,
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    error.status,
+                    "无法读取 Codex 额度，请确认桌面版本和账户状态后重试",
+                )
+            })?;
+        if !self.rpc.connected()
+            || self.rpc.epoch() != epoch
+            || self.codex_info_revision.load(Ordering::SeqCst) != revision
+        {
+            return Err(AppError::new(409, "Codex 账户或连接已变化，请重新读取额度")
+                .with_code("CODEX_INFO_CHANGED"));
         }
         crate::codex_info::project(&result)
     }
@@ -936,12 +961,53 @@ impl Bridge {
         if params.as_object().unwrap().is_empty() {
             return Err(AppError::new(400, "请选择需要修改的设置"));
         }
-        let _gate = self.settings_update.lock().await;
+        let gate = self.write_gate(id).await;
+        let _gate = gate.lock().await;
         self.sync_loaded().await?;
         self.require_managed(id).await?;
         self.watch(id).await?;
         self.require_managed(id).await?;
         let epoch = self.rpc.epoch();
+        // 模式对象优先于独立模型字段；一起重建，避免在 Plan 下换模型却仍用旧模型。
+        // 每次读取实际值，也能捕获来自桌面的修改与旧后端缺失的模式能力。
+        if params.get("mode").is_some()
+            || params.get("model").is_some()
+            || params.get("effort").is_some()
+        {
+            let actual = self
+                .rpc
+                .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+                .await?;
+            let mut actual = session_settings::effective(&actual);
+            let requested = params.as_object_mut().unwrap().remove("mode");
+            if requested.is_some() && actual.get("mode").is_none() {
+                return Err(AppError::new(
+                    409,
+                    "当前桌面后端不支持 Plan 模式，请更新后重试",
+                ));
+            }
+            if let Some(requested) = requested.as_ref() {
+                if actual["mode"] != *requested {
+                    self.turns(id, None).await?;
+                    if self.state.lock().await.active.contains_key(id) {
+                        return Err(AppError::new(409, "本轮结束后可切换模式"));
+                    }
+                }
+            }
+            if let Some(mode) = requested
+                .as_ref()
+                .or_else(|| actual.get("mode"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                for key in ["model", "effort"] {
+                    if let Some(value) = params.get(key) {
+                        actual[key] = value.clone();
+                    }
+                }
+                params["collaborationMode"] = session_settings::collaboration(&mode, &actual)?;
+            }
+        }
         params["threadId"] = json!(id);
         self.rpc.call("thread/settings/update", params).await?;
         // 更新响应是空对象；必须读取上游实际结果，才能发现受管策略对选择的约束。
@@ -994,6 +1060,9 @@ impl Bridge {
         target: &str,
         attachments: &[crate::uploads::UploadedAttachment],
     ) -> Result<Value> {
+        // 与模式修改、执行计划串行，保证手机之间不会用同一个空闲快照并发启动。
+        let gate = self.write_gate(id).await;
+        let _gate = gate.lock().await;
         if target == "desktop" {
             return Err(AppError::new(
                 409,
@@ -1072,6 +1141,115 @@ impl Bridge {
             result["threadName"] = json!(name);
         }
         Ok(result)
+    }
+
+    /// 执行按钮绑定最新完成轮次中的最终计划。正文仅从上游读取，不信任手机正文。
+    /// 计划身份对应独立持久台账：不同手机使用不同 operationId 仍只派发一次。
+    pub async fn execute_plan(
+        self: &Arc<Self>,
+        id: &str,
+        source_turn: &str,
+        item_id: &str,
+        operations: Arc<crate::storage::OperationStore>,
+    ) -> Result<Value> {
+        let gate = self.write_gate(id).await;
+        let _gate = gate.lock().await;
+        self.require_connected()?;
+        self.sync_loaded().await?;
+        self.require_managed(id).await?;
+        self.watch(id).await?;
+        let identity = json!({"action":"execute-plan-once","threadId":id,"sourceTurnId":source_turn,"planItemId":item_id});
+        let key = format!("plan-{:x}", Sha256::digest(identity.to_string().as_bytes()));
+        // 已受理的计划直接返回原结果，或维持结果未知；绝不因断线重启重新派发。
+        if operations.get(&key).await.is_some() {
+            return operations
+                .execute(&key, identity, async {
+                    // 极端并发下记录若被容量淘汰，也只能要求核对，不能重新执行。
+                    Err(AppError::unknown(409, "计划操作记录已变化，请核对会话历史"))
+                })
+                .await
+                .map_err(|mut error| {
+                    // 内层台账未知必须传到外层手机操作，不能被外层记成明确失败。
+                    if error.code == "RESULT_UNKNOWN" {
+                        error.uncertain = true;
+                    }
+                    error
+                });
+        }
+        let epoch = self.rpc.epoch();
+        let page = self.turns(id, None).await?;
+        let latest = page["data"]
+            .as_array()
+            .and_then(|rows| rows.last())
+            .ok_or_else(|| AppError::new(409, "计划已失效，请刷新后查看最新方案"))?;
+        if latest["id"] != source_turn || latest["status"] != "completed" {
+            return Err(AppError::new(409, "计划已更新或会话正在运行，请刷新后重试"));
+        }
+        let text = latest["items"]
+            .as_array()
+            .and_then(|items| items.iter().rev().find(|item| item["type"] == "plan"))
+            .filter(|item| item["id"] == item_id)
+            .and_then(|item| item["text"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| AppError::new(409, "最终计划不存在或已更新，请刷新后重试"))?;
+        let actual = self
+            .rpc
+            .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+            .await?;
+        let actual = session_settings::effective(&actual);
+        if actual.get("mode").is_none() {
+            return Err(AppError::new(
+                409,
+                "当前桌面后端不支持执行计划，请更新后重试",
+            ));
+        }
+        self.require_managed(id).await?;
+        {
+            let state = self.state.lock().await;
+            if self.rpc.epoch() != epoch
+                || !self.rpc.connected()
+                || state.active.contains_key(id)
+                || state
+                    .requests
+                    .values()
+                    .any(|request| request.thread_id == id)
+            {
+                return Err(AppError::new(
+                    409,
+                    "会话状态已变化或仍有待回答问题，请刷新后重试",
+                ));
+            }
+        }
+        let mode = session_settings::collaboration("default", &actual)?;
+        let params = json!({"threadId":id,"collaborationMode":mode,
+            "clientUserMessageId":Uuid::new_v4().to_string(),
+            "input":[{"type":"text","text":format!("请开始执行以下已确认计划：\n\n{text}"),"text_elements":[]}]});
+        let bridge = self.clone();
+        let id = id.to_owned();
+        operations.execute(&key, identity, async move {
+            // 模式和执行指令在同一 turn/start 中提交，不存在手机两次请求之间的断网窗口。
+            let started = bridge.rpc.call("turn/start", params).await?;
+            let turn = started["turn"]["id"].as_str()
+                .ok_or_else(|| AppError::unknown(502, "执行计划结果待确认，请查询原操作"))?;
+            bridge.state.lock().await.active.insert(id.clone(), turn.into());
+            let mut result = json!({"turnId":turn});
+            // 接受执行后回读实际模式；回读失败不把已开始执行的任务误报为失败。
+            let revision = bridge.state.lock().await.settings_revision;
+            if let Ok(actual) = bridge.rpc.call("thread/resume", json!({"threadId":id,"excludeTurns":true})).await {
+                if bridge.rpc.connected() && bridge.rpc.epoch() == epoch {
+                    let mut state = bridge.state.lock().await;
+                    if state.settings_revision == revision {
+                        state.settings.insert(id.clone(), session_settings::effective(&actual));
+                    }
+                    let settings = state.settings.get(&id).cloned().unwrap_or(json!({}));
+                    drop(state);
+                    bridge.emit(json!({"kind":"protocol","method":"thread/settings/updated","params":{"threadId":id,"threadSettings":settings}}));
+                    // settings 已经过投影，事件直接使用该投影，不能再丢掉 mode 字段。
+                    result["settings"] = settings;
+                }
+            }
+            Ok(result)
+        }).await
     }
 
     /// 仅为空名称的共享会话生成可读标题；原生桌面或用户已经设置的名称一律保留。
@@ -1277,6 +1455,7 @@ fn is_notification(method: &str) -> bool {
         "item/started",
         "item/completed",
         "item/agentMessage/delta",
+        "item/plan/delta",
         "item/commandExecution/outputDelta",
         "item/fileChange/outputDelta",
         "item/reasoning/summaryTextDelta",
@@ -1358,22 +1537,44 @@ mod tests {
         let reading = tokio::spawn(async move { reader.codex_info().await });
         let request_id = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(id) = calls.lock().unwrap().iter().find(|v| v["method"] == "account/rateLimits/read").map(|v| v["id"].clone()) {
+                if let Some(id) = calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["method"] == "account/rateLimits/read")
+                    .map(|v| v["id"].clone())
+                {
                     break id;
                 }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
-        bridge.receive(rpc.epoch(), json!({"method":"account/updated","params":{}})).await;
+        })
+        .await
+        .unwrap();
+        bridge
+            .receive(rpc.epoch(), json!({"method":"account/updated","params":{}}))
+            .await;
         events.send(json!({"id":request_id,"result":{"rateLimits":{"secondary":{"usedPercent":1,"windowDurationMins":10080}}}})).unwrap();
-        assert_eq!(reading.await.unwrap().unwrap_err().code, "CODEX_INFO_CHANGED");
+        assert_eq!(
+            reading.await.unwrap().unwrap_err().code,
+            "CODEX_INFO_CHANGED"
+        );
         let reader = bridge.clone();
         let reading = tokio::spawn(async move { reader.codex_info().await });
         tokio::time::timeout(Duration::from_secs(3), async {
-            while calls.lock().unwrap().iter().filter(|v| v["method"] == "account/rateLimits/read").count() < 2 {
+            while calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v["method"] == "account/rateLimits/read")
+                .count()
+                < 2
+            {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         events.send(Value::Null).unwrap();
         let error = reading.await.unwrap().unwrap_err();
         assert_eq!(error.status, 503);

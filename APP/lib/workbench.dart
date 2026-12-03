@@ -127,6 +127,7 @@ class Workbench extends ChangeNotifier {
   String? threadCursor, turnCursor;
   int _session = 0, _list = 0, _detail = 0, _stream = 0;
   int _liveRevision = 0;
+  int _settingsRevision = 0;
   int _sidebarRevision = 0;
   int _olderRequest = 0;
   bool _disposed = false, _detailQueued = false;
@@ -139,6 +140,24 @@ class Workbench extends ChangeNotifier {
   bool get connected =>
       ready && foreground && streamConnected && status['connected'] == true;
   bool get active => selected?['activeTurnId'] != null;
+  bool get planning => object(selected?['settings'])['mode'] == 'plan';
+
+  /// 只有最新完成轮次中的最后一个最终计划可以执行，历史计划始终保留阅读能力。
+  bool canExecutePlan(Json turn, Json item) =>
+      canWrite &&
+      capable('send') &&
+      !active &&
+      requests.isEmpty &&
+      !preparingSend &&
+      !pickingAttachments &&
+      object(selected?['settings']).containsKey('mode') &&
+      turns.lastOrNull?['id'] == turn['id'] &&
+      turn['status'] == 'completed' &&
+      objects(turn['items'])
+              .where((entry) => entry['type'] == 'plan')
+              .lastOrNull?['id'] ==
+          item['id'] &&
+      readable(item['text']).trim().isNotEmpty;
   bool capable(String name) =>
       selected?['managed'] == true &&
       selected?['controlTarget'] == 'shared' &&
@@ -534,6 +553,7 @@ class Workbench extends ChangeNotifier {
     if (result == null || session != _session) return false;
     if (selected?['id'] == id) {
       selected = {...selected!, 'settings': object(result['settings'])};
+      _settingsRevision++;
       final actual = object(result['settings']);
       notice =
           settings['approvalsReviewer'] != null &&
@@ -629,11 +649,14 @@ class Workbench extends ChangeNotifier {
     }
     final id = selected!['id'], session = _session, generation = ++_detail;
     final revision = _liveRevision;
+    final settingsRevision = _settingsRevision;
     loadingDetail = true;
     emit();
     try {
       final result = await api!.json('/api/threads/${Uri.encodeComponent(id)}');
       if (session != _session || generation != _detail) return;
+      // 模式通知或执行回执若晚于详情请求，旧快照不能把普通模式恢复成 Plan。
+      final liveSettings = selected?['settings'];
       // HTTP 快照发出后若收到增量，不能用较旧的快照抹掉刚显示的流式文字。
       if (revision == _liveRevision || turns.isEmpty) {
         selected = {...selected!, ...object(result['thread'])};
@@ -664,6 +687,9 @@ class Workbench extends ChangeNotifier {
         };
       }
       requests = objects(result['requests']);
+      if (settingsRevision != _settingsRevision) {
+        selected = {...selected!, 'settings': liveSettings};
+      }
       // 旧主机没有 activity 字段时，从实际读到的最新轮次建立同样的完成基线。
       if (turns.isNotEmpty) {
         selected = {
@@ -992,6 +1018,35 @@ class Workbench extends ChangeNotifier {
     emit();
   }
 
+  /// 执行独立于草稿发送：只发送计划身份，不夹带尚未提交的文字或附件。
+  /// 仍通过统一台账先落盘；超时后只能查询原操作，不能自动再发一次。
+  Future<void> executePlan(Json turn, Json item) async {
+    if (!canExecutePlan(turn, item)) return;
+    final id = selected!['id'], generation = _session;
+    final settingsRevision = _settingsRevision;
+    final result = await _write(
+      '/api/threads/$id/execute-plan',
+      {'sourceTurnId': turn['id'], 'planItemId': item['id']},
+      {'id': _id(), 'threadId': id, 'kind': 'execute-plan'},
+    );
+    if (generation != _session) return;
+    if (result != null && selected?['id'] == id) {
+      selected = {
+        ...selected!,
+        if (result['turnId'] != null) 'activeTurnId': result['turnId'],
+        if (result['turnId'] != null) 'status': 'active',
+        if (result['settings'] is Map && settingsRevision == _settingsRevision)
+          'settings': object(result['settings']),
+      };
+      notice = '计划已开始执行。';
+      if (result['settings'] is Map && settingsRevision == _settingsRevision) {
+        _settingsRevision++;
+      }
+      emit();
+    }
+    _scheduleDetail();
+  }
+
   Future<void> stop() async {
     if (!canWrite || !active || !capable('interrupt')) return;
     final thread = selected!;
@@ -1274,6 +1329,7 @@ class Workbench extends ChangeNotifier {
     }
     if (selected == null || selected!['id'] != threadId) return;
     if (method == 'thread/settings/updated') {
+      _settingsRevision++;
       // 服务端通知也可能来自桌面端的修改，界面持续以实际保存值为准。
       final actual = object(params['threadSettings']);
       selected = {
@@ -1284,6 +1340,7 @@ class Workbench extends ChangeNotifier {
             'effort',
             'approvalsReviewer',
             'approvalPolicy',
+            'mode',
           ])
             if (actual.containsKey(key)) key: actual[key],
         },
@@ -1344,19 +1401,33 @@ class Workbench extends ChangeNotifier {
     Json? incoming;
     if (method == 'item/started' || method == 'item/completed') {
       incoming = object(params['item']);
+      if (incoming['type'] == 'plan' && method == 'item/completed') {
+        incoming = {...incoming, 'status': 'completed'};
+      }
     } else if (method == 'item/agentMessage/delta' ||
+        method == 'item/plan/delta' ||
         method == 'item/commandExecution/outputDelta') {
       final id = params['itemId'];
       if (id == null) return;
       final agent = method == 'item/agentMessage/delta';
+      final plan = method == 'item/plan/delta';
       final item =
           items.where((i) => i['id'] == id).firstOrNull ??
           {
             'id': id,
-            'type': agent ? 'agentMessage' : 'commandExecution',
+            'type': plan
+                ? 'plan'
+                : agent
+                ? 'agentMessage'
+                : 'commandExecution',
             'status': 'inProgress',
           };
-      final field = agent ? 'text' : 'aggregatedOutput';
+      // 最终 item/completed 会覆盖流式正文，不能将 delta 拼接结果视为最终计划。
+      if (plan &&
+          (item['status'] == 'completed' || turn['status'] == 'completed')) {
+        return;
+      }
+      final field = agent || plan ? 'text' : 'aggregatedOutput';
       final text = '${item[field] ?? ''}${params['delta'] ?? ''}';
       incoming = {
         ...item,

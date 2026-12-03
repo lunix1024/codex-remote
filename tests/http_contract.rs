@@ -5,6 +5,7 @@ use codex_remote::{desktop::AttachedConnection, server};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     net::TcpListener,
@@ -358,6 +359,194 @@ async fn uploaded_files_are_staged_and_sent_once_with_native_inputs() {
         !prompt.contains("Image attachment: false"),
         "普通文件不能带图片标记"
     );
+    app.shutdown().await;
+}
+
+/// 一次 Plan 流程从真实设置接口进入，最终方案正文由上游取出；不同操作编号也不能重复实施。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_cycle_executes_final_content_once_and_restores_default() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"plan-create-00001"}),
+        )
+        .await,
+    )
+    .await;
+    let id = created["thread"]["id"].as_str().unwrap();
+    let saved = ok_json(app.post(&format!("/api/threads/{id}/settings"), &cookie,
+        json!({"operationId":"plan-settings-001","settings":{"mode":"plan","model":"fixture-model","effort":"low"}})).await).await;
+    assert_eq!(saved["settings"]["mode"], "plan");
+    let call = app
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .find(|call| call["method"] == "thread/settings/update")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        call["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "low"
+    );
+    assert!(call["params"]["collaborationMode"]["settings"]["developer_instructions"].is_null());
+    app.backend.state.lock().unwrap().turns.insert(
+        id.into(),
+        vec![json!({"id":"plan-source","status":"completed","items":[
+            {"id":"plan-old","type":"plan","text":"被替换的草稿"},
+            {"id":"plan-final","type":"plan","text":"# 已确认方案\n\n1. 修改接口\n2. 验证功能"}
+        ]})],
+    );
+    let path = format!("/api/threads/{id}/execute-plan");
+    assert_eq!(app.post(&path, &cookie, json!({"operationId":"plan-stale-00001","sourceTurnId":"plan-source","planItemId":"plan-old"})).await.status(), StatusCode::CONFLICT);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    let body = json!({"operationId":"plan-execute-001","sourceTurnId":"plan-source","planItemId":"plan-final"});
+    let other = json!({"operationId":"plan-execute-002","sourceTurnId":"plan-source","planItemId":"plan-final"});
+    let (first, second) = tokio::join!(
+        app.post(&path, &cookie, body.clone()),
+        app.post(&path, &cookie, other)
+    );
+    let result = ok_json(first).await;
+    assert_eq!(result, ok_json(second).await);
+    assert_eq!(result["settings"]["mode"], "default");
+    assert_eq!(app.backend.count("turn/start"), 1);
+    let call = app
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .find(|call| call["method"] == "turn/start")
+        .unwrap()
+        .clone();
+    assert_eq!(call["params"]["collaborationMode"]["mode"], "default");
+    assert_eq!(
+        call["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "low"
+    );
+    assert!(call["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("# 已确认方案"));
+    assert!(!call["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("被替换的草稿"));
+    let detail = ok_json(app.get(&format!("/api/threads/{id}"), &cookie).await).await;
+    assert_eq!(detail["thread"]["settings"]["mode"], "default");
+    ok_json(app.post(&path, &cookie, body).await).await;
+    assert_eq!(app.backend.count("turn/start"), 1);
+    // 只重启网关，保留上游与台账；另一台手机的新操作编号也不能重复派发。
+    app.restart().await;
+    let cookie = app.login().await;
+    let replay = ok_json(app.post(&path, &cookie, json!({"operationId":"plan-after-restart","sourceTurnId":"plan-source","planItemId":"plan-final"})).await).await;
+    assert_eq!(replay, result);
+    assert_eq!(app.backend.count("turn/start"), 1);
+    app.shutdown().await;
+}
+
+/// 网关重启时尚未拿到回执的计划维持 unknown，新手机操作也必须保持 unknown，不能重发。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_pending_ledger_survives_restart_without_dispatch_or_false_failure() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"plan-pending-create"}),
+        )
+        .await,
+    )
+    .await;
+    let id = created["thread"]["id"].as_str().unwrap();
+    app.shutdown().await;
+    let identity = json!({"action":"execute-plan-once","threadId":id,"sourceTurnId":"source","planItemId":"final"});
+    let key = format!("plan-{:x}", Sha256::digest(identity.to_string().as_bytes()));
+    let path = app._directory.path().join("operations.json");
+    let mut ledger: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    ledger[key] = json!({"fingerprint":codex_remote::storage::payload_fingerprint(&identity).unwrap(),"status":"pending","createdAt":1});
+    tokio::fs::write(path, serde_json::to_vec(&ledger).unwrap())
+        .await
+        .unwrap();
+    app.restart().await;
+    let cookie = app.login().await;
+    for operation in ["plan-pending-retry1", "plan-pending-retry2"] {
+        let response = app
+            .post(
+                &format!("/api/threads/{id}/execute-plan"),
+                &cookie,
+                json!({"operationId":operation,"sourceTurnId":"source","planItemId":"final"}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "RESULT_UNKNOWN"
+        );
+        let status = ok_json(
+            app.get(&format!("/api/operations/{operation}"), &cookie)
+                .await,
+        )
+        .await;
+        assert_eq!(status["status"], "unknown");
+    }
+    assert_eq!(app.backend.count("turn/start"), 0);
+    app.shutdown().await;
+}
+
+/// 缺失模式能力的旧后端、未完成计划、过期轮次及直接传入模式对象都不能启动执行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_rejects_unsupported_and_incomplete_sources() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"plan-reject-create"}),
+        )
+        .await,
+    )
+    .await;
+    let id = created["thread"]["id"].as_str().unwrap();
+    app.backend
+        .state
+        .lock()
+        .unwrap()
+        .settings
+        .get_mut(id)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("collaborationMode");
+    assert_eq!(
+        app.post(
+            &format!("/api/threads/{id}/settings"),
+            &cookie,
+            json!({"operationId":"plan-unsupported1","settings":{"mode":"plan"}})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(app.post(&format!("/api/threads/{id}/settings"), &cookie,
+        json!({"operationId":"plan-injection001","settings":{"collaborationMode":{"mode":"plan"}}})).await.status(), StatusCode::BAD_REQUEST);
+    for (index, status) in ["inProgress", "failed", "interrupted", "completed"]
+        .iter()
+        .enumerate()
+    {
+        app.backend.state.lock().unwrap().turns.insert(id.into(), vec![json!({"id":"source","status":status,"items":[{"id":"final","type":"plan","text":"方案"}]})]);
+        assert_eq!(app.post(&format!("/api/threads/{id}/execute-plan"), &cookie,
+            json!({"operationId":format!("plan-invalid-{index:04}"),"sourceTurnId":"source","planItemId":"final"})).await.status(), StatusCode::CONFLICT);
+    }
+    assert_eq!(app.backend.count("turn/start"), 0);
     app.shutdown().await;
 }
 
@@ -886,9 +1075,14 @@ fn handle_rpc(
         "initialize" => json!({"userAgent":"http-contract-app-server"}),
         "account/rateLimits/read" => {
             if state.rate_limits_error {
-                return Some(json!({"id":id,"error":{"code":-32601,"message":"private-account-token"}}));
+                return Some(
+                    json!({"id":id,"error":{"code":-32601,"message":"private-account-token"}}),
+                );
             }
-            state.rate_limits.clone().unwrap_or(json!({"rateLimits":{}}))
+            state
+                .rate_limits
+                .clone()
+                .unwrap_or(json!({"rateLimits":{}}))
         }
         "fs/getMetadata" | "fs/readFile" => {
             let path = params["path"].as_str().unwrap();
@@ -921,7 +1115,13 @@ fn handle_rpc(
         "thread/settings/update" => {
             let thread_id = params["threadId"].as_str().unwrap();
             let mut settings = state.settings.get(thread_id).cloned().unwrap_or(json!({}));
-            for key in ["model", "effort", "approvalsReviewer", "approvalPolicy"] {
+            for key in [
+                "model",
+                "effort",
+                "approvalsReviewer",
+                "approvalPolicy",
+                "collaborationMode",
+            ] {
                 if let Some(value) = params.get(key) {
                     settings[key] = value.clone();
                 }
@@ -1001,6 +1201,8 @@ fn handle_rpc(
             let mut settings = json!({"model":params["model"].as_str().unwrap_or("fixture-model"),
                 "effort":params["config"]["model_reasoning_effort"].as_str().unwrap_or("high"),
                 "approvalsReviewer":params["approvalsReviewer"].as_str().unwrap_or("user"),"approvalPolicy":"on-request"});
+            // 模拟安装版返回的实际模式，而不是由网关臆造 default。
+            settings["collaborationMode"] = json!({"mode":"default","settings":{"model":settings["model"],"reasoning_effort":settings["effort"],"developer_instructions":null}});
             if let Some(reviewer) = &state.enforced_reviewer {
                 settings["approvalsReviewer"] = json!(reviewer);
             }
@@ -1013,6 +1215,11 @@ fn handle_rpc(
             state.starts += 1;
             let turn_id = format!("turn-{}", state.starts);
             let thread_id = params["threadId"].as_str().unwrap();
+            // turn/start 中的模式覆盖会话后续默认，执行计划无需另外切换一次。
+            if let Some(mode) = params.get("collaborationMode") {
+                state.settings.entry(thread_id.into()).or_insert(json!({}))["collaborationMode"] =
+                    mode.clone();
+            }
             let turn = json!({"id":turn_id,"status":"inProgress","items":[{"id":"user-message","type":"userMessage","content":params["input"]}]});
             state.turns.insert(thread_id.into(), vec![turn.clone()]);
             let _ = events
@@ -1072,6 +1279,60 @@ struct Harness {
 }
 
 impl Harness {
+    /// 保留模拟后端与磁盘目录，仅重建真实 HTTP 网关，验证跨进程的计划去重语义。
+    async fn restart(&mut self) {
+        if self.task.is_some() {
+            self.shutdown().await;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = server::Config {
+            runtime: self._directory.path().to_owned(),
+            host: "127.0.0.1".into(),
+            port,
+            tls: None,
+            web_enabled: true,
+            open_browser: false,
+            password: Some(self.password.clone()),
+        };
+        let attached = AttachedConnection {
+            url: self.backend.url.clone(),
+            token: TOKEN.into(),
+            binary: self._directory.path().join("unused-codex.exe"),
+            owner_pid: std::process::id(),
+            engine_pid: std::process::id(),
+            record_path: self._directory.path().join("fixture-record.json"),
+        };
+        let (stop, stopped) = oneshot::channel();
+        self.task = Some(tokio::spawn(server::run(
+            config,
+            attached,
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        )));
+        self.stop = Some(stop);
+        self.base = format!("http://127.0.0.1:{port}");
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(response) = self
+                    .client
+                    .get(format!("{}/api/session", self.base))
+                    .send()
+                    .await
+                {
+                    if response.status() == StatusCode::OK {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("重启后的网关未就绪");
+    }
     async fn start() -> Self {
         // 原有静态资源契约显式启用网页；APP 默认模式由独立用例验证。
         Self::start_with_web(true).await
@@ -1285,7 +1546,10 @@ async fn ok_json(response: Response) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_info_contract_projects_quota_and_only_invalidates_on_sparse_notifications() {
     let mut app = Harness::start_with_web(false).await;
-    assert_eq!(app.get("/api/codex-info", "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.get("/api/codex-info", "").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(app.backend.count("account/rateLimits/read"), 0);
     let cookie = app.login().await;
     app.backend.state.lock().unwrap().rate_limits = Some(json!({
@@ -1309,24 +1573,38 @@ async fn codex_info_contract_projects_quota_and_only_invalidates_on_sparse_notif
 
     let mut stream = app.sse(&cookie).await;
     stream.matching(|v| v["kind"] == "resync").await;
-    for (method, clear) in [("account/rateLimits/updated", false), ("account/updated", true)] {
+    for (method, clear) in [
+        ("account/rateLimits/updated", false),
+        ("account/updated", true),
+    ] {
         app.backend.events.send(json!({"method":method,"params":{"rateLimits":{"primary":{"usedPercent":30}},"private":"hidden"}})).unwrap();
-        let event = stream.matching(|v| v["kind"] == "codex-info-invalidated").await;
-        assert_eq!(event, json!({"kind":"codex-info-invalidated","clear":clear}));
+        let event = stream
+            .matching(|v| v["kind"] == "codex-info-invalidated")
+            .await;
+        assert_eq!(
+            event,
+            json!({"kind":"codex-info-invalidated","clear":clear})
+        );
     }
     // 单桶旧协议继续可用；未返回重置卡与明确零张不能混淆。
-    app.backend.state.lock().unwrap().rate_limits = Some(json!({"rateLimits":{"secondary":{"usedPercent":7,"windowDurationMins":10080}}}));
+    app.backend.state.lock().unwrap().rate_limits =
+        Some(json!({"rateLimits":{"secondary":{"usedPercent":7,"windowDurationMins":10080}}}));
     let old = ok_json(app.get("/api/codex-info", &cookie).await).await;
     assert_eq!(old["weekly"]["remainingPercent"], 93);
     assert!(old["resetCredits"].is_null());
-    app.backend.state.lock().unwrap().rate_limits = Some(json!({"rateLimits":{},"rateLimitResetCredits":{"availableCount":0,"credits":[]}}));
+    app.backend.state.lock().unwrap().rate_limits =
+        Some(json!({"rateLimits":{},"rateLimitResetCredits":{"availableCount":0,"credits":[]}}));
     let zero = ok_json(app.get("/api/codex-info", &cookie).await).await;
     assert!(zero["weekly"].is_null());
     assert_eq!(zero["resetCredits"]["availableCount"], 0);
     app.backend.state.lock().unwrap().rate_limits_error = true;
     let response = app.get("/api/codex-info", &cookie).await;
     assert!(!response.status().is_success());
-    assert!(!response.text().await.unwrap().contains("private-account-token"));
+    assert!(!response
+        .text()
+        .await
+        .unwrap()
+        .contains("private-account-token"));
     assert_eq!(app.backend.count("turn/start"), 0);
     drop(stream);
     app.shutdown().await;
