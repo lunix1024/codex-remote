@@ -9,6 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # 仅使用透明度、位移与缩放效果；无障碍降级由统一动效组件处理。
+  flutter_animate: ^4.5.2
   flutter_markdown_plus: ^1.0.12
   flutter_secure_storage: ^11.2.0
   image: ^4.13.1

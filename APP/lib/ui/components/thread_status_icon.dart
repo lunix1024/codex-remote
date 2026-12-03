@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../thread_activity.dart';
+import '../motion/remote_motion.dart';
 
 /// 小图标和文字共同表达状态；语义颜色兼顾深浅色主题，并保留读屏与长按说明。
 /// 执行图标缓慢旋转，系统减少动画或侧栏隐藏时停止 ticker。
@@ -87,7 +88,12 @@ class _ThreadStatusIconState extends State<ThreadStatusIcon>
               turns: widget.indicator.phase == ThreadPhase.running
                   ? rotation
                   : const AlwaysStoppedAnimation(0),
-              child: glyph,
+              child: RemoteSwap(
+                child: KeyedSubtree(
+                  key: ValueKey(widget.indicator.phase),
+                  child: glyph,
+                ),
+              ),
             ),
           ),
         ),

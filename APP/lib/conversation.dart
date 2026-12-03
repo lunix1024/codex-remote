@@ -17,6 +17,7 @@ import 'ui/theme/remote_theme.dart';
 import 'ui/components/measure_size.dart';
 import 'ui/components/press_feedback.dart';
 import 'ui/components/attachment_tile.dart';
+import 'ui/motion/remote_motion.dart';
 export 'attachments.dart' show hostPath;
 
 /// 对话列表保存滚动位置；只有用户接近底部时才跟随流式回复，阅读历史不会被抢走。
@@ -32,6 +33,11 @@ class _ConversationState extends State<Conversation> {
   final scroll = ScrollController();
   final input = TextEditingController();
   String? threadId;
+  String? _host;
+  final _seenMessages = <String>{};
+  final _seenTurns = <String>{};
+  final _enteringMessages = <String>{};
+  bool _baselineReady = false;
   bool follow = true;
   bool _userScrolling = false;
   int _threadGeneration = 0;
@@ -92,6 +98,9 @@ class _ConversationState extends State<Conversation> {
         Scaffold.maybeOf(context)?.isDrawerOpen == true) {
       return;
     }
+    if (!RemoteEntrance.settledOf(_timelineKey.currentContext ?? context)) {
+      return;
+    }
     final w = widget.w;
     final last = w.turns.lastOrNull;
     if (last?['status'] == 'completed' &&
@@ -108,6 +117,8 @@ class _ConversationState extends State<Conversation> {
       _readCheckPending = false;
       _markLatestVisible();
     });
+    // 入场完成通知可能发生在帧末；主动安排下一帧，避免未读确认悬空到下一次操作。
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   /// 手指开始拖动即暂停跟随，等拖动和惯性结束后再判断是否回到了底部。
@@ -208,13 +219,19 @@ class _ConversationState extends State<Conversation> {
   @override
   Widget build(BuildContext context) {
     final w = widget.w;
-    final changed = threadId != w.selected?['id'];
+    final changed = threadId != w.selected?['id'] || _host != w.address;
     if (changed) {
       threadId = w.selected?['id'];
+      _host = w.address;
+      _seenMessages.clear();
+      _seenTurns.clear();
+      _enteringMessages.clear();
+      _baselineReady = false;
       _threadGeneration++;
       _userScrolling = false;
       follow = true;
     }
+    _trackMessageEntrances(w);
     if (input.text != w.draft) {
       input.value = TextEditingValue(
         text: w.draft,
@@ -299,34 +316,39 @@ class _ConversationState extends State<Conversation> {
                       onNotification: _onTimelineScroll,
                       child: RefreshIndicator(
                         onRefresh: w.refreshDetail,
-                        child: KeyedSubtree(
-                          key: _timelineKey,
-                          child: ListView(
-                            key: const ValueKey('chat-timeline'),
-                            controller: scroll,
-                            physics: const AlwaysScrollableScrollPhysics(),
-                            // 上翻正文时收起键盘，草稿保留在工作台中。
-                            keyboardDismissBehavior:
-                                ScrollViewKeyboardDismissBehavior.onDrag,
-                            padding: EdgeInsets.fromLTRB(
-                              RemoteTheme.gutter,
-                              widget.topInset + 16,
-                              RemoteTheme.gutter,
-                              _dockHeight + 24,
-                            ),
-                            children: [
-                              if (w.loadingDetail && w.turns.isEmpty)
-                                const LinearProgressIndicator(minHeight: 2),
-                              if (w.detailError.isNotEmpty)
-                                ListTile(
-                                  title: Text(w.detailError),
-                                  trailing: TextButton(
-                                    onPressed: w.refreshDetail,
-                                    child: const Text('重试'),
+                        child: RemoteEntrance(
+                          identity: (w.address, threadId),
+                          offset: 6,
+                          onComplete: _scheduleReadCheck,
+                          child: KeyedSubtree(
+                            key: _timelineKey,
+                            child: ListView(
+                              key: const ValueKey('chat-timeline'),
+                              controller: scroll,
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              // 上翻正文时收起键盘，草稿保留在工作台中。
+                              keyboardDismissBehavior:
+                                  ScrollViewKeyboardDismissBehavior.onDrag,
+                              padding: EdgeInsets.fromLTRB(
+                                RemoteTheme.gutter,
+                                widget.topInset + 16,
+                                RemoteTheme.gutter,
+                                _dockHeight + 24,
+                              ),
+                              children: [
+                                if (w.loadingDetail && w.turns.isEmpty)
+                                  const LinearProgressIndicator(minHeight: 2),
+                                if (w.detailError.isNotEmpty)
+                                  ListTile(
+                                    title: Text(w.detailError),
+                                    trailing: TextButton(
+                                      onPressed: w.refreshDetail,
+                                      child: const Text('重试'),
+                                    ),
                                   ),
-                                ),
-                              ...children,
-                            ],
+                                ...children,
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -368,34 +390,35 @@ class _ConversationState extends State<Conversation> {
             right: 16,
             child: ValueListenableBuilder<bool>(
               valueListenable: _showLatest,
-              builder: (context, visible, _) => visible
-                  ? PressFeedback(
-                      child: GlassPanel(
-                        radius: 24,
-                        padding: EdgeInsets.zero,
-                        child: IconButton(
-                          tooltip: '回到最新消息',
-                          onPressed: () {
-                            follow = true;
-                            // 系统要求减少动态效果时直接定位；animateTo 不接受零时长。
-                            if (MediaQuery.disableAnimationsOf(context)) {
-                              scroll.jumpTo(scroll.position.maxScrollExtent);
-                              return;
-                            }
-                            scroll.animateTo(
-                              scroll.position.maxScrollExtent,
-                              duration: RemoteTheme.motion(
-                                context,
-                                RemoteTheme.structural,
-                              ),
-                              curve: Curves.easeOutCubic,
-                            );
-                          },
-                          icon: const Icon(Icons.arrow_downward),
-                        ),
-                      ),
-                    )
-                  : const SizedBox.shrink(),
+              builder: (context, visible, _) => RemoteVisibility(
+                visible: visible,
+                child: PressFeedback(
+                  child: GlassPanel(
+                    radius: 24,
+                    padding: EdgeInsets.zero,
+                    child: IconButton(
+                      tooltip: '回到最新消息',
+                      onPressed: () {
+                        follow = true;
+                        // 系统要求减少动态效果时直接定位；animateTo 不接受零时长。
+                        if (MediaQuery.disableAnimationsOf(context)) {
+                          scroll.jumpTo(scroll.position.maxScrollExtent);
+                          return;
+                        }
+                        scroll.animateTo(
+                          scroll.position.maxScrollExtent,
+                          duration: RemoteTheme.motion(
+                            context,
+                            RemoteTheme.structural,
+                          ),
+                          curve: Curves.easeOutCubic,
+                        );
+                      },
+                      icon: const Icon(Icons.arrow_downward),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
           Align(
@@ -420,15 +443,19 @@ class _ConversationState extends State<Conversation> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (w.requests.isNotEmpty)
-                        ConstrainedBox(
+                      RemoteVisibility(
+                        key: ValueKey(('requests', w.address, threadId)),
+                        visible: w.requests.any(
+                          (r) => r['status'] != 'resolved',
+                        ),
+                        child: ConstrainedBox(
                           constraints: BoxConstraints(
                             // 按键盘弹出后的实际可用高度分配审批区，短屏也留出消息输入空间。
                             maxHeight: constraints.maxHeight * .35,
                           ),
                           child: SingleChildScrollView(
                             padding: const EdgeInsets.symmetric(horizontal: 12),
-                            child: Column(
+                            child: RemoteItemGroup(
                               children: [
                                 for (final r in w.requests.where(
                                   (r) => r['status'] != 'resolved',
@@ -442,9 +469,12 @@ class _ConversationState extends State<Conversation> {
                             ),
                           ),
                         ),
+                      ),
                       // 活动条仅显示真实任务状态，停止动作仍由原工作台判断能力。
-                      if (w.active && constraints.maxHeight >= 400)
-                        Padding(
+                      RemoteVisibility(
+                        key: ValueKey(('activity', w.address, threadId)),
+                        visible: w.active && constraints.maxHeight >= 400,
+                        child: Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 16,
                             vertical: 4,
@@ -476,6 +506,7 @@ class _ConversationState extends State<Conversation> {
                             ),
                           ),
                         ),
+                      ),
                       if (w.capable('send'))
                         Align(
                           alignment: Alignment.centerLeft,
@@ -523,10 +554,24 @@ class _ConversationState extends State<Conversation> {
                                     child: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        if (w.draftAttachments.isNotEmpty)
-                                          DraftAttachmentStrip(w: w),
-                                        if (w.uploadLabel.isNotEmpty)
-                                          Padding(
+                                        RemoteVisibility(
+                                          key: ValueKey((
+                                            'drafts',
+                                            w.address,
+                                            threadId,
+                                          )),
+                                          visible:
+                                              w.draftAttachments.isNotEmpty,
+                                          child: DraftAttachmentStrip(w: w),
+                                        ),
+                                        RemoteVisibility(
+                                          key: ValueKey((
+                                            'upload',
+                                            w.address,
+                                            threadId,
+                                          )),
+                                          visible: w.uploadLabel.isNotEmpty,
+                                          child: Padding(
                                             padding: const EdgeInsets.symmetric(
                                               horizontal: 12,
                                               vertical: 6,
@@ -551,6 +596,7 @@ class _ConversationState extends State<Conversation> {
                                               ],
                                             ),
                                           ),
+                                        ),
                                         Row(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.end,
@@ -622,6 +668,7 @@ class _ConversationState extends State<Conversation> {
                                               ),
                                             const SizedBox(width: 4),
                                             PressFeedback(
+                                              enabled: w.canSend,
                                               child: FilledButton(
                                                 style: FilledButton.styleFrom(
                                                   padding:
@@ -635,19 +682,17 @@ class _ConversationState extends State<Conversation> {
                                                         w.send();
                                                       }
                                                     : null,
-                                                child: AnimatedSwitcher(
-                                                  duration:
-                                                      MediaQuery.of(context)
-                                                          .disableAnimations
-                                                      ? Duration.zero
-                                                      : RemoteTheme.quick,
+                                                child: RemoteSwap(
                                                   child: Text(
                                                     w.preparingSend
                                                         ? '上传中…'
                                                         : w.active
                                                         ? '追加'
                                                         : '发送',
-                                                    key: ValueKey(w.active),
+                                                    key: ValueKey((
+                                                      w.preparingSend,
+                                                      w.active,
+                                                    )),
                                                   ),
                                                 ),
                                               ),
@@ -669,6 +714,39 @@ class _ConversationState extends State<Conversation> {
         ],
       ),
     );
+  }
+
+  /// 只把当前会话末尾的真实新增消息标为入场候选。首屏历史、上翻分页、后台更新
+  /// 都直接展示；记录内容首次可见的 ID，空的流式占位不会提前消耗入场机会。
+  void _trackMessageEntrances(Workbench w) {
+    if (!follow || !w.foreground) _enteringMessages.clear();
+    final lastKnown = w.turns.lastIndexWhere(
+      (turn) => _seenTurns.contains(turn['id']?.toString()),
+    );
+    for (var index = 0; index < w.turns.length; index++) {
+      final turn = w.turns[index];
+      final turnId = turn['id']?.toString();
+      final atTail = index >= lastKnown;
+      for (final item in objects(turn['items'])) {
+        final id = item['id']?.toString();
+        final type = item['type'];
+        if (id == null || !['userMessage', 'agentMessage'].contains(type)) {
+          continue;
+        }
+        if (type == 'agentMessage' && readable(item['text']).isEmpty) continue;
+        if (_seenMessages.add(id) &&
+            _baselineReady &&
+            atTail &&
+            !w.loadingDetail &&
+            !w.loadingOlder &&
+            follow &&
+            w.foreground) {
+          _enteringMessages.add(id);
+        }
+      }
+      if (turnId != null) _seenTurns.add(turnId);
+    }
+    if (!w.loadingDetail) _baselineReady = true;
   }
 
   Future<void> _chooseAttachment(BuildContext context, Workbench w) async {
@@ -721,7 +799,20 @@ class _ConversationState extends State<Conversation> {
       if (['userMessage', 'agentMessage'].contains(type)) {
         flush();
         result.add(
-          Message(key: ValueKey('${threadId}_${item['id']}'), item: item, w: w),
+          RemoteEntrance(
+            key: ValueKey(('message-motion', threadId, item['id'])),
+            identity: item['id'],
+            enabled: _enteringMessages.contains(item['id']?.toString()),
+            onComplete: () {
+              _enteringMessages.remove(item['id']?.toString());
+              _scheduleReadCheck();
+            },
+            child: Message(
+              key: ValueKey('${threadId}_${item['id']}'),
+              item: item,
+              w: w,
+            ),
+          ),
         );
       } else {
         tools.add(item);
@@ -895,9 +986,7 @@ class ToolGroup extends StatelessWidget {
         visualDensity: VisualDensity.compact,
         iconColor: Theme.of(context).colorScheme.onSurfaceVariant,
         collapsedIconColor: Theme.of(context).colorScheme.onSurfaceVariant,
-        expansionAnimationStyle: AnimationStyle(
-          duration: RemoteTheme.motion(context, RemoteTheme.structural),
-        ),
+        expansionAnimationStyle: RemoteMotion.style(context),
         title: Text(
           '执行过程 · ${items.length} 项',
           style: TextStyle(
@@ -1096,7 +1185,7 @@ Future<void> showAttachment(
               ['http', 'https'].contains(uri?.scheme)
           ? imageSource(source, cwd, name: name, allowBare: bareImage)
           : fileSource(source, cwd, name: name));
-  await showDialog<void>(
+  await showRemoteDialog<void>(
     context: context,
     builder: (_) => AttachmentPreview(w: w, source: resolved),
   );

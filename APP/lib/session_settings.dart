@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'api.dart';
 import 'workbench.dart';
 import 'ui/theme/remote_theme.dart';
+import 'ui/motion/remote_motion.dart';
 
 /// 显示名只用于界面；保存、创建和请求始终使用主机返回的原始模型编号。
 /// 目录尚未加载或模型已下架时保留编号，避免用臆测的名称替换真实设置。
@@ -102,26 +103,30 @@ class SessionSettingsFields extends StatelessWidget {
           },
         ),
         const SizedBox(height: 16),
-        DropdownButtonFormField<String>(
-          key: ValueKey('effort-$model-$effort'),
-          initialValue: effort,
-          isExpanded: true,
-          decoration: const InputDecoration(labelText: '思考强度'),
-          items: [
-            if (effort.isEmpty)
-              const DropdownMenuItem(value: '', child: Text('模型默认')),
-            for (final item in efforts)
-              DropdownMenuItem(value: item, child: Text(effortLabel(item))),
-          ],
-          onChanged: (item) {
-            final next = {...value};
-            if (item == null || item.isEmpty) {
-              next.remove('effort');
-            } else {
-              next['effort'] = item;
-            }
-            onChanged(next);
-          },
+        RemoteEntrance(
+          identity: model,
+          offset: 4,
+          child: DropdownButtonFormField<String>(
+            key: ValueKey('effort-$model-$effort'),
+            initialValue: effort,
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: '思考强度'),
+            items: [
+              if (effort.isEmpty)
+                const DropdownMenuItem(value: '', child: Text('模型默认')),
+              for (final item in efforts)
+                DropdownMenuItem(value: item, child: Text(effortLabel(item))),
+            ],
+            onChanged: (item) {
+              final next = {...value};
+              if (item == null || item.isEmpty) {
+                next.remove('effort');
+              } else {
+                next['effort'] = item;
+              }
+              onChanged(next);
+            },
+          ),
         ),
         const SizedBox(height: 16),
         DropdownButtonFormField<String>(
@@ -190,8 +195,9 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
                       ? (_) {}
                       : (value) => update(() => draft = value),
                 ),
-                if (saveError.isNotEmpty)
-                  Padding(
+                RemoteVisibility(
+                  visible: saveError.isNotEmpty,
+                  child: Padding(
                     padding: const EdgeInsets.only(top: 12),
                     child: Text(
                       saveError,
@@ -200,6 +206,7 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
                       ),
                     ),
                   ),
+                ),
                 if (w.active)
                   const Padding(
                     padding: EdgeInsets.only(top: 12),
@@ -237,7 +244,9 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
                       });
                     }
                   },
-            child: Text(saving ? '保存中…' : '保存设置'),
+            child: RemoteSwap(
+              child: Text(saving ? '保存中…' : '保存设置', key: ValueKey(saving)),
+            ),
           ),
         ],
       ),

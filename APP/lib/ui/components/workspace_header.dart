@@ -5,6 +5,7 @@ import '../../workbench.dart';
 import '../theme/remote_theme.dart';
 import 'press_feedback.dart';
 import 'thread_details_sheet.dart';
+import '../motion/remote_motion.dart';
 
 /// 顶栏覆盖在消息上方。只监听调用方传入的工作台，不缓存模型设置或任务状态。
 /// 标题详情聚焦会话与项目；原有连接小点继续显示，右侧保留刷新和新建入口。
@@ -25,6 +26,7 @@ class WorkspaceHeader extends StatelessWidget {
     required VoidCallback? onPressed,
     bool busy = false,
   }) => PressFeedback(
+    enabled: onPressed != null,
     child: GlassPanel(
       grouped: true,
       radius: 24,
@@ -35,13 +37,16 @@ class WorkspaceHeader extends StatelessWidget {
         child: IconButton(
           tooltip: label,
           onPressed: onPressed,
-          icon: busy
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : Icon(icon, size: 22),
+          icon: RemoteSwap(
+            child: busy
+                ? const SizedBox(
+                    key: ValueKey('busy'),
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(icon, key: ValueKey(icon), size: 22),
+          ),
         ),
       ),
     ),
@@ -81,6 +86,7 @@ class WorkspaceHeader extends StatelessWidget {
                   ],
                   Expanded(
                     child: PressFeedback(
+                      enabled: selected != null,
                       child: GlassPanel(
                         grouped: true,
                         radius: 26,

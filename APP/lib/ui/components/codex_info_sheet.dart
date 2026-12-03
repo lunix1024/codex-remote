@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../api.dart';
 import '../../workbench.dart';
 import '../theme/remote_theme.dart';
+import '../motion/remote_motion.dart';
 
 /// 会话栏入口不依赖当前会话；圆环始终表示当前主机账户的周剩余额度。
 class CodexInfoButton extends StatelessWidget {
@@ -231,12 +232,17 @@ class _CodexInfoSheetState extends State<_CodexInfoSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (info.loading) ...[
-                const LinearProgressIndicator(minHeight: 2),
-                const SizedBox(height: 16),
-              ],
-              if (info.error.isNotEmpty)
-                _InfoField(label: '读取提示', value: info.error),
+              RemoteVisibility(
+                visible: info.loading,
+                child: const Padding(
+                  padding: EdgeInsets.only(bottom: 16),
+                  child: LinearProgressIndicator(minHeight: 2),
+                ),
+              ),
+              RemoteVisibility(
+                visible: info.error.isNotEmpty,
+                child: _InfoField(label: '读取提示', value: info.error),
+              ),
               if (data != null && info.stale)
                 const _InfoField(label: '数据状态', value: '数据可能已过期，请刷新后查看。'),
               if (data == null && !info.loading && info.error.isEmpty)
@@ -319,7 +325,12 @@ class _CodexInfoSheetState extends State<_CodexInfoSheet> {
           FilledButton.tonalIcon(
             onPressed: info.loading ? null : info.refresh,
             icon: const Icon(Icons.refresh),
-            label: Text(info.loading ? '刷新中…' : '刷新'),
+            label: RemoteSwap(
+              child: Text(
+                info.loading ? '刷新中…' : '刷新',
+                key: ValueKey(info.loading),
+              ),
+            ),
           ),
         ],
       );

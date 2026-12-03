@@ -10,6 +10,8 @@ import 'attachments.dart';
 import 'attachment_download.dart';
 import 'outgoing_attachment.dart' show largeAttachmentThreshold;
 import 'workbench.dart';
+import 'ui/motion/remote_motion.dart';
+import 'ui/theme/remote_theme.dart';
 
 String imageSize(int size) => size < 1024 * 1024
     ? '${(size / 1024).ceil()} KB'
@@ -119,7 +121,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
   Future<bool> _confirmDownload(int size) async {
     if (size <= largeAttachmentThreshold) return true;
     if (!mounted) return false;
-    return await showDialog<bool>(
+    return await showRemoteDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
             title: const Text('下载大文件？'),
@@ -229,7 +231,12 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
                       ),
                     )
                   : const Icon(Icons.download_outlined),
-              label: Text(_downloading ? '正在下载…' : '下载'),
+              label: RemoteSwap(
+                child: Text(
+                  _downloading ? '正在下载…' : '下载',
+                  key: ValueKey(_downloading),
+                ),
+              ),
             ),
           const SizedBox(width: 8),
         ],
@@ -243,109 +250,111 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
             )
           : FutureBuilder<FilePayload>(
               future: _future,
-              builder: (context, snapshot) {
-                // FutureBuilder 在新请求等待期间保留旧结果，不能显示旧错误或将旧预览标成原图。
-                if (snapshot.connectionState != ConnectionState.done) {
-                  return _loading();
-                }
-                if (snapshot.hasError) {
-                  return Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text('无法预览：${snapshot.error}'),
-                          const SizedBox(height: 16),
-                          Wrap(
-                            spacing: 8,
-                            children: [
-                              OutlinedButton(
-                                onPressed: _retry,
-                                child: const Text('重试'),
-                              ),
-                              if (_preview?.compressed == true && _showOriginal)
-                                TextButton(
-                                  onPressed: _previewView,
-                                  child: const Text('返回压缩图'),
-                                )
-                              else if (widget.source.image && !_showOriginal)
-                                TextButton(
-                                  onPressed: _originalView,
-                                  child: const Text('查看原图'),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                }
-                if (!snapshot.hasData) return _loading();
-                final file = snapshot.data!;
-                if (file.mime.startsWith('image/')) {
-                  return Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '${file.compressed && !_showOriginal ? '压缩预览' : '原图'} · ${imageSize(file.bytes.length)}',
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ),
-                            if (!_showOriginal && file.compressed)
-                              TextButton(
-                                onPressed: _originalView,
-                                child: Text(
-                                  '查看原图（${imageSize(file.originalSize)}）',
-                                ),
-                              ),
-                            if (_showOriginal && _preview?.compressed == true)
-                              TextButton(
-                                onPressed: _previewView,
-                                child: const Text('返回压缩图'),
-                              ),
-                          ],
-                        ),
-                      ),
-                      Expanded(
-                        child: Center(
-                          child: InteractiveViewer(
-                            key: ValueKey(_showOriginal),
-                            maxScale: 6,
-                            child: Image.memory(
-                              file.bytes,
-                              errorBuilder: (_, _, _) => const Text('图片格式无法识别'),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                }
-                if (file.mime.startsWith('text/')) {
-                  return SingleChildScrollView(
-                    padding: const EdgeInsets.all(20),
-                    child: SelectableText(
-                      utf8.decode(file.bytes),
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 13,
-                      ),
-                    ),
-                  );
-                }
-                return const Center(child: Text('此文件格式暂不支持预览。'));
-              },
+              builder: (context, snapshot) => RemoteEntrance(
+                identity: (
+                  snapshot.connectionState == ConnectionState.done,
+                  snapshot.hasError,
+                  _showOriginal,
+                ),
+                offset: 4,
+                child: _previewContent(context, snapshot),
+              ),
             ),
     ),
   );
+
+  Widget _previewContent(
+    BuildContext context,
+    AsyncSnapshot<FilePayload> snapshot,
+  ) {
+    // FutureBuilder 在新请求等待期间保留旧结果，不能显示旧错误或将旧预览标成原图。
+    if (snapshot.connectionState != ConnectionState.done) {
+      return _loading();
+    }
+    if (snapshot.hasError) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('无法预览：${snapshot.error}'),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 8,
+                children: [
+                  OutlinedButton(onPressed: _retry, child: const Text('重试')),
+                  if (_preview?.compressed == true && _showOriginal)
+                    TextButton(
+                      onPressed: _previewView,
+                      child: const Text('返回压缩图'),
+                    )
+                  else if (widget.source.image && !_showOriginal)
+                    TextButton(
+                      onPressed: _originalView,
+                      child: const Text('查看原图'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (!snapshot.hasData) return _loading();
+    final file = snapshot.data!;
+    if (file.mime.startsWith('image/')) {
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${file.compressed && !_showOriginal ? '压缩预览' : '原图'} · ${imageSize(file.bytes.length)}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+                if (!_showOriginal && file.compressed)
+                  TextButton(
+                    onPressed: _originalView,
+                    child: Text('查看原图（${imageSize(file.originalSize)}）'),
+                  ),
+                if (_showOriginal && _preview?.compressed == true)
+                  TextButton(
+                    onPressed: _previewView,
+                    child: const Text('返回压缩图'),
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Center(
+              child: InteractiveViewer(
+                key: ValueKey(_showOriginal),
+                maxScale: 6,
+                child: Image.memory(
+                  file.bytes,
+                  errorBuilder: (_, _, _) => const Text('图片格式无法识别'),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    if (file.mime.startsWith('text/')) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: SelectableText(
+          utf8.decode(file.bytes),
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+        ),
+      );
+    }
+    return const Center(child: Text('此文件格式暂不支持预览。'));
+  }
 
   Widget _loading() => Center(
     child: Column(

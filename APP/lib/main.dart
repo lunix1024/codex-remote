@@ -14,6 +14,7 @@ import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
 import 'ui/components/thread_status_icon.dart';
 import 'ui/components/codex_info_sheet.dart';
+import 'ui/motion/remote_motion.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -32,7 +33,8 @@ class RemoteApp extends StatelessWidget {
     debugShowCheckedModeBanner: false,
     theme: RemoteTheme.build(Brightness.light),
     darkTheme: RemoteTheme.build(Brightness.dark),
-    builder: (context, child) => RemoteBackdrop(child: child!),
+    builder: (context, child) =>
+        RemoteMotionHost(child: RemoteBackdrop(child: child!)),
     home: Workspace(workbench: workbench),
   );
 }
@@ -148,152 +150,166 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: w,
-    builder: (context, _) {
-      if (w.restoring) {
-        return Scaffold(
-          body: SafeArea(
-            child: Center(
+    builder: (context, _) => RemoteEntrance(
+      identity: (w.restoring, w.ready, w.address),
+      offset: 6,
+      onComplete: w.emit,
+      child: _buildWorkspace(context),
+    ),
+  );
+
+  Widget _buildWorkspace(BuildContext context) {
+    if (w.restoring) {
+      return Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircularProgressIndicator(),
+                const SizedBox(height: 24),
+                const Text('正在使用上次的连接…'),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () {
+                    w.changeConnection();
+                    showHostManagement(context, w);
+                  },
+                  child: const Text('主机管理'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    if (!w.ready) return LoginPage(w: w);
+    final selected = w.selected;
+    final wide = MediaQuery.sizeOf(context).width >= 840;
+    final sidebar = ThreadList(w: w, onNew: _newThread);
+    final content = selected == null
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(28),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const CircularProgressIndicator(),
+                  const BrandMark(),
                   const SizedBox(height: 24),
-                  const Text('正在使用上次的连接…'),
-                  const SizedBox(height: 8),
-                  TextButton(
-                    onPressed: () {
-                      w.changeConnection();
-                      showHostManagement(context, w);
-                    },
-                    child: const Text('主机管理'),
+                  Text(
+                    '继续手头的事。',
+                    style: Theme.of(context).textTheme.headlineMedium,
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    '选择一个会话查看进展，\n或开始一项新任务。',
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 24),
+                  FilledButton.icon(
+                    onPressed: w.connected && w.pending('__new__') == null
+                        ? _newThread
+                        : null,
+                    icon: const Icon(Icons.add),
+                    label: const Text('新建会话'),
                   ),
                 ],
               ),
             ),
-          ),
-        );
-      }
-      if (!w.ready) return LoginPage(w: w);
-      final selected = w.selected;
-      final wide = MediaQuery.sizeOf(context).width >= 840;
-      final sidebar = ThreadList(w: w, onNew: _newThread);
-      final content = selected == null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(28),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const BrandMark(),
-                    const SizedBox(height: 24),
-                    Text(
-                      '继续手头的事。',
-                      style: Theme.of(context).textTheme.headlineMedium,
+          )
+        : Conversation(
+            w: w,
+            topInset:
+                (w.notice.isNotEmpty || !w.connected || w.operations.isNotEmpty
+                ? 0
+                : RemoteTheme.headerHeight(context)),
+          );
+    return Scaffold(
+      drawer: wide ? null : Drawer(child: RemoteBackdrop(child: sidebar)),
+      // 抽屉收起后重新检查聊天视口，只有此时实际露出的最新结果才可清除未读。
+      onDrawerChanged: (_) => w.emit(),
+      body: SafeArea(
+        top: false,
+        child: Row(
+          children: [
+            if (wide) SizedBox(width: 300, child: sidebar),
+            if (wide) const VerticalDivider(width: 1),
+            Expanded(
+              child: Stack(
+                children: [
+                  Padding(
+                    padding: EdgeInsets.only(
+                      top:
+                          selected == null ||
+                              w.notice.isNotEmpty ||
+                              !w.connected ||
+                              w.operations.isNotEmpty
+                          ? RemoteTheme.headerHeight(context)
+                          : 0,
                     ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      '选择一个会话查看进展，\n或开始一项新任务。',
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 24),
-                    FilledButton.icon(
-                      onPressed: w.connected && w.pending('__new__') == null
-                          ? _newThread
-                          : null,
-                      icon: const Icon(Icons.add),
-                      label: const Text('新建会话'),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : Conversation(
-              w: w,
-              topInset:
-                  (w.notice.isNotEmpty ||
-                      !w.connected ||
-                      w.operations.isNotEmpty
-                  ? 0
-                  : RemoteTheme.headerHeight(context)),
-            );
-      return Scaffold(
-        drawer: wide ? null : Drawer(child: RemoteBackdrop(child: sidebar)),
-        // 抽屉收起后重新检查聊天视口，只有此时实际露出的最新结果才可清除未读。
-        onDrawerChanged: (_) => w.emit(),
-        body: SafeArea(
-          top: false,
-          child: Row(
-            children: [
-              if (wide) SizedBox(width: 300, child: sidebar),
-              if (wide) const VerticalDivider(width: 1),
-              Expanded(
-                child: Stack(
-                  children: [
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top:
-                            selected == null ||
-                                w.notice.isNotEmpty ||
-                                !w.connected ||
-                                w.operations.isNotEmpty
-                            ? RemoteTheme.headerHeight(context)
-                            : 0,
-                      ),
-                      child: Column(
-                        children: [
-                          if (w.notice.isNotEmpty)
-                            Material(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .secondaryContainer,
-                              child: ListTile(
-                                dense: true,
-                                title: Text(w.notice),
-                                trailing: IconButton(
-                                  tooltip: '关闭提示',
-                                  icon: const Icon(Icons.close),
-                                  onPressed: w.dismissNotice,
-                                ),
+                    child: Column(
+                      children: [
+                        RemoteVisibility(
+                          visible: w.notice.isNotEmpty,
+                          child: Material(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .secondaryContainer,
+                            child: ListTile(
+                              dense: true,
+                              title: Text(w.notice),
+                              trailing: IconButton(
+                                tooltip: '关闭提示',
+                                icon: const Icon(Icons.close),
+                                onPressed: w.dismissNotice,
                               ),
                             ),
-                          if (!w.connected)
-                            Padding(
-                              padding: const EdgeInsets.all(10),
-                              child: Text(
-                                !w.streamConnected
-                                    ? '实时连接断开，正在重连。草稿已保留。'
-                                    : '主机尚未连接 Codex 桌面，暂时无法发送。',
-                              ),
+                          ),
+                        ),
+                        RemoteVisibility(
+                          visible: !w.connected,
+                          child: Padding(
+                            padding: const EdgeInsets.all(10),
+                            child: Text(
+                              !w.streamConnected
+                                  ? '实时连接断开，正在重连。草稿已保留。'
+                                  : '主机尚未连接 Codex 桌面，暂时无法发送。',
                             ),
-                          for (final op in w.operations.where(
-                            (op) =>
-                                op['threadId'] == '__new__' ||
-                                op['threadId'] == selected?['id'],
-                          ))
-                            PendingOperation(w: w, op: op),
-                          Expanded(child: content),
-                        ],
-                      ),
+                          ),
+                        ),
+                        RemoteItemGroup(
+                          key: ValueKey((w.address, selected?['id'])),
+                          children: [
+                            for (final op in w.operations.where(
+                              (op) =>
+                                  op['threadId'] == '__new__' ||
+                                  op['threadId'] == selected?['id'],
+                            ))
+                              PendingOperation(
+                                key: ValueKey(op['id']),
+                                w: w,
+                                op: op,
+                              ),
+                          ],
+                        ),
+                        Expanded(child: content),
+                      ],
                     ),
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: WorkspaceHeader(
-                        w: w,
-                        wide: wide,
-                        onNew: _newThread,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: WorkspaceHeader(w: w, wide: wide, onNew: _newThread),
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
-      );
-    },
-  );
+      ),
+    );
+  }
 }
 
 class LoginPage extends StatefulWidget {
@@ -393,17 +409,21 @@ class _LoginPageState extends State<LoginPage> {
                           suffixIcon: IconButton(
                             tooltip: hidden ? '显示口令' : '隐藏口令',
                             onPressed: () => setState(() => hidden = !hidden),
-                            icon: Icon(
-                              hidden
-                                  ? Icons.visibility_outlined
-                                  : Icons.visibility_off_outlined,
+                            icon: RemoteSwap(
+                              child: Icon(
+                                key: ValueKey(hidden),
+                                hidden
+                                    ? Icons.visibility_outlined
+                                    : Icons.visibility_off_outlined,
+                              ),
                             ),
                           ),
                         ),
                         onSubmitted: (_) => submit(),
                       ),
-                      if (widget.w.error.isNotEmpty)
-                        Padding(
+                      RemoteVisibility(
+                        visible: widget.w.error.isNotEmpty,
+                        child: Padding(
                           padding: const EdgeInsets.only(top: 16),
                           child: Text(
                             widget.w.error,
@@ -412,6 +432,7 @@ class _LoginPageState extends State<LoginPage> {
                             ),
                           ),
                         ),
+                      ),
                       const SizedBox(height: 24),
                       SizedBox(
                         width: double.infinity,
@@ -420,7 +441,12 @@ class _LoginPageState extends State<LoginPage> {
                           onPressed: widget.w.loginBusy || widget.w.hostBusy
                               ? null
                               : submit,
-                          child: Text(widget.w.loginBusy ? '正在连接…' : '连接主机'),
+                          child: RemoteSwap(
+                            child: Text(
+                              widget.w.loginBusy ? '正在连接…' : '连接主机',
+                              key: ValueKey(widget.w.loginBusy),
+                            ),
+                          ),
                         ),
                       ),
                     ],
@@ -516,91 +542,121 @@ class ThreadList extends StatelessWidget {
           value: w.archived,
           onChanged: (value) => w.filter(archive: value),
         ),
-        if (w.loadingThreads) const LinearProgressIndicator(minHeight: 2),
+        RemoteVisibility(
+          visible: w.loadingThreads,
+          child: const LinearProgressIndicator(minHeight: 2),
+        ),
         Expanded(
-          child: RefreshIndicator(
-            onRefresh: w.loadThreads,
-            child: ListView.builder(
-              physics: const AlwaysScrollableScrollPhysics(),
-              itemCount: w.threads.length + 1,
-              itemBuilder: (context, i) {
-                if (i == w.threads.length) {
+          child: RemoteEntrance(
+            // 只在返回的结果变化后入场，逐字输入搜索和追加分页不反复淡出整张旧列表。
+            identity: (w.address, w.threads.firstOrNull?['id']),
+            offset: 4,
+            child: RefreshIndicator(
+              onRefresh: w.loadThreads,
+              child: ListView.builder(
+                physics: const AlwaysScrollableScrollPhysics(),
+                itemCount: w.threads.length + 1,
+                itemBuilder: (context, i) {
+                  if (i == w.threads.length) {
+                    return Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: w.threadCursor != null
+                          ? TextButton(
+                              onPressed: w.loadingThreads
+                                  ? null
+                                  : () => w.loadThreads(more: true),
+                              child: const Text('加载更多会话'),
+                            )
+                          : Text(
+                              w.threads.isEmpty ? '暂无会话，下拉刷新或新建。' : '已显示全部会话',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                    );
+                  }
+                  final thread = w.threads[i];
+                  final indicator = w.indicatorFor(thread);
                   return Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: w.threadCursor != null
-                        ? TextButton(
-                            onPressed: w.loadingThreads
-                                ? null
-                                : () => w.loadThreads(more: true),
-                            child: const Text('加载更多会话'),
-                          )
-                        : Text(
-                            w.threads.isEmpty ? '暂无会话，下拉刷新或新建。' : '已显示全部会话',
-                            textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                  );
-                }
-                final thread = w.threads[i];
-                final indicator = w.indicatorFor(thread);
-                return Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 1,
-                  ),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 64),
-                    child: ListTile(
-                      key: ValueKey('thread:${thread['id']}'),
-                      // 仅收紧列表留白，不缩小字体；两行标题和系统大字号仍能自然增高。
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
+                    key: ValueKey(thread['id']),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 1,
+                    ),
+                    child: Material(
+                      animationDuration: RemoteMotion.duration(
+                        context,
+                        RemoteMotion.quick,
                       ),
-                      minTileHeight: 64,
-                      visualDensity: VisualDensity.standard,
-                      minVerticalPadding: 6,
-                      minLeadingWidth: 16,
-                      horizontalTitleGap: 10,
-                      selected: thread['id'] == w.selected?['id'],
-                      selectedTileColor: Theme.of(context)
-                          .colorScheme
-                          .secondaryContainer,
-                      leading: ThreadStatusIcon(indicator: indicator),
-                      title: Row(
-                        children: [
-                          Expanded(
+                      color: thread['id'] == w.selected?['id']
+                          ? Theme.of(context).colorScheme.secondaryContainer
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(14),
+                      // 保留原列表的最小行高；状态文字过渡不能改变点击区域和排版密度。
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 64),
+                        child: ListTile(
+                          key: ValueKey('thread:${thread['id']}'),
+                          // 仅收紧列表留白，不缩小字体；两行标题和系统大字号仍能自然增高。
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                          ),
+                          minTileHeight: 64,
+                          visualDensity: VisualDensity.standard,
+                          minVerticalPadding: 6,
+                          minLeadingWidth: 16,
+                          horizontalTitleGap: 10,
+                          selected: thread['id'] == w.selected?['id'],
+                          selectedTileColor: Colors.transparent,
+                          leading: ThreadStatusIcon(indicator: indicator),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  thread['title'] ?? thread['preview'] ?? '新会话',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              RemoteVisibility(
+                                visible: w.unread(thread),
+                                axis: Axis.horizontal,
+                                child: const Padding(
+                                  padding: EdgeInsets.only(left: 8),
+                                  child: ThreadUnreadDot(),
+                                ),
+                              ),
+                            ],
+                          ),
+                          subtitle: RemoteSwap(
+                            alignment: Alignment.centerLeft,
                             child: Text(
-                              thread['title'] ?? thread['preview'] ?? '新会话',
-                              maxLines: 2,
+                              key: ValueKey((
+                                threadProjectName(thread, w.projects),
+                                indicator.label,
+                              )),
+                              '${threadProjectName(thread, w.projects)} · ${indicator.label}',
+                              maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
-                          if (w.unread(thread)) ...[
-                            const SizedBox(width: 8),
-                            const ThreadUnreadDot(),
-                          ],
-                        ],
+                          onTap: () {
+                            if (Scaffold.maybeOf(context)?.isDrawerOpen ==
+                                true) {
+                              Navigator.pop(context);
+                            }
+                            // 选择成功后预取只读模型目录，顶栏才能显示名称而非协议编号。
+                            w.select(thread['id']).then((_) {
+                              if (w.capable('send')) {
+                                unawaited(w.guard(w.loadSessionOptions));
+                              }
+                            });
+                          },
+                        ),
                       ),
-                      subtitle: Text(
-                        '${threadProjectName(thread, w.projects)} · ${indicator.label}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      onTap: () {
-                        if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
-                          Navigator.pop(context);
-                        }
-                        // 选择成功后预取只读模型目录，顶栏才能显示名称而非协议编号。
-                        w.select(thread['id']).then((_) {
-                          if (w.capable('send')) {
-                            unawaited(w.guard(w.loadSessionOptions));
-                          }
-                        });
-                      },
                     ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -633,7 +689,7 @@ class PendingOperation extends StatelessWidget {
               onPressed: w.isWriting(op)
                   ? null
                   : () async {
-                      final confirmed = await showDialog<bool>(
+                      final confirmed = await showRemoteDialog<bool>(
                         context: context,
                         builder: (context) => AlertDialog(
                           title: const Text('已核对操作结果？'),

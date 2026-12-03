@@ -4,6 +4,7 @@ import 'api.dart';
 import 'connection_store.dart';
 import 'ui/theme/remote_theme.dart';
 import 'workbench.dart';
+import 'ui/motion/remote_motion.dart';
 
 /// 所有入口共用同一个面板；即使当前主机离线，也能管理本机保存的主机列表。
 Future<void> showHostManagement(BuildContext context, Workbench w) =>
@@ -122,7 +123,7 @@ class _HostManagementState extends State<_HostManagement> {
   }
 
   Future<void> remove(ConnectionCredentials host) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showRemoteDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('删除主机？'),
@@ -168,67 +169,86 @@ class _HostManagementState extends State<_HostManagement> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (w.hosts.isEmpty) const Text('还没有保存的主机，添加后即可快速切换。'),
-                for (final host in w.hosts)
-                  ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-                    selected: w.ready && w.address == host.address,
-                    selectedTileColor: Theme.of(context).colorScheme.primary
-                        .withValues(alpha: .08),
-                    title: Text(
-                      host.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text(
-                      [
-                        if (host.name.isNotEmpty) host.address,
-                        if (host.token.isEmpty) '请更新 Token',
-                      ].join('\n'),
-                    ),
-                    onTap: busy ? null : () => connect(host),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (w.ready && w.address == host.address)
-                          Tooltip(
-                            message: '当前主机',
-                            child: Semantics(
-                              label: '当前主机',
-                              selected: true,
-                              child: Icon(
-                                Icons.check_circle_rounded,
-                                size: iconSize,
-                                color: Theme.of(context).colorScheme.primary,
-                                applyTextScaling: false,
+                RemoteItemGroup(
+                  children: [
+                    for (final host in w.hosts)
+                      ListTile(
+                        key: ValueKey(host.address),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                        ),
+                        selected: w.ready && w.address == host.address,
+                        selectedTileColor: Theme.of(context).colorScheme.primary
+                            .withValues(alpha: .08),
+                        title: Text(
+                          host.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          [
+                            if (host.name.isNotEmpty) host.address,
+                            if (host.token.isEmpty) '请更新 Token',
+                          ].join('\n'),
+                        ),
+                        onTap: busy ? null : () => connect(host),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            RemoteVisibility(
+                              visible: w.ready && w.address == host.address,
+                              axis: Axis.horizontal,
+                              child: Tooltip(
+                                message: '当前主机',
+                                child: Semantics(
+                                  label: '当前主机',
+                                  selected: true,
+                                  child: Icon(
+                                    Icons.check_circle_rounded,
+                                    size: iconSize,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .primary,
+                                    applyTextScaling: false,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                        PopupMenuButton<String>(
-                          tooltip: '管理 ${host.label}',
-                          enabled: !busy,
-                          icon: Icon(Icons.more_horiz, size: iconSize),
-                          onSelected: (action) =>
-                              action == 'edit' ? edit(host) : remove(host),
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(value: 'edit', child: Text('编辑')),
-                            PopupMenuItem(value: 'delete', child: Text('删除')),
+                            PopupMenuButton<String>(
+                              tooltip: '管理 ${host.label}',
+                              enabled: !busy,
+                              icon: Icon(Icons.more_horiz, size: iconSize),
+                              onSelected: (action) =>
+                                  action == 'edit' ? edit(host) : remove(host),
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(value: 'edit', child: Text('编辑')),
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text('删除'),
+                                ),
+                              ],
+                            ),
                           ],
                         ),
-                      ],
-                    ),
-                  ),
-                if (busy)
-                  const Padding(
+                      ),
+                  ],
+                ),
+                RemoteVisibility(
+                  visible: busy,
+                  child: const Padding(
                     padding: EdgeInsets.symmetric(vertical: 12),
                     child: Text('正在连接…'),
                   ),
-                if (error.isNotEmpty)
-                  Text(
+                ),
+                RemoteVisibility(
+                  visible: error.isNotEmpty,
+                  child: Text(
                     error,
                     style: TextStyle(
                       color: Theme.of(context).colorScheme.error,
                     ),
                   ),
+                ),
               ],
             ),
           ),
@@ -395,26 +415,31 @@ class _HostEditorState extends State<_HostEditor> {
                   onPressed: saving
                       ? null
                       : () => setState(() => hidden = !hidden),
-                  icon: Icon(
-                    hidden
-                        ? Icons.visibility_outlined
-                        : Icons.visibility_off_outlined,
-                    size: MediaQuery.textScalerOf(
-                      context,
-                    ).scale(Theme.of(context).textTheme.bodyLarge!.fontSize!),
+                  icon: RemoteSwap(
+                    child: Icon(
+                      key: ValueKey(hidden),
+                      hidden
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                      size: MediaQuery.textScalerOf(
+                        context,
+                      ).scale(Theme.of(context).textTheme.bodyLarge!.fontSize!),
+                    ),
                   ),
                 ),
               ),
               onSubmitted: saving ? null : (_) => save(),
             ),
-            if (error.isNotEmpty)
-              Padding(
+            RemoteVisibility(
+              visible: error.isNotEmpty,
+              child: Padding(
                 padding: const EdgeInsets.only(top: 16),
                 child: Text(
                   error,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),
+            ),
           ],
         ),
       ),
@@ -425,7 +450,9 @@ class _HostEditorState extends State<_HostEditor> {
         ),
         FilledButton(
           onPressed: saving ? null : save,
-          child: Text(saving ? '正在连接…' : '保存并连接'),
+          child: RemoteSwap(
+            child: Text(saving ? '正在连接…' : '保存并连接', key: ValueKey(saving)),
+          ),
         ),
       ],
     ),

@@ -163,7 +163,11 @@ void main() {
     await tester.pump();
     expect(downloads, 1);
     saveReply.complete(false);
-    await until(tester, () => find.text('下载').evaluate().isNotEmpty);
+    // 状态过渡可能短暂保留旧标签；等待真正可点击的下载入口，避免取消后的竞态。
+    await until(
+      tester,
+      () => find.text('下载').hitTestable().evaluate().isNotEmpty,
+    );
     await tester.pumpAndSettle();
     expect(find.text('已保存到所选位置'), findsNothing);
     expect(find.textContaining('下载失败'), findsNothing);

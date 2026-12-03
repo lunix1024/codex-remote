@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/main.dart';
 import 'package:codex_remote/workbench.dart';
 import 'package:codex_remote/thread_activity.dart';
+import 'package:codex_remote/ui/motion/remote_motion.dart';
 
 /// 使用实际工作台与页面验证覆盖式布局，避免只检查控件颜色而遗漏交互回归。
 void main() {
@@ -204,6 +205,47 @@ void main() {
     expect(w.unread({'id': 'chat'}), isTrue);
     await tester.tap(find.byTooltip('回到最新消息'));
     await tester.pumpAndSettle();
+    expect(w.unread({'id': 'chat'}), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('新增回复只入场一次，文字增量不重播，入场完成才清除未读', (tester) async {
+    final w = await mount(tester);
+    final read = ThreadReadStore(w.prefs);
+    read.observe(w.address, 'chat', 'animated-completion', event: true);
+    w.turns = [
+      ...w.turns,
+      {
+        'id': 'animated-completion',
+        'status': 'completed',
+        'items': [
+          {'id': 'animated-reply', 'type': 'agentMessage', 'text': '新回复'},
+        ],
+      },
+    ];
+    w.emit();
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 70));
+    final entrance = find.byWidgetPredicate(
+      (widget) =>
+          widget is RemoteEntrance && widget.identity == 'animated-reply',
+    );
+    final fade = find
+        .descendant(of: entrance, matching: find.byType(FadeTransition))
+        .first;
+    double opacity() => tester.widget<FadeTransition>(fade).opacity.value;
+    expect(opacity(), inExclusiveRange(0, 1));
+    expect(w.unread({'id': 'chat'}), isTrue);
+    final before = opacity();
+    // 同一消息追加文本时保持当前动画进度，不能每个 SSE 增量都从透明开始。
+    (w.turns.last['items'] as List).first['text'] = '新回复，继续输出中的文字。';
+    w.emit();
+    await tester.pump();
+    expect(opacity(), closeTo(before, .001));
+    await tester.pumpAndSettle();
+    expect(opacity(), 1);
     expect(w.unread({'id': 'chat'}), isFalse);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());

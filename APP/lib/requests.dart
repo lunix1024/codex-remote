@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'api.dart';
 import 'workbench.dart';
 import 'ui/theme/remote_theme.dart';
+import 'ui/motion/remote_motion.dart';
 
 /// 聊天中保留简短提示，完整表单放到独立面板，避免审批挤压消息与输入区。
 /// 面板持续监听工作台：桌面处理或切换会话后，旧请求不会继续显示可提交表单。
@@ -195,12 +196,14 @@ class _RequestCardState extends State<RequestCard> {
             ],
             if (!widget.w.capable('approvals'))
               const Text('当前会话仅供查看，请在 Codex 桌面处理请求。'),
-            if (busy) const Text('正在提交…'),
-            if (error.isNotEmpty)
-              Text(
+            RemoteVisibility(visible: busy, child: const Text('正在提交…')),
+            RemoteVisibility(
+              visible: error.isNotEmpty,
+              child: Text(
                 error,
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
+            ),
           ],
         ),
       ),
@@ -318,8 +321,9 @@ class _RequestCardState extends State<RequestCard> {
                     })
                   : null,
             ),
-          if (free)
-            TextField(
+          RemoteVisibility(
+            visible: free,
+            child: TextField(
               controller: controller,
               enabled: enabled,
               obscureText: question['isSecret'] == true,
@@ -328,6 +332,7 @@ class _RequestCardState extends State<RequestCard> {
               maxLines: question['isSecret'] == true ? 1 : 3,
               decoration: const InputDecoration(labelText: '你的回答'),
             ),
+          ),
         ],
       ),
     );

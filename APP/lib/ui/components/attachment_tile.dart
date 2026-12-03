@@ -9,6 +9,8 @@ import '../../attachments.dart';
 import '../../image_preview.dart' show imageSize;
 import '../../outgoing_attachment.dart';
 import '../../workbench.dart';
+import '../motion/remote_motion.dart';
+import '../theme/remote_theme.dart';
 
 /// 图片使用固定大小的轻量缩略图，文件使用名称与类型卡片，点击继续沿用完整预览和下载。
 class AttachmentTile extends StatefulWidget {
@@ -224,10 +226,12 @@ class DraftAttachmentStrip extends StatelessWidget {
       ...w.draftAttachments.where((file) => !file.image),
     ];
     return AttachmentStrip(
+      animateChanges: true,
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
       children: [
         for (final file in ordered)
           Stack(
+            key: ValueKey(file.id),
             children: [
               Material(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest
@@ -287,7 +291,7 @@ class DraftAttachmentStrip extends StatelessWidget {
   }
 
   void _preview(BuildContext context, OutgoingAttachment file) {
-    showDialog<void>(
+    showRemoteDialog<void>(
       context: context,
       builder: (_) => Dialog.fullscreen(
         child: Scaffold(
@@ -320,9 +324,11 @@ class AttachmentStrip extends StatefulWidget {
     super.key,
     required this.children,
     this.padding = EdgeInsets.zero,
+    this.animateChanges = false,
   });
   final List<Widget> children;
   final EdgeInsets padding;
+  final bool animateChanges;
   @override
   State<AttachmentStrip> createState() => _AttachmentStripState();
 }
@@ -367,6 +373,16 @@ class _AttachmentStripState extends State<AttachmentStrip> {
         final width = constraints.hasBoundedWidth
             ? constraints.maxWidth
             : MediaQuery.sizeOf(context).width;
+        final tiles = [
+          for (var index = 0; index < widget.children.length; index++)
+            Padding(
+              key: widget.children[index].key ?? ValueKey(index),
+              padding: EdgeInsets.only(
+                right: index < widget.children.length - 1 ? 8 : 0,
+              ),
+              child: widget.children[index],
+            ),
+        ];
         return SizedBox(
           width: width,
           height: 88 + widget.padding.vertical,
@@ -381,22 +397,9 @@ class _AttachmentStripState extends State<AttachmentStrip> {
                   controller: _scroll,
                   scrollDirection: Axis.horizontal,
                   padding: widget.padding,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (
-                        var index = 0;
-                        index < widget.children.length;
-                        index++
-                      )
-                        Padding(
-                          padding: EdgeInsets.only(
-                            right: index < widget.children.length - 1 ? 8 : 0,
-                          ),
-                          child: widget.children[index],
-                        ),
-                    ],
-                  ),
+                  child: widget.animateChanges
+                      ? RemoteItemGroup(axis: Axis.horizontal, children: tiles)
+                      : Row(mainAxisSize: MainAxisSize.min, children: tiles),
                 ),
               ),
               if (_moreRight)
@@ -423,8 +426,8 @@ class _AttachmentStripState extends State<AttachmentStrip> {
                             } else {
                               _scroll.animateTo(
                                 offset,
-                                duration: const Duration(milliseconds: 180),
-                                curve: Curves.easeOutCubic,
+                                duration: RemoteMotion.content,
+                                curve: RemoteMotion.curve,
                               );
                             }
                           },

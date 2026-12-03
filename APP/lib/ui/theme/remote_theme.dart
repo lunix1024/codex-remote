@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../motion/remote_motion.dart';
+
 /// 雾蓝工作台的统一视觉定义。尺寸参考 dsh-Go 的 MIT 主题规范，
 /// 材质与页面实现使用本项目自己的状态和控件，不依赖 DSH 运行时。
 abstract final class RemoteTheme {
@@ -12,9 +14,9 @@ abstract final class RemoteTheme {
   static const floatInset = 12.0;
   static const chromeSize = 44.0;
   static const composerRadius = 28.0;
-  static const press = Duration(milliseconds: 90);
-  static const quick = Duration(milliseconds: 160);
-  static const structural = Duration(milliseconds: 280);
+  static const press = RemoteMotion.press;
+  static const quick = RemoteMotion.quick;
+  static const structural = RemoteMotion.structural;
 
   /// 顶栏和时间线上边距使用同一高度公式，放大字体后仍保持首条消息可读。
   static double headerHeight(BuildContext context) {
@@ -117,7 +119,16 @@ abstract final class RemoteTheme {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(28),
           ),
-        ),
+        ).copyWith(foregroundBuilder: RemoteMotion.buttonFeedback),
+      ),
+      textButtonTheme: const TextButtonThemeData(
+        style: ButtonStyle(foregroundBuilder: RemoteMotion.buttonFeedback),
+      ),
+      outlinedButtonTheme: const OutlinedButtonThemeData(
+        style: ButtonStyle(foregroundBuilder: RemoteMotion.buttonFeedback),
+      ),
+      iconButtonTheme: const IconButtonThemeData(
+        style: ButtonStyle(foregroundBuilder: RemoteMotion.buttonFeedback),
       ),
       expansionTileTheme: ExpansionTileThemeData(
         shape: const Border(),
@@ -239,6 +250,7 @@ Future<T?> showRemoteSheet<T>({
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
+  sheetAnimationStyle: RemoteMotion.style(context),
   builder: (context) => Padding(
     padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
     child: ConstrainedBox(
@@ -248,6 +260,16 @@ Future<T?> showRemoteSheet<T>({
       child: builder(context),
     ),
   ),
+);
+
+/// 所有确认框与全屏预览共用开合节奏，保留 Navigator 的返回值、遮罩与焦点管理。
+Future<T?> showRemoteDialog<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+}) => showDialog<T>(
+  context: context,
+  animationStyle: RemoteMotion.style(context),
+  builder: builder,
 );
 
 /// 面板的标题与底部按钮固定，只有字段区滚动，短屏键盘不会遮挡保存操作。
