@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
+import 'codex_info.dart';
 import 'connection_store.dart';
 import 'outgoing_attachment.dart';
 import 'thread_activity.dart';
@@ -33,6 +34,9 @@ class Workbench extends ChangeNotifier {
     address = prefs.getString('server') ?? '';
   }
   final SharedPreferences prefs;
+
+  /// 账户级信息与会话选择无关，沿用工作台通知驱动入口和已打开的信息面板。
+  late final codexInfo = CodexInfoController(onChanged: emit);
   late final _readMarks = ThreadReadStore(prefs);
 
   /// 当前会话的已加载审批可兼容旧主机；其他会话使用新主机提供的轻量摘要。
@@ -217,6 +221,7 @@ class Workbench extends ChangeNotifier {
       api?.close();
       final client = authenticatedClient ?? RemoteApi(base);
       api = client;
+      codexInfo.attach(client);
       client.onUnauthorized = () {
         if (identical(api, client)) _unauthorized();
       };
@@ -289,6 +294,7 @@ class Workbench extends ChangeNotifier {
   }
 
   void _expire() {
+    codexInfo.attach(null);
     // 主机或认证会话变更时清理目录和偏好；下一次按新的主机地址恢复独立设置。
     sessionOptions = {};
     newSettings = {'approvalsReviewer': 'auto_review'};
@@ -474,6 +480,7 @@ class Workbench extends ChangeNotifier {
         final result = await api!.json('/api/status');
         if (generation == _session) {
           status = result;
+          codexInfo.setConnected(result['connected'] == true);
           emit();
         }
       }),
@@ -1142,6 +1149,7 @@ class Workbench extends ChangeNotifier {
 
   void setForeground(bool value) {
     foreground = value;
+    codexInfo.setForeground(value);
     if (!value) {
       _stopEvents();
     } else if (ready) {
@@ -1162,10 +1170,17 @@ class Workbench extends ChangeNotifier {
           if (generation != _stream || !ready) return;
           streamConnected = true;
           final kind = event['kind'];
-          if (kind == 'status') status = object(event['data']);
+          if (kind == 'status') {
+            status = object(event['data']);
+            codexInfo.setConnected(status['connected'] == true);
+          }
           if (kind == 'resync') {
+            codexInfo.invalidate(clear: true);
             _scheduleDetail();
             _scheduleList();
+          }
+          if (kind == 'codex-info-invalidated') {
+            codexInfo.invalidate(clear: event['clear'] == true);
           }
           if (kind == 'request' || kind == 'request-resolved') {
             _sidebarRevision++;
@@ -1189,6 +1204,7 @@ class Workbench extends ChangeNotifier {
       } finally {
         if (generation == _stream && ready && foreground) {
           streamConnected = false;
+          codexInfo.setConnected(false);
           emit();
           _reconnect = Timer(const Duration(seconds: 3), _openEvents);
         }
@@ -1368,6 +1384,7 @@ class Workbench extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    codexInfo.dispose();
     _session++;
     _stopEvents();
     _searchTimer?.cancel();

@@ -3,6 +3,7 @@ pub mod attachments;
 pub mod auth;
 pub mod bridge;
 pub mod catalog;
+pub mod codex_info;
 pub mod desktop;
 mod desktop_process;
 pub mod error;

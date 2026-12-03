@@ -750,6 +750,9 @@ async fn attachments_reject_paths_missing_files_and_size_before_rpc_and_map_upst
 #[derive(Default)]
 struct BackendState {
     calls: Vec<Value>,
+    // 额度 fixture 与真实登录态隔离，支持验证旧协议、缺失字段及上游拒绝查询。
+    rate_limits: Option<Value>,
+    rate_limits_error: bool,
     loaded: HashSet<String>,
     created_threads: HashMap<String, Value>,
     // 模拟上游持久化设置及受管策略，测试回执不能被本地选择冒充。
@@ -881,6 +884,12 @@ fn handle_rpc(
     let params = &message["params"];
     let result = match method {
         "initialize" => json!({"userAgent":"http-contract-app-server"}),
+        "account/rateLimits/read" => {
+            if state.rate_limits_error {
+                return Some(json!({"id":id,"error":{"code":-32601,"message":"private-account-token"}}));
+            }
+            state.rate_limits.clone().unwrap_or(json!({"rateLimits":{}}))
+        }
         "fs/getMetadata" | "fs/readFile" => {
             let path = params["path"].as_str().unwrap();
             let name = std::path::Path::new(path)
@@ -1270,6 +1279,57 @@ async fn ok_json(response: Response) -> Value {
     let text = response.text().await.unwrap();
     assert_eq!(status, StatusCode::OK, "HTTP 失败：{text}");
     serde_json::from_str(&text).unwrap()
+}
+
+/// 穿过真实 HTTP、鉴权、RPC 与 SSE 验证账户额度，不读取个人运行目录或请求模型。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_info_contract_projects_quota_and_only_invalidates_on_sparse_notifications() {
+    let mut app = Harness::start_with_web(false).await;
+    assert_eq!(app.get("/api/codex-info", "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.backend.count("account/rateLimits/read"), 0);
+    let cookie = app.login().await;
+    app.backend.state.lock().unwrap().rate_limits = Some(json!({
+        "accountId":"private-account", "secret":"private-token",
+        "rateLimits":{"secondary":{"usedPercent":99,"windowDurationMins":10080}},
+        "rateLimitsByLimitId":{
+            "codex":{"planType":"plus","primary":{"usedPercent":22,"windowDurationMins":10080,"resetsAt":1900000000},
+                "secondary":{"usedPercent":35,"windowDurationMins":300},"credits":{"balance":"12.50","hasCredits":true,"unlimited":false}},
+            "special":{"limitName":"独立额度","primary":{"usedPercent":55,"windowDurationMins":60}}
+        },
+        "rateLimitResetCredits":{"availableCount":2,"credits":[{"id":"private-card","title":"周额度重置卡","status":"available","expiresAt":1900000000}]}
+    }));
+    let info = ok_json(app.get("/api/codex-info", &cookie).await).await;
+    assert_eq!(info["weekly"]["remainingPercent"], 78);
+    assert_eq!(info["weekly"]["resetsAt"], 1900000000);
+    assert_eq!(info["windows"].as_array().unwrap().len(), 3);
+    assert_eq!(info["resetCredits"]["availableCount"], 2);
+    assert_eq!(info["credits"]["balance"], "12.50");
+    assert!(!info.to_string().contains("private"));
+    assert!(info["updatedAt"].as_u64().unwrap() > 0);
+
+    let mut stream = app.sse(&cookie).await;
+    stream.matching(|v| v["kind"] == "resync").await;
+    for (method, clear) in [("account/rateLimits/updated", false), ("account/updated", true)] {
+        app.backend.events.send(json!({"method":method,"params":{"rateLimits":{"primary":{"usedPercent":30}},"private":"hidden"}})).unwrap();
+        let event = stream.matching(|v| v["kind"] == "codex-info-invalidated").await;
+        assert_eq!(event, json!({"kind":"codex-info-invalidated","clear":clear}));
+    }
+    // 单桶旧协议继续可用；未返回重置卡与明确零张不能混淆。
+    app.backend.state.lock().unwrap().rate_limits = Some(json!({"rateLimits":{"secondary":{"usedPercent":7,"windowDurationMins":10080}}}));
+    let old = ok_json(app.get("/api/codex-info", &cookie).await).await;
+    assert_eq!(old["weekly"]["remainingPercent"], 93);
+    assert!(old["resetCredits"].is_null());
+    app.backend.state.lock().unwrap().rate_limits = Some(json!({"rateLimits":{},"rateLimitResetCredits":{"availableCount":0,"credits":[]}}));
+    let zero = ok_json(app.get("/api/codex-info", &cookie).await).await;
+    assert!(zero["weekly"].is_null());
+    assert_eq!(zero["resetCredits"]["availableCount"], 0);
+    app.backend.state.lock().unwrap().rate_limits_error = true;
+    let response = app.get("/api/codex-info", &cookie).await;
+    assert!(!response.status().is_success());
+    assert!(!response.text().await.unwrap().contains("private-account-token"));
+    assert_eq!(app.backend.count("turn/start"), 0);
+    drop(stream);
+    app.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

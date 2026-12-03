@@ -13,6 +13,7 @@ import 'ui/theme/remote_theme.dart';
 import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
 import 'ui/components/thread_status_icon.dart';
+import 'ui/components/codex_info_sheet.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -464,6 +465,7 @@ class ThreadList extends StatelessWidget {
                   style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
                 ),
               ),
+              CodexInfoButton(w: w),
               IconButton(
                 tooltip: '新建会话',
                 onPressed: w.connected && w.pending('__new__') == null

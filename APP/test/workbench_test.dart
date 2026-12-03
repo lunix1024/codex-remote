@@ -27,6 +27,8 @@ void main() {
   var operationId = '';
   var loginCount = 0;
   var rejectLogin = false, rejectNextStatus = false;
+  var quotaReads = 0, quotaRemaining = 78;
+  var quotaFails = false;
   final loginTokens = <String>[];
   const thread = {
     'id': 'thread-a',
@@ -70,6 +72,9 @@ void main() {
     loginCount = 0;
     rejectLogin = false;
     rejectNextStatus = false;
+    quotaReads = 0;
+    quotaRemaining = 78;
+    quotaFails = false;
     loginTokens.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
@@ -122,6 +127,22 @@ void main() {
           return;
         }
         result = {'connected': true};
+      } else if (path == '/api/codex-info') {
+        quotaReads++;
+        if (quotaFails) {
+          request.response.statusCode = 503;
+          result = {'error': '额度服务暂不可用'};
+        } else {
+          result = {
+            'weekly': {
+              'remainingPercent': quotaRemaining,
+              'windowDurationMins': 10080,
+            },
+            'windows': [],
+            'resetCredits': {'availableCount': 2, 'credits': null},
+            'updatedAt': 1900000000,
+          };
+        }
       } else if (path == '/api/projects') {
         result = {
           'data': [
@@ -193,6 +214,38 @@ void main() {
       unawaited(response.close().catchError((_) {}));
     }
     await server.close(force: true);
+  });
+
+  test('额度通过真实 HTTP 和 SSE 刷新，失败不影响聊天，断线和账户变更清理旧快照', () async {
+    await w.codexInfo.refresh();
+    expect(w.codexInfo.remaining, 78);
+    final before = quotaReads;
+    quotaRemaining = 42;
+    await event({'kind': 'codex-info-invalidated', 'clear': false});
+    await event({'kind': 'codex-info-invalidated', 'clear': false});
+    await waitFor(() => w.codexInfo.remaining == 42);
+    expect(quotaReads, before + 1);
+    expect(w.codexInfo.snapshot?['resetCredits']['availableCount'], 2);
+    await event({'kind': 'codex-info-invalidated', 'clear': true});
+    await waitFor(() => w.codexInfo.snapshot == null);
+    await waitFor(() => w.codexInfo.remaining == 42);
+    quotaFails = true;
+    await w.codexInfo.refresh();
+    expect(w.codexInfo.remaining, isNull);
+    expect(w.codexInfo.stale, isTrue);
+    expect(w.ready && w.connected, isTrue);
+    expect(w.error, isEmpty);
+    await event({
+      'kind': 'status',
+      'data': {'connected': false},
+    });
+    await waitFor(() => w.codexInfo.snapshot == null);
+    quotaFails = false;
+    await event({
+      'kind': 'status',
+      'data': {'connected': true},
+    });
+    await waitFor(() => w.codexInfo.remaining == 42);
   });
 
   test('普通设置只保存地址；后续 HTTP 和 SSE 使用登录 Cookie', () async {

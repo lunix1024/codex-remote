@@ -96,6 +96,8 @@ pub struct Bridge {
     watch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     attachment_reads: Semaphore,
     settings_update: Mutex<()>,
+    /// 账户或额度通知使在途快照失效，不让旧账户的读取结果越过变更事件。
+    codex_info_revision: AtomicU64,
 }
 
 impl Bridge {
@@ -115,6 +117,7 @@ impl Bridge {
             watch_locks: Mutex::new(HashMap::new()),
             attachment_reads: Semaphore::new(4),
             settings_update: Mutex::new(()),
+            codex_info_revision: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&result);
         tokio::spawn(async move {
@@ -166,6 +169,19 @@ impl Bridge {
     }
     pub async fn status(&self) -> Value {
         json!({"connected":self.rpc.connected(),"version":self.rpc.version(),"pendingCount":self.state.lock().await.requests.len()})
+    }
+    /// 额度查询不依赖会话控制权；只读超时使用独立文案，不提示用户核对写操作结果。
+    pub async fn codex_info(&self) -> Result<Value> {
+        self.require_connected()?;
+        let epoch = self.rpc.epoch();
+        let revision = self.codex_info_revision.load(Ordering::SeqCst);
+        let result = self.rpc.call_timeout("account/rateLimits/read", Value::Null, Duration::from_secs(15)).await
+            .map_err(|error| AppError::new(error.status, "无法读取 Codex 额度，请确认桌面版本和账户状态后重试"))?;
+        if !self.rpc.connected() || self.rpc.epoch() != epoch
+            || self.codex_info_revision.load(Ordering::SeqCst) != revision {
+            return Err(AppError::new(409, "Codex 账户或连接已变化，请重新读取额度").with_code("CODEX_INFO_CHANGED"));
+        }
+        crate::codex_info::project(&result)
     }
     fn require_connected(&self) -> Result<()> {
         if self.rpc.connected() {
@@ -268,6 +284,12 @@ impl Bridge {
             state.requests.insert(id, request);
             drop(state);
             self.emit(json!({"kind":"request","request":public}));
+            return;
+        }
+        if method == "account/rateLimits/updated" || method == "account/updated" {
+            self.codex_info_revision.fetch_add(1, Ordering::SeqCst);
+            // 通知只表达失效，不把稀疏额度、账户信息和凭据直接广播给手机。
+            self.emit(json!({"kind":"codex-info-invalidated","clear":method == "account/updated"}));
             return;
         }
         if method == "serverRequest/resolved" {
@@ -1326,6 +1348,39 @@ mod tests {
     use super::*;
     use crate::rpc::test_support;
     use std::sync::Mutex as StdMutex;
+
+    /// 在途读取跨过账户通知后必须失效；由测试主动释放响应，不依赖时间差碰运气。
+    #[tokio::test]
+    async fn codex_info_rejects_account_changes_and_disconnects_during_read() {
+        let (rpc, events, calls, task) = test_support::mock(|_, _| Value::Null).await;
+        let bridge = Bridge::new(rpc.clone());
+        let reader = bridge.clone();
+        let reading = tokio::spawn(async move { reader.codex_info().await });
+        let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(id) = calls.lock().unwrap().iter().find(|v| v["method"] == "account/rateLimits/read").map(|v| v["id"].clone()) {
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        bridge.receive(rpc.epoch(), json!({"method":"account/updated","params":{}})).await;
+        events.send(json!({"id":request_id,"result":{"rateLimits":{"secondary":{"usedPercent":1,"windowDurationMins":10080}}}})).unwrap();
+        assert_eq!(reading.await.unwrap().unwrap_err().code, "CODEX_INFO_CHANGED");
+        let reader = bridge.clone();
+        let reading = tokio::spawn(async move { reader.codex_info().await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while calls.lock().unwrap().iter().filter(|v| v["method"] == "account/rateLimits/read").count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        events.send(Value::Null).unwrap();
+        let error = reading.await.unwrap().unwrap_err();
+        assert_eq!(error.status, 503);
+        assert!(!error.uncertain, "只读查询不应提示写操作结果未知");
+        rpc.close();
+        task.abort();
+    }
 
     /// 重现桌面已有项目、历史接口却返回空项目 ID 的 Worktree 会话。
     /// 使用真实 Git 登记，验证项目展示根目录和服务端项目筛选共用同一份关联信息。

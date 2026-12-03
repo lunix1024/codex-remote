@@ -311,6 +311,9 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
     if path == "/api/status" && method == "GET" {
         return Ok(json_response(state.status().await));
     }
+    if path == "/api/codex-info" && method == "GET" {
+        return Ok(json_response(state.bridge.codex_info().await?));
+    }
     if path == "/api/events" && method == "GET" {
         return Ok(events(state, session_cookie).await);
     }
