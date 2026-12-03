@@ -162,11 +162,12 @@ void main() {
         'MaterialIcons':
             '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts/materialicons-regular.otf',
       }.entries) {
+        // Linux CI 不提供 Windows 字库，缺失时沿用测试字体，仍执行完整交互断言。
+        final font = File(entry.value);
+        if (!await font.exists()) continue;
         final loader = FontLoader(entry.key);
         loader.addFont(
-          File(entry.value)
-              .readAsBytes()
-              .then((bytes) => ByteData.sublistView(bytes)),
+          font.readAsBytes().then((bytes) => ByteData.sublistView(bytes)),
         );
         await loader.load();
       }
