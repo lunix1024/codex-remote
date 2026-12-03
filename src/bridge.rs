@@ -329,8 +329,11 @@ impl Bridge {
                 self.emit(json!({"kind":"request-resolved","id":id}));
             }
         }
+        let mut control_changed = false;
         if method == "thread/started" {
             if let Some(id) = params["thread"]["id"].as_str() {
+                // 桌面接入已有历史时，手机可能还停留在旧只读快照；能力变化需重新读取详情。
+                control_changed = !state.loaded.contains(id) || state.reasons.contains_key(id);
                 state.loaded.insert(id.into());
                 if let Some(arrived) = &mut state.arrived {
                     arrived.insert(id.into());
@@ -372,6 +375,9 @@ impl Bridge {
             }
         }
         drop(state);
+        if control_changed {
+            self.emit(json!({"kind":"resync"}));
+        }
         if is_notification(method) {
             // 设置事件统一投影，兼容旧审核人别名，且不向客户端透出完整运行环境。
             let public = if method == "thread/settings/updated" {
@@ -450,8 +456,18 @@ impl Bridge {
                     )));
                 }
             }
+            // 定时同步只更新内存会让手机一直保留旧只读状态。仅在实际控制能力变化时
+            // 通知客户端，不能每次轮询都刷新；已知 writer 冲突不会因为重复快照刷屏。
+            let control_changed = state
+                .loaded
+                .symmetric_difference(&loaded)
+                .any(|id| !state.reasons.contains_key(id));
             state.loaded = loaded;
             self.sync_revision.fetch_add(1, Ordering::SeqCst);
+            drop(state);
+            if control_changed {
+                self.emit(json!({"kind":"resync"}));
+            }
             Ok(())
         }
         .await;
@@ -2112,6 +2128,96 @@ mod tests {
         assert!(bridge.state.lock().await.requests.is_empty());
         task.abort();
     }
+    /// 桌面打开历史会话后，主机已允许发送但手机仍停在旧只读快照；控制权变化必须通知客户端。
+    #[tokio::test]
+    async fn loaded_snapshot_notifies_mobile_when_history_becomes_writable() {
+        let loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = loaded.clone();
+        let (rpc, _, _, task) = test_support::mock(move |method, _| {
+            json!({"result":match method {
+                "thread/loaded/list" => json!({"data":if source.load(Ordering::SeqCst){vec!["thread"]}else{vec![]},"nextCursor":null}),
+                "thread/read" => json!({"thread":{"id":"thread","name":"历史会话"}}),
+                "thread/turns/list" => json!({"data":[],"nextCursor":null}),
+                "thread/resume" => json!({"thread":{"id":"thread"}}),
+                _ => panic!("unexpected {method}"),
+            }})
+        }).await;
+        let bridge = Bridge::new(rpc.clone());
+        assert_eq!(
+            bridge.detail("thread").await.unwrap()["thread"]["managed"],
+            false
+        );
+        let mut events = bridge.subscribe();
+        loaded.store(true, Ordering::SeqCst);
+        bridge.sync_loaded().await.unwrap();
+        assert_eq!(
+            bridge.normalize(&json!({"id":"thread"})).await["managed"],
+            true
+        );
+        let event = tokio::time::timeout(Duration::from_millis(150), events.recv())
+            .await
+            .expect("主机已恢复会话控制权，却没有通知手机刷新旧只读状态")
+            .unwrap();
+        assert_eq!(event["kind"], "resync");
+        // 相同快照不重复通知；离开共享实例也应主动通知撤销旧发送入口。
+        bridge.sync_loaded().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events.recv())
+                .await
+                .is_err()
+        );
+        loaded.store(false, Ordering::SeqCst);
+        bridge.sync_loaded().await.unwrap();
+        assert_eq!(events.recv().await.unwrap()["kind"], "resync");
+        assert_eq!(
+            bridge.normalize(&json!({"id":"thread"})).await["managed"],
+            false
+        );
+        rpc.close();
+        task.abort();
+    }
+
+    /// 已确认由其他实例占用的历史保持只读，不能因加载列表反复出现同一编号而不停刷新。
+    #[tokio::test]
+    async fn loaded_snapshot_does_not_repeat_resync_for_writer_conflict() {
+        let (rpc, bridge, _, _, task, _) = setup(true, true).await;
+        assert_eq!(
+            bridge.detail("thread").await.unwrap()["thread"]["managed"],
+            false
+        );
+        let mut events = bridge.subscribe();
+        bridge.sync_loaded().await.unwrap();
+        bridge.detail("thread").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events.recv())
+                .await
+                .is_err()
+        );
+        rpc.close();
+        task.abort();
+    }
+
+    /// 原生 thread/started 先更新内存时，也要通知手机，不能等下一次快照来发现已经发生的变化。
+    #[tokio::test]
+    async fn desktop_thread_started_notifies_mobile_of_new_control() {
+        let (rpc, bridge, _, _, task, _) = setup(false, false).await;
+        bridge.detail("thread").await.unwrap();
+        let mut events = bridge.subscribe();
+        bridge
+            .receive(
+                rpc.epoch(),
+                json!({"method":"thread/started","params":{"thread":{"id":"thread"}}}),
+            )
+            .await;
+        assert_eq!(events.recv().await.unwrap()["kind"], "resync");
+        assert_eq!(
+            bridge.normalize(&json!({"id":"thread"})).await["managed"],
+            true
+        );
+        rpc.close();
+        task.abort();
+    }
+
     #[tokio::test]
     async fn loaded_snapshot_revokes_control_subscriptions_and_requests() {
         let loaded = Arc::new(std::sync::atomic::AtomicBool::new(true));
