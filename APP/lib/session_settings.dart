@@ -4,6 +4,7 @@ import 'api.dart';
 import 'workbench.dart';
 import 'ui/theme/remote_theme.dart';
 import 'ui/motion/remote_motion.dart';
+import 'ui/components/selection_controls.dart';
 
 /// 显示名只用于界面；保存、创建和请求始终使用主机返回的原始模型编号。
 /// 目录尚未加载或模型已下架时保留编号，避免用臆测的名称替换真实设置。
@@ -44,13 +45,14 @@ class SessionSettingsFields extends StatelessWidget {
     required this.options,
     required this.value,
     required this.onChanged,
+    this.enabled = true,
     this.showMode = false,
     this.modeEnabled = true,
     this.modeUnavailable = '',
   });
   final Json options, value;
   final ValueChanged<Json> onChanged;
-  final bool showMode, modeEnabled;
+  final bool enabled, showMode, modeEnabled;
   final String modeUnavailable;
 
   @override
@@ -68,23 +70,33 @@ class SessionSettingsFields extends StatelessWidget {
         : value['approvalsReviewer']?.toString() ?? '';
     return Column(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (showMode) ...[
-          // 模式与模型共用入口，只编辑本会话；新建偏好中不记忆 Plan。
-          DropdownButtonFormField<String>(
-            key: ValueKey('mode-${value['mode'] ?? 'default'}'),
-            initialValue: value['mode']?.toString() ?? 'default',
-            isExpanded: true,
-            decoration: const InputDecoration(labelText: '模式'),
-            items: const [
-              DropdownMenuItem(value: 'default', child: Text('普通')),
-              DropdownMenuItem(value: 'plan', child: Text('Plan')),
-            ],
-            onChanged: modeEnabled
-                ? (mode) {
-                    if (mode != null) onChanged({...value, 'mode': mode});
-                  }
-                : null,
+          SelectionSection(
+            label: '模式',
+            child: LayoutBuilder(
+              builder: (context, constraints) => SegmentedButton<String>(
+                // 大字号或短列改为纵向，保留完整名称和 48dp 触摸区域。
+                direction:
+                    constraints.maxWidth < 300 ||
+                        MediaQuery.textScalerOf(context).scale(14) > 22
+                    ? Axis.vertical
+                    : Axis.horizontal,
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(value: 'default', label: Text('普通')),
+                  ButtonSegment(value: 'plan', label: Text('Plan')),
+                ],
+                selected: {value['mode']?.toString() ?? 'default'},
+                onSelectionChanged: enabled && modeEnabled
+                    ? (modes) => onChanged({...value, 'mode': modes.single})
+                    : null,
+                style: SegmentedButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                ),
+              ),
+            ),
           ),
           const SizedBox(height: 8),
           Text(
@@ -93,33 +105,27 @@ class SessionSettingsFields extends StatelessWidget {
                 : '先讨论并制定计划，点击“开始执行”后恢复普通模式。',
             style: Theme.of(context).textTheme.bodySmall,
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 24),
         ],
-        DropdownButtonFormField<String>(
-          key: ValueKey('model-$model'),
-          initialValue: model,
-          isExpanded: true,
-          decoration: const InputDecoration(labelText: '模型'),
-          items: [
-            if (model.isEmpty)
-              const DropdownMenuItem(value: '', child: Text('主机默认')),
+        SelectionField(
+          label: '模型',
+          value: model,
+          enabled: enabled,
+          options: [
+            if (model.isEmpty) const SelectionOption('', '主机默认'),
             if (model.isNotEmpty && current == null)
-              DropdownMenuItem(
-                value: model,
-                child: Text(model, overflow: TextOverflow.ellipsis),
-              ),
+              SelectionOption(model, model, description: '当前模型，主机暂未提供目录信息'),
             for (final item in models)
-              DropdownMenuItem(
-                value: item['id'].toString(),
-                child: Text(
-                  item['name']?.toString() ?? item['id'].toString(),
-                  overflow: TextOverflow.ellipsis,
-                ),
+              SelectionOption(
+                item['id'].toString(),
+                item['name']?.toString() ?? item['id'].toString(),
+                searchText: item['id'].toString(),
               ),
           ],
           onChanged: (id) {
+            // 联动规则沿用主机目录；只更新选项和值，不重新创建或移动强度字段。
             final next = {...value}..remove('effort');
-            if (id == null || id.isEmpty) {
+            if (id.isEmpty) {
               next.remove('model');
             } else {
               next['model'] = id;
@@ -133,62 +139,65 @@ class SessionSettingsFields extends StatelessWidget {
             onChanged(next);
           },
         ),
-        const SizedBox(height: 16),
-        RemoteEntrance(
-          identity: model,
-          offset: 4,
-          child: DropdownButtonFormField<String>(
-            key: ValueKey('effort-$model-$effort'),
-            initialValue: effort,
-            isExpanded: true,
-            decoration: const InputDecoration(labelText: '思考强度'),
-            items: [
-              if (effort.isEmpty)
-                const DropdownMenuItem(value: '', child: Text('模型默认')),
-              for (final item in efforts)
-                DropdownMenuItem(value: item, child: Text(effortLabel(item))),
+        const SizedBox(height: 24),
+        SelectionSection(
+          label: '思考强度',
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final item in [if (effort.isEmpty) '', ...efforts])
+                ChoiceChip(
+                  label: Text(item.isEmpty ? '模型默认' : effortLabel(item)),
+                  selected: item == effort,
+                  onSelected: enabled
+                      ? (_) {
+                          final next = {...value};
+                          if (item.isEmpty) {
+                            next.remove('effort');
+                          } else {
+                            next['effort'] = item;
+                          }
+                          onChanged(next);
+                        }
+                      : null,
+                  visualDensity: VisualDensity.standard,
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 8,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
             ],
-            onChanged: (item) {
-              final next = {...value};
-              if (item == null || item.isEmpty) {
-                next.remove('effort');
-              } else {
-                next['effort'] = item;
-              }
-              onChanged(next);
-            },
           ),
         ),
-        const SizedBox(height: 16),
-        DropdownButtonFormField<String>(
-          key: ValueKey('reviewer-$reviewer'),
-          initialValue: reviewer,
-          isExpanded: true,
-          decoration: const InputDecoration(labelText: '审核权限'),
-          items: [
-            if (reviewer.isEmpty)
-              const DropdownMenuItem(
-                value: '',
-                enabled: false,
-                child: Text('请选择审核模式'),
-              ),
-            const DropdownMenuItem(value: 'auto_review', child: Text('帮我批准')),
-            const DropdownMenuItem(value: 'user', child: Text('请求批准')),
-          ],
-          onChanged: (item) {
-            final next = {...value};
-            if (item == null || item.isEmpty) {
-              next.remove('approvalsReviewer');
-            } else {
-              next['approvalsReviewer'] = item;
-            }
-            onChanged(next);
-          },
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          '“帮我批准”由自动审核判断是否执行，需要时仍会请求你确认。',
-          style: TextStyle(fontSize: 12),
+        const SizedBox(height: 24),
+        SelectionSection(
+          label: '审核权限',
+          child: Column(
+            children: [
+              for (final option in const [
+                SelectionOption(
+                  'auto_review',
+                  '帮我批准',
+                  description: '由自动审核判断，需要时仍会请求你确认。',
+                ),
+                SelectionOption('user', '请求批准', description: '需要审批时由你确认后继续。'),
+              ]) ...[
+                SelectionCard(
+                  option: option,
+                  selected: reviewer == option.value,
+                  enabled: enabled,
+                  onTap: () =>
+                      onChanged({...value, 'approvalsReviewer': option.value}),
+                ),
+                if (option.value == 'auto_review') const SizedBox(height: 8),
+              ],
+            ],
+          ),
         ),
       ],
     );
@@ -210,84 +219,87 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
   var saveError = '';
   await showRemoteSheet<void>(
     context: context,
-    builder: (context) => StatefulBuilder(
-      builder: (context, update) => RemoteFormSheet(
-        title: const Text('会话设置'),
-        content: SingleChildScrollView(
-          child: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SessionSettingsFields(
-                  options: w.sessionOptions,
-                  value: draft,
-                  showMode: true,
-                  modeEnabled:
-                      !saving && !w.active && actual.containsKey('mode'),
-                  modeUnavailable: !actual.containsKey('mode')
-                      ? '当前主机未提供模式能力，请更新主机与 Codex 桌面。'
-                      : w.active
-                      ? '本轮结束后可切换模式。'
-                      : '',
-                  onChanged: saving
-                      ? (_) {}
-                      : (value) => update(() => draft = value),
-                ),
-                RemoteVisibility(
-                  visible: saveError.isNotEmpty,
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: Text(
-                      saveError,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
+    builder: (context) => SelectionHost(
+      child: StatefulBuilder(
+        builder: (context, update) => RemoteFormSheet(
+          title: const Text('会话设置'),
+          content: SingleChildScrollView(
+            child: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SessionSettingsFields(
+                    options: w.sessionOptions,
+                    value: draft,
+                    enabled: !saving,
+                    showMode: true,
+                    modeEnabled:
+                        !saving && !w.active && actual.containsKey('mode'),
+                    modeUnavailable: !actual.containsKey('mode')
+                        ? '当前主机未提供模式能力，请更新主机与 Codex 桌面。'
+                        : w.active
+                        ? '本轮结束后可切换模式。'
+                        : '',
+                    onChanged: saving
+                        ? (_) {}
+                        : (value) => update(() => draft = value),
+                  ),
+                  RemoteVisibility(
+                    visible: saveError.isNotEmpty,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text(
+                        saveError,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                if (w.active)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 12),
-                    child: Text('任务正在执行，修改从下一轮生效。当前步骤和已弹出的审批保持原设置。'),
-                  ),
-              ],
+                  if (w.active)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 12),
+                      child: Text('任务正在执行，修改从下一轮生效。当前步骤和已弹出的审批保持原设置。'),
+                    ),
+                ],
+              ),
             ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: saving ? null : () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: saving
-                ? null
-                : () async {
-                    update(() {
-                      saving = true;
-                      saveError = '';
-                    });
-                    final saved = await w.updateSessionSettings(id, draft);
-                    if (!context.mounted) {
-                      return;
-                    }
-                    if (saved) {
-                      Navigator.pop(context);
-                    } else {
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
                       update(() {
-                        saving = false;
-                        saveError = w.notice.isEmpty
-                            ? '设置尚未保存，请检查会话状态后重试。'
-                            : w.notice;
+                        saving = true;
+                        saveError = '';
                       });
-                    }
-                  },
-            child: RemoteSwap(
-              child: Text(saving ? '保存中…' : '保存设置', key: ValueKey(saving)),
+                      final saved = await w.updateSessionSettings(id, draft);
+                      if (!context.mounted) {
+                        return;
+                      }
+                      if (saved) {
+                        Navigator.pop(context);
+                      } else {
+                        update(() {
+                          saving = false;
+                          saveError = w.notice.isEmpty
+                              ? '设置尚未保存，请检查会话状态后重试。'
+                              : w.notice;
+                        });
+                      }
+                    },
+              child: RemoteSwap(
+                child: Text(saving ? '保存中…' : '保存设置', key: ValueKey(saving)),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     ),
   );

@@ -318,8 +318,9 @@ void main() {
         'delta': '草稿内容',
       },
     });
+    // SSE 事件异步建立轮次；等待条件本身也必须容忍尚未出现的空列表。
     await waitFor(
-      () => objects(w.turns.last['items']).lastOrNull?['text'] == '草稿内容',
+      () => objects(w.turns.lastOrNull?['items']).lastOrNull?['text'] == '草稿内容',
     );
     await event({
       'kind': 'protocol',
@@ -331,7 +332,8 @@ void main() {
       },
     });
     await waitFor(
-      () => objects(w.turns.last['items']).lastOrNull?['text'] == '最终权威内容',
+      () =>
+          objects(w.turns.lastOrNull?['items']).lastOrNull?['text'] == '最终权威内容',
     );
     await event({
       'kind': 'protocol',

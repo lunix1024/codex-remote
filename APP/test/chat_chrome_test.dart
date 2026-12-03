@@ -7,6 +7,7 @@ import 'package:codex_remote/main.dart';
 import 'package:codex_remote/workbench.dart';
 import 'package:codex_remote/thread_activity.dart';
 import 'package:codex_remote/ui/motion/remote_motion.dart';
+import 'package:codex_remote/ui/components/selection_controls.dart';
 
 /// 使用实际工作台与页面验证覆盖式布局，避免只检查控件颜色而遗漏交互回归。
 void main() {
@@ -99,11 +100,13 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('新建会话'));
       await tester.pumpAndSettle();
-      final field = tester.widget<DropdownButtonFormField<String>>(
-        find.byType(DropdownButtonFormField<String>).first,
+      final field = tester.widget<SelectionField>(
+        find.byWidgetPredicate(
+          (widget) => widget is SelectionField && widget.label == '项目',
+        ),
       );
       expect(
-        field.initialValue,
+        field.value,
         thread['cwd'] == r'D:\unmatched' && thread['projectId'] == null
             ? ''
             : 'current',

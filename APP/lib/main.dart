@@ -15,6 +15,7 @@ import 'ui/components/brand_mark.dart';
 import 'ui/components/thread_status_icon.dart';
 import 'ui/components/codex_info_sheet.dart';
 import 'ui/motion/remote_motion.dart';
+import 'ui/components/selection_controls.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -87,58 +88,56 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     var settings = {...w.newSettings};
     final chosen = await showRemoteSheet<({String project, Json settings})>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => RemoteFormSheet(
-          title: const Text('开始新会话'),
-          content: SingleChildScrollView(
-            child: SizedBox(
-              width: 360,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  DropdownButtonFormField<String>(
-                    initialValue: project,
-                    isExpanded: true,
-                    decoration: const InputDecoration(labelText: '项目'),
-                    items: [
-                      const DropdownMenuItem(value: '', child: Text('无项目')),
-                      ...w.projects.map(
-                        (p) => DropdownMenuItem(
-                          value: p['id'].toString(),
-                          child: Text(
+      builder: (context) => SelectionHost(
+        child: StatefulBuilder(
+          builder: (context, update) => RemoteFormSheet(
+            title: const Text('开始新会话'),
+            content: SingleChildScrollView(
+              child: SizedBox(
+                width: 360,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SelectionField(
+                      label: '项目',
+                      value: project,
+                      options: [
+                        const SelectionOption('', '无项目'),
+                        for (final p in w.projects)
+                          SelectionOption(
+                            p['id'].toString(),
                             projectName(p),
-                            overflow: TextOverflow.ellipsis,
+                            description: p['path']?.toString(),
                           ),
-                        ),
-                      ),
-                    ],
-                    onChanged: (value) => update(() => project = value ?? ''),
-                  ),
-                  const SizedBox(height: 16),
-                  SessionSettingsFields(
-                    options: w.sessionOptions,
-                    value: settings,
-                    onChanged: (value) => update(() => settings = value),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text('任务将在主机上执行。无项目会话使用后端默认工作目录。'),
-                ],
+                      ],
+                      onChanged: (value) => update(() => project = value),
+                    ),
+                    const SizedBox(height: 16),
+                    SessionSettingsFields(
+                      options: w.sessionOptions,
+                      value: settings,
+                      onChanged: (value) => update(() => settings = value),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text('任务将在主机上执行。无项目会话使用后端默认工作目录。'),
+                  ],
+                ),
               ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, (
+                  project: project,
+                  settings: settings,
+                )),
+                child: const Text('创建会话'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, (
-                project: project,
-                settings: settings,
-              )),
-              child: const Text('创建会话'),
-            ),
-          ],
         ),
       ),
     );
@@ -517,23 +516,22 @@ class ThreadList extends StatelessWidget {
         ),
         Padding(
           padding: const EdgeInsets.all(16),
-          child: DropdownButtonFormField<String>(
-            key: ValueKey(w.projectId),
-            initialValue: w.projects.any((p) => p['id'] == w.projectId)
+          child: SelectionField(
+            key: ValueKey(('project-picker', w.address)),
+            label: '项目',
+            value: w.projects.any((p) => p['id'] == w.projectId)
                 ? w.projectId
                 : '',
-            isExpanded: true,
-            decoration: const InputDecoration(labelText: '项目', isDense: true),
-            items: [
-              const DropdownMenuItem(value: '', child: Text('全部项目')),
-              ...w.projects.map(
-                (p) => DropdownMenuItem(
-                  value: p['id'].toString(),
-                  child: Text(projectName(p), overflow: TextOverflow.ellipsis),
+            options: [
+              const SelectionOption('', '全部项目'),
+              for (final p in w.projects)
+                SelectionOption(
+                  p['id'].toString(),
+                  projectName(p),
+                  description: p['path']?.toString(),
                 ),
-              ),
             ],
-            onChanged: (value) => w.filter(project: value ?? ''),
+            onChanged: (value) => w.filter(project: value),
           ),
         ),
         SwitchListTile(

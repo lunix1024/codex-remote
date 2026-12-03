@@ -201,10 +201,10 @@ void main() {
         ),
       ),
     );
-    final mode = tester.widget<DropdownButtonFormField<String>>(
-      find.byType(DropdownButtonFormField<String>).first,
+    final mode = tester.widget<SegmentedButton<String>>(
+      find.byType(SegmentedButton<String>),
     );
-    expect(mode.onChanged, isNull);
+    expect(mode.onSelectionChanged, isNull);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
