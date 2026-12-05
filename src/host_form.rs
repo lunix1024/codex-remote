@@ -160,7 +160,7 @@ pub(super) unsafe fn conceal(w: &mut Window) {
 }
 
 pub(super) unsafe fn sync(w: &Window) {
-    let busy = w.form.busy();
+    let busy = w.form.busy() || w.connection.busy();
     let document = w.form.document.as_ref();
     for (id, editable) in [
         (HOST, document.is_some_and(|d| !d.overrides.host)),
@@ -344,7 +344,6 @@ pub(super) unsafe fn saved(w: &mut Window, result: std::result::Result<Document,
                     w.form.restart_requested = true;
                     w.request_stop();
                 } else {
-                    w.quiet_start = true;
                     w.begin();
                 }
             }
@@ -367,6 +366,15 @@ pub(super) unsafe fn service_ready(w: &mut Window) {
         visual::form_message(w, "配置已生效，主机服务已重新就绪。", false);
     }
     sync(w);
+}
+
+/// 服务等待顶部卡片的修复确认时，配置已经保存，表单不应继续占用启停操作。
+pub(super) unsafe fn needs_connection_repair(w: &mut Window) {
+    if w.form.phase == Phase::Restarting {
+        w.form.phase = Phase::Idle;
+        w.form.restart_requested = false;
+        visual::form_message(w, "配置已保存，请到连接页面完成连接修复。", false);
+    }
 }
 
 pub(super) unsafe fn service_failed(w: &mut Window, message: &str) {

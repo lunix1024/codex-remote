@@ -6,8 +6,8 @@ use qrcodegen::{QrCode, QrCodeEcc};
 pub struct ConnectionQr(QrCode);
 
 impl ConnectionQr {
-    /// 回环和通配地址无法代表手机可访问的电脑，不能生成误导性的手机二维码。
-    /// 同时限制协议、路径和 Token，保证生成的是现有 APP 能解析的服务根链接。
+    /// 按选中的连接链接生成二维码，不推断回环地址、网卡或网络的可达性。
+    /// 协议、路径和 Token 仍遵循现有连接格式，错误提示不回显口令。
     pub fn new(link: &str) -> Result<Self, &'static str> {
         let url = url::Url::parse(link).map_err(|_| "连接地址无效，请重新选择地址。")?;
         if !matches!(url.scheme(), "http" | "https")
@@ -16,17 +16,6 @@ impl ConnectionQr {
             || !matches!(url.path(), "" | "/" | "/index.html")
         {
             return Err("连接地址无效，请重新选择地址。");
-        }
-        let host = url.host().ok_or("连接地址缺少主机。")?;
-        let local_only = match host {
-            url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
-            url::Host::Ipv6(ip) => ip.is_loopback() || ip.is_unspecified(),
-            url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
-        };
-        if local_only {
-            return Err(
-                "当前地址仅供本机使用，请选择局域网或 VPN 地址。仅监听本机时需先修改连接配置。",
-            );
         }
         let tokens: Vec<_> = url
             .query_pairs()
@@ -59,6 +48,10 @@ mod tests {
     #[test]
     fn qr_accepts_existing_links_and_changes_with_address_or_token() {
         let links = [
+            "http://127.0.0.1:3210/#token=secret-local",
+            "http://[::1]:3210/#token=secret-ipv6",
+            "http://0.0.0.0:3210/#token=secret-bind",
+            "http://localhost:3210/#token=secret-localhost",
             "http://192.168.1.5:3210/#token=secret-a",
             "http://10.0.0.2:3210/#token=secret-a",
             "https://remote.example/#token=%E4%B8%AD%E6%96%87%26%2B%23%25",
@@ -82,10 +75,6 @@ mod tests {
     #[test]
     fn unusable_or_oversized_links_fail_without_echoing_secrets() {
         for link in [
-            "http://127.0.0.1:3210/#token=secret",
-            "http://[::1]:3210/#token=secret",
-            "http://0.0.0.0:3210/#token=secret",
-            "http://localhost:3210/#token=secret",
             "ftp://192.168.1.1/#token=secret",
             "http://192.168.1.1/path#token=secret",
             "http://192.168.1.1/#token=",

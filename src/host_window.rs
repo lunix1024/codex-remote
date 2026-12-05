@@ -1,6 +1,8 @@
 //! Windows 主机控制窗口。网络与桌面准备在后台线程执行，UI 线程只操作原生控件。
 //! 托盘、登录自启动及窗口资源均属于当前用户；停止服务只断开远程连接。
 
+#[path = "host_connection.rs"]
+mod connection;
 #[path = "host_form.rs"]
 mod form;
 #[path = "host_icons.rs"]
@@ -53,6 +55,10 @@ const HOME: usize = 109;
 const SETTINGS: usize = 110;
 const BACK: usize = 112;
 const QR: usize = 113;
+const REPAIR: usize = 114;
+const CONFIRM_REPAIR: usize = 115;
+const CANCEL_REPAIR: usize = 116;
+const CONNECTION_SETTINGS: usize = 117;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "CodexRemote";
 
@@ -74,10 +80,10 @@ enum Event {
         std::result::Result<super::host_settings::Document, super::host_settings::Failure>,
     ),
     Ready(Vec<String>),
+    UpdateAvailable,
     Finished(std::result::Result<(), String>),
     Confirm {
         reason: String,
-        optional: bool,
         reply: mpsc::SyncSender<bool>,
     },
 }
@@ -92,7 +98,7 @@ struct Window {
     addresses: Vec<String>,
     closing: bool,
     stopping: bool,
-    quiet_start: bool,
+    connection: connection::State,
     tray_added: bool,
     taskbar_created: u32,
     dpi: u32,
@@ -208,7 +214,7 @@ fn run_initialized(
             addresses: Vec::new(),
             closing: false,
             stopping: false,
-            quiet_start: tray,
+            connection: connection::State::default(),
             tray_added: false,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             dpi: 96,
@@ -272,6 +278,7 @@ fn run_initialized(
         if let Some(stop) = state.stop.take() {
             let _ = stop.send(true);
         }
+        state.connection.cancel_pending();
         // 丢弃尚未处理的确认请求，同时让后续请求发送失败，避免后台等待已消失的 UI。
         let (_, disconnected) = mpsc::channel();
         drop(std::mem::replace(&mut state.events, disconnected));
@@ -369,15 +376,14 @@ impl Window {
         }
         let args = self.args.clone();
         let sender = self.sender.clone();
-        let quiet_start = std::mem::take(&mut self.quiet_start);
+        let restart_authorized = std::mem::take(&mut self.connection.restart_authorized);
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         self.stop = Some(stop);
         self.stopping = false;
         self.clear_links();
         EnableWindow(self.start, 0);
         EnableWindow(self.stop_button, 1);
-        SetWindowTextW(self.status, wide("正在准备连接").as_ptr());
-        SetWindowTextW(self.detail, wide("正在连接电脑上的 Codex App…").as_ptr());
+        connection::starting(self);
         self.update_tray("Codex Remote · 正在启动");
         self.worker = Some(std::thread::spawn(move || {
             let result = (|| -> Result<()> {
@@ -403,27 +409,7 @@ impl Window {
                             let _ = ready_sender.send(Event::Ready(links));
                         }),
                         confirm: Box::new(move |prompt| {
-                            let (reason, optional) = match prompt {
-                                RestartPrompt::Required(reason) => (reason, false),
-                                RestartPrompt::AdapterUpdate(reason) => (reason, true),
-                            };
-                            // 登录自启动遇到健康旧桥接时直接复用；更新可等待下次桌面正常重启。
-                            // 必须重启才能连接的情形仍弹窗，绝不静默结束用户正在执行的任务。
-                            if optional && quiet_start {
-                                return false;
-                            }
-                            let (reply, response) = mpsc::sync_channel(1);
-                            if confirm_sender
-                                .send(Event::Confirm {
-                                    reason: reason.into(),
-                                    optional,
-                                    reply,
-                                })
-                                .is_err()
-                            {
-                                return false;
-                            }
-                            response.recv().unwrap_or(false)
+                            connection::confirm_prompt(&confirm_sender, prompt, restart_authorized)
                         }),
                     }),
                 ));
@@ -450,17 +436,14 @@ impl Window {
     }
 
     unsafe fn request_stop(&mut self) {
+        self.connection.cancel_pending();
         if let Some(stop) = &self.stop {
             self.stopping = true;
             let _ = stop.send(true);
             EnableWindow(self.stop_button, 0);
             EnableWindow(self.copy, 0);
             self.clear_links();
-            SetWindowTextW(self.status, wide("正在停止服务…").as_ptr());
-            SetWindowTextW(
-                self.detail,
-                wide("正在断开手机连接，电脑上的任务继续运行。").as_ptr(),
-            );
+            connection::stopping(self);
         } else if self.closing && self.form.save_worker.is_none() {
             DestroyWindow(self.hwnd);
         }
@@ -471,6 +454,7 @@ impl Window {
             match event {
                 Event::Endpoint(host, port) => self.form.current_endpoint = Some((host, port)),
                 Event::SettingsSaved(result) => form::saved(self, result),
+                Event::UpdateAvailable => connection::offer_update(self),
                 Event::Ready(addresses) if !self.stopping => {
                     self.addresses = addresses;
                     for address in &self.addresses {
@@ -483,13 +467,13 @@ impl Window {
                     self.select_link();
                     EnableWindow(self.copy, 1);
                     EnableWindow(self.combo, 1);
-                    SetWindowTextW(self.status, wide("服务已就绪").as_ptr());
-                    SetWindowTextW(self.detail, wide("在手机继续同一场对话。").as_ptr());
+                    connection::ready(self);
                     self.update_tray("Codex Remote · 服务已就绪");
                     form::service_ready(self);
                 }
                 Event::Ready(_) => {}
                 Event::Finished(result) => {
+                    let deliberately_stopped = self.stopping;
                     self.stop = None;
                     self.form.current_endpoint = None;
                     self.stopping = false;
@@ -497,27 +481,27 @@ impl Window {
                     if let Some(worker) = self.worker.take() {
                         let _ = worker.join();
                     }
+                    if self.connection.restart_requested && !self.closing {
+                        self.connection.restart_requested = false;
+                        self.begin();
+                        continue;
+                    }
                     // 等旧运行时完全退出后才重新读取配置并绑定，避免新旧线程抢占端口。
                     if self.form.restart_requested && !self.closing {
                         self.form.restart_requested = false;
-                        self.quiet_start = true;
                         self.begin();
                         form::sync(self);
                         continue;
                     }
                     EnableWindow(self.start, 1);
                     EnableWindow(self.stop_button, 0);
-                    match result {
+                    match if deliberately_stopped { Ok(()) } else { result } {
                         Ok(()) => {
                             form::service_failed(
                                 self,
                                 "服务在就绪前已停止，请点击保存并重启重试。",
                             );
-                            SetWindowTextW(self.status, wide("服务已停止").as_ptr());
-                            SetWindowTextW(
-                                self.detail,
-                                wide("点击启动服务，重新接回手机。电脑上的任务继续运行。").as_ptr(),
-                            );
+                            connection::stopped(self);
                             self.update_tray("Codex Remote · 服务已停止");
                         }
                         Err(error) => {
@@ -526,13 +510,9 @@ impl Window {
                                 form::conceal(self);
                                 self.visual.navigate(visual::Page::Connection);
                             }
-                            SetWindowTextW(self.status, wide("连接需要处理").as_ptr());
-                            SetWindowTextW(self.detail, wide(&error).as_ptr());
+                            connection::failed(self, &error);
                             self.update_tray("Codex Remote · 需要处理");
-                            // 静默登录启动遇到错误也应显示原因，避免只有托盘却无法连接。
-                            if !self.closing {
-                                self.show();
-                            }
+                            // 托盘启动时只更新状态卡片和托盘提示，不再因为连接异常强制弹出窗口。
                         }
                     }
                     form::sync(self);
@@ -540,24 +520,12 @@ impl Window {
                         DestroyWindow(self.hwnd);
                     }
                 }
-                Event::Confirm {
-                    reason,
-                    optional,
-                    reply,
-                } => {
+                Event::Confirm { reason, reply } => {
                     if self.stopping || self.closing {
                         let _ = reply.send(false);
                         continue;
                     }
-                    self.show();
-                    let question = if optional {
-                        "是否重启 Codex App 并更新共享连接？选择“否”继续使用原连接。"
-                    } else {
-                        "是否重启 Codex App 并继续连接？选择“否”保留当前桌面。"
-                    };
-                    let answer = MessageBoxW(self.hwnd, wide(format!("{reason}\n\n{question}\n\n重启会关闭现有窗口并中断正在执行的任务，请先确认任务可以停止。")).as_ptr(),
-                        wide("确认重启 Codex App").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
-                    let _ = reply.send(answer && !self.stopping && !self.closing);
+                    connection::require_restart(self, reason, reply);
                 }
             }
         }
@@ -642,7 +610,7 @@ impl Window {
         AppendMenuW(
             menu,
             MF_STRING
-                | if self.stop.is_some() || self.form.busy() {
+                | if self.stop.is_some() || self.form.busy() || self.connection.busy() {
                     MF_GRAYED
                 } else {
                     0
@@ -653,7 +621,11 @@ impl Window {
         AppendMenuW(
             menu,
             MF_STRING
-                | if self.stop.is_none() || self.stopping || self.form.busy() {
+                | if self.stop.is_none()
+                    || self.stopping
+                    || self.form.busy()
+                    || self.connection.busy()
+                {
                     MF_GRAYED
                 } else {
                     0
@@ -684,8 +656,12 @@ impl Window {
 
     unsafe fn command(&mut self, command: usize) {
         match command {
-            START if !self.form.busy() => self.begin(),
-            STOP if !self.form.busy() => self.request_stop(),
+            START if !self.form.busy() && !self.connection.busy() => self.begin(),
+            STOP if !self.form.busy() && !self.connection.busy() => self.request_stop(),
+            REPAIR | CONFIRM_REPAIR | CANCEL_REPAIR => connection::command(self, command),
+            CONNECTION_SETTINGS if !self.form.busy() && !self.connection.busy() => {
+                form::load(self, false)
+            }
             HIDE => self.hide(),
             QR if self.visual.qr.is_some() && !self.stopping => {
                 self.visual.navigate(visual::Page::QrCode);
@@ -719,6 +695,12 @@ impl Window {
                 self.layout();
             }
             BACK => {
+                if self.visual.page == visual::Page::Connection
+                    && self.connection.phase == connection::Phase::ConfirmRestart
+                {
+                    connection::command(self, CANCEL_REPAIR);
+                    return;
+                }
                 if self.visual.page == visual::Page::QrCode {
                     self.visual.navigate(visual::Page::Connection);
                     self.layout();
@@ -735,11 +717,15 @@ impl Window {
                 SetFocus(GetDlgItem(self.hwnd, CONFIG as i32));
             }
             CONFIG => form::load(self, false),
-            form::REVEAL | form::WEB | form::OPEN | form::SAVE | form::RELOAD => {
+            form::REVEAL | form::WEB | form::OPEN | form::SAVE | form::RELOAD
+                if !self.connection.busy() =>
+            {
                 form::command(self, command)
             }
             QUIT => {
                 self.closing = true;
+                self.connection.restart_requested = false;
+                self.connection.restart_authorized = false;
                 self.form.restart_requested = false;
                 self.request_stop();
             }
@@ -1339,8 +1325,9 @@ mod tests {
             assert!(window.visual.qr.is_some(), "就绪后必须生成当前局域网地址的二维码");
             SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
             window.select_link();
-            assert!(window.visual.qr.is_none(), "选择本机地址时不能残留上一张二维码");
-            assert_eq!(IsWindowEnabled(GetDlgItem(window.hwnd, QR as i32)), 0);
+            assert!(window.visual.qr.is_some(), "选择本机地址也应生成对应二维码");
+            assert!(text(window.link).contains("127.0.0.1"));
+            assert_ne!(IsWindowEnabled(GetDlgItem(window.hwnd, QR as i32)), 0);
             SendMessageW(window.combo, CB_SETCURSEL, 1, 0);
             window.select_link();
             assert!(window.visual.qr.is_some());
@@ -1607,6 +1594,196 @@ mod tests {
             window.command(QUIT);
         })
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；使用合成故障与确认通道，不重启真实 Codex"]
+    fn connection_card_handles_fault_repair_and_optional_update_inline() {
+        let (captured, result) = mpsc::sync_channel(1);
+        run_initialized(Vec::new(), false, |window| unsafe {
+            let (stop, _) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            let (reply, response) = mpsc::sync_channel(1);
+            window
+                .sender
+                .send(Event::Confirm {
+                    reason: "Codex App 尚未建立共享连接，请修复后重试。".into(),
+                    reply,
+                })
+                .unwrap();
+            window.poll();
+            assert!(window.connection.phase == connection::Phase::Fault);
+            assert!(window.connection.fault() && !window.connection.animated());
+            assert_ne!(IsWindowVisible(GetDlgItem(window.hwnd, REPAIR as i32)), 0);
+            let hwnd = window.hwnd as usize;
+            let sender = window.sender.clone();
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let checked = std::panic::catch_unwind(|| {
+                    let hwnd = hwnd as HWND;
+                    screenshot(hwnd, &directory.join("host-gui-connection-fault.png"));
+                    assert!(matches!(
+                        response.try_recv(),
+                        Err(mpsc::TryRecvError::Empty)
+                    ));
+                    SendMessageW(hwnd, WM_COMMAND, REPAIR, 0);
+                    assert!(text(GetDlgItem(hwnd, 204)).contains("确认"));
+                    assert!(text(GetDlgItem(hwnd, 205)).contains("中断"));
+                    screenshot(hwnd, &directory.join("host-gui-repair-confirm.png"));
+                    SendMessageW(hwnd, WM_COMMAND, CANCEL_REPAIR, 0);
+                    assert!(text(GetDlgItem(hwnd, 204)).contains("修复"));
+                    assert!(
+                        matches!(response.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                        "取消不能同意桌面重启"
+                    );
+                    SendMessageW(hwnd, WM_COMMAND, REPAIR, 0);
+                    SendMessageW(hwnd, WM_COMMAND, CONFIRM_REPAIR, 0);
+                    assert!(response
+                        .recv_timeout(std::time::Duration::from_secs(1))
+                        .unwrap());
+                    assert!(text(GetDlgItem(hwnd, 204)).contains("正在修复"));
+                    assert_eq!(
+                        IsWindowEnabled(GetDlgItem(hwnd, REPAIR as i32)),
+                        0,
+                        "修复不能重复提交"
+                    );
+                    screenshot(hwnd, &directory.join("host-gui-connection-repairing.png"));
+                    sender
+                        .send(Event::Ready(vec![
+                            "http://127.0.0.1:3210/#token=isolated-repair-fixture".into(),
+                        ]))
+                        .unwrap();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while IsWindowEnabled(GetDlgItem(hwnd, COPY as i32)) == 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "修复完成未恢复连接操作"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert_ne!(
+                        IsWindowEnabled(GetDlgItem(hwnd, QR as i32)),
+                        0,
+                        "回环地址也应显示二维码"
+                    );
+                    screenshot(hwnd, &directory.join("host-gui-local-qr.png"));
+                    sender.send(Event::UpdateAvailable).unwrap();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while IsWindowVisible(GetDlgItem(hwnd, REPAIR as i32)) == 0 {
+                        assert!(std::time::Instant::now() < deadline);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert_eq!(text(GetDlgItem(hwnd, REPAIR as i32)), "更新连接");
+                    assert_ne!(
+                        IsWindowEnabled(GetDlgItem(hwnd, COPY as i32)),
+                        0,
+                        "可选更新不得阻止正常连接"
+                    );
+                    screenshot(hwnd, &directory.join("host-gui-connection-update.png"));
+                    SendMessageW(hwnd, WM_COMMAND, REPAIR, 0);
+                    let dpi = GetDpiForWindow(hwnd) as i32;
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        800 * dpi / 96,
+                        660 * dpi / 96,
+                        SWP_NOMOVE | SWP_NOZORDER,
+                    );
+                    screenshot(hwnd, &directory.join("host-gui-repair-confirm-compact.png"));
+                    SendMessageW(hwnd, WM_COMMAND, BACK, 0);
+                    assert_eq!(
+                        text(GetDlgItem(hwnd, REPAIR as i32)),
+                        "更新连接",
+                        "Esc/返回应取消当前卡片确认"
+                    );
+                });
+                let _ = captured.send(checked.is_ok());
+                let _ = sender.send(Event::Finished(Ok(())));
+                PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+            });
+        })
+        .unwrap();
+        assert!(
+            result
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap(),
+            "卡片内连接修复验收失败"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；验证等待修复确认时仍可停止服务"]
+    fn stopping_a_pending_connection_repair_declines_restart_without_deadlock() {
+        run_initialized(Vec::new(), true, |window| unsafe {
+            let (stop, _) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            let (reply, response) = mpsc::sync_channel(1);
+            window
+                .sender
+                .send(Event::Confirm {
+                    reason: "等待恢复共享连接".into(),
+                    reply,
+                })
+                .unwrap();
+            window.poll();
+            window.request_stop();
+            assert!(!response
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap());
+            window
+                .sender
+                .send(Event::Finished(Err("用户已保留当前桌面".into())))
+                .unwrap();
+            window.poll();
+            assert!(
+                window.connection.phase == connection::Phase::Stopped,
+                "主动停止不应再次显示故障"
+            );
+            window.command(QUIT);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；验证意外退出会释放等待确认的工作线程"]
+    fn unexpected_exit_declines_a_pending_inline_repair() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let declined = Arc::new(AtomicBool::new(false));
+        let checked = declined.clone();
+        run_initialized(Vec::new(), true, |window| unsafe {
+            let (stop, _) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            let (reply, response) = mpsc::sync_channel(1);
+            window
+                .sender
+                .send(Event::Confirm {
+                    reason: "等待确认修复".into(),
+                    reply,
+                })
+                .unwrap();
+            window.poll();
+            window.worker = Some(std::thread::spawn(move || {
+                checked.store(
+                    matches!(
+                        response.recv_timeout(std::time::Duration::from_secs(2)),
+                        Ok(false)
+                    ),
+                    Ordering::SeqCst,
+                );
+            }));
+            PostMessageW(window.hwnd, WM_QUIT, 0, 0);
+        })
+        .unwrap();
+        assert!(
+            declined.load(Ordering::SeqCst),
+            "UI 消失后不能让工作线程继续等待修复确认"
+        );
     }
 
     #[test]

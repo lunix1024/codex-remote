@@ -23,6 +23,7 @@ const MUTED: u32 = 0x62708A;
 const ACCENT: u32 = 0x4F68B0;
 const GREEN: u32 = 0x287F6B;
 const RED: u32 = 0xAD4D56;
+const AMBER: u32 = 0x946A2F;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Page {
@@ -47,7 +48,6 @@ pub(super) struct VisualState {
     pub qr: Option<codex_remote::connection_qr::ConnectionQr>,
     pub qr_message: String,
     token: usize,
-    last_status: String,
     started: Instant,
 }
 
@@ -67,7 +67,6 @@ impl Default for VisualState {
             qr: None,
             qr_message: "服务就绪后显示连接二维码".into(),
             token: 0,
-            last_status: String::new(),
             started: Instant::now(),
         }
     }
@@ -226,6 +225,10 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     button(w, BACK, "返回偏好设置");
     button(w, CONFIG, "编辑连接配置");
     button(w, QUIT, "退出程序");
+    button(w, REPAIR, "一键修复");
+    button(w, CONFIRM_REPAIR, "确认重启");
+    button(w, CANCEL_REPAIR, "取消");
+    button(w, CONNECTION_SETTINGS, "连接设置");
     w.autostart = button(w, AUTOSTART, "开机启动：已关闭");
     // 配置使用真正的原生输入控件，保留选中、复制、粘贴和键盘导航能力。
     // 口令默认遮挡，页面切换后自动恢复遮挡。
@@ -391,18 +394,31 @@ pub(super) unsafe fn layout(w: &Window) {
             // 二维码和连接操作共用一张宽卡片，最小窗口也能保持码面与文字分离。
             let cy = 290;
             let cw = width - 56;
+            let ch = (height - 82 - cy - 16).max(230);
+            let qr_size = (ch - 86).clamp(144, 200);
             let right = 284;
             place(213, 52, top + 23, cw - 20, 20);
             place(204, 52, top + 52, width - 360, 42);
             place(205, 52, top + 104, width - 360, 42);
+            if w.connection.phase == connection::Phase::ConfirmRestart {
+                place(CONFIRM_REPAIR, width - 292, top + 108, 156, 36);
+                place(CANCEL_REPAIR, width - 124, top + 108, 84, 36);
+            } else if w.connection.action_available() {
+                if w.connection.fault() {
+                    place(REPAIR, width - 292, top + 108, 120, 36);
+                    place(CONNECTION_SETTINGS, width - 160, top + 108, 120, 36);
+                } else {
+                    place(REPAIR, width - 264, top + 108, 168, 36);
+                }
+            }
             place(206, 52, cy + 22, 210, 26);
-            place(QR, 52, cy + 60, 200, 200);
-            place(218, 52, cy + 262, 210, 16);
+            place(QR, 52, cy + 60, qr_size, qr_size);
+            place(218, 52, cy + 66 + qr_size, 210, 16);
             place(215, right, cy + 22, width - right - 52, 26);
             place(207, right, cy + 60, width - right - 52, 23);
             place(LINKS, right, cy + 96, width - right - 52, 210);
             place(COPY, right, cy + 152, width - right - 52, 44);
-            place(209, right, cy + 222, width - right - 52, 20);
+            place(209, right, cy + ch - 32, width - right - 52, 20);
             place(HIDE, width - 320, height - 66, 150, 36);
 
             place(
@@ -414,7 +430,7 @@ pub(super) unsafe fn layout(w: &Window) {
             );
             if w.visual.copied_until.is_some() {
                 ShowWindow(GetDlgItem(w.hwnd, 209), SW_HIDE);
-                place(210, right, cy + 222, width - right - 52, 20);
+                place(210, right, cy + ch - 32, width - right - 52, 20);
             }
         }
         Page::QrCode => {
@@ -490,6 +506,10 @@ pub(super) unsafe fn layout(w: &Window) {
     let mut tab_order = vec![HOME, SETTINGS];
     tab_order.extend(match w.visual.page {
         Page::Connection => vec![
+            REPAIR,
+            CONFIRM_REPAIR,
+            CANCEL_REPAIR,
+            CONNECTION_SETTINGS,
             QR,
             LINKS,
             COPY,
@@ -564,23 +584,6 @@ pub(super) unsafe fn form_message(w: &Window, message: &str, error: bool) {
 }
 
 pub(super) unsafe fn refresh(w: &mut Window) {
-    let status = text(w.status);
-    if status != w.visual.last_status {
-        w.visual.last_status = status.clone();
-        let tone = if !w.addresses.is_empty() {
-            GREEN
-        } else if status.contains("处理") {
-            RED
-        } else {
-            TEXT
-        };
-        SetPropW(
-            w.status,
-            wide("remote-color").as_ptr(),
-            tone as usize as HANDLE,
-        );
-        layout(w);
-    }
     if w.visual
         .copied_until
         .is_some_and(|deadline| deadline <= Instant::now())
@@ -589,7 +592,10 @@ pub(super) unsafe fn refresh(w: &mut Window) {
         SetWindowTextW(w.copy, wide("复制连接链接").as_ptr());
         layout(w);
     }
-    if w.visual.motion && IsWindowVisible(w.hwnd) != 0 && w.stop.is_some() && w.addresses.is_empty()
+    if w.visual.motion
+        && IsWindowVisible(w.hwnd) != 0
+        && w.visual.page == Page::Connection
+        && w.connection.animated()
     {
         // 只在等待连接时绘制活动提示；就绪或收到托盘后不持续重绘，减少后台消耗。
         let (width, _) = dimensions(w);
@@ -601,6 +607,27 @@ pub(super) unsafe fn refresh(w: &mut Window) {
         };
         InvalidateRect(w.hwnd, &rect, 0);
     }
+}
+
+/// 顶部标题采用明确的连接阶段配色，故障不再继续显示“正在连接”的活动提示。
+pub(super) unsafe fn connection_tone(w: &Window) {
+    let color = if w.connection.fault() {
+        RED
+    } else if w.connection.warning() {
+        AMBER
+    } else if !w.addresses.is_empty() {
+        GREEN
+    } else if w.connection.busy() {
+        ACCENT
+    } else {
+        TEXT
+    };
+    SetPropW(
+        w.status,
+        wide("remote-color").as_ptr(),
+        color as usize as HANDLE,
+    );
+    InvalidateRect(w.status, null(), 0);
 }
 
 pub(super) unsafe fn resize_resources(w: &mut Window) {
@@ -686,7 +713,14 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
     match w.visual.page {
         Page::Connection => {
             let cy = 290;
-            let ch = (height - 82 - cy - 16).max(280);
+            let ch = (height - 82 - cy - 16).max(230);
+            let (edge, from, to) = if w.connection.fault() {
+                (0xE7C5CD, 0xFFF9FB, 0xF8EAF0)
+            } else if w.connection.warning() {
+                (0xE4D6BB, 0xFFFCF5, 0xF7EFE0)
+            } else {
+                (0xD3DEF1, 0xF8FAFF, 0xE8EEFC)
+            };
             canvas.rounded(
                 28.0,
                 112.0,
@@ -694,17 +728,9 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
                 158.0,
                 20.0,
                 HERO,
-                Some(0xD3DEF1),
+                Some(edge),
             );
-            canvas.gradient(
-                29.0,
-                113.0,
-                (width - 58) as f32,
-                156.0,
-                19.0,
-                0xF8FAFF,
-                0xE8EEFC,
-            );
+            canvas.gradient(29.0, 113.0, (width - 58) as f32, 156.0, 19.0, from, to);
             // 右侧渐隐光晕使用低透明度叠层，突出连接而不影响正文的对比度。
             let cx = (width - 172) as f32;
             for ring in (1..=8).rev() {
@@ -714,16 +740,35 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
                     190.0 - size / 2.0,
                     size,
                     size,
-                    0x062875CC,
+                    if w.connection.fault() {
+                        0x06AD4D56
+                    } else if w.connection.warning() {
+                        0x06946A2F
+                    } else {
+                        0x062875CC
+                    },
                     None,
                 );
             }
             connection_art(
                 &canvas,
-                width as f32 - 292.0,
-                146.0,
-                !w.addresses.is_empty(),
+                if w.connection.action_available() || w.connection.warning() {
+                    width as f32 - 270.0
+                } else {
+                    width as f32 - 292.0
+                },
+                if w.connection.action_available() || w.connection.warning() {
+                    128.0
+                } else {
+                    146.0
+                },
+                w.connection.phase,
                 w.visual.started.elapsed().as_secs_f32(),
+                if w.connection.action_available() || w.connection.warning() {
+                    0.82
+                } else {
+                    1.0
+                },
             );
             canvas.panel(28.0, cy as f32, (width - 56) as f32, ch as f32, 20.0);
         }
@@ -1005,9 +1050,54 @@ impl Drop for Canvas {
     }
 }
 
-unsafe fn connection_art(c: &Canvas, x: f32, y: f32, ready: bool, time: f32) {
-    let color = if ready { ACCENT } else { MUTED };
-    c.rounded(x, y + 8.0, 89.0, 62.0, 9.0, 0xDEE8FE, Some(0xA6B8DD));
+unsafe fn connection_art(
+    c: &Canvas,
+    origin_x: f32,
+    origin_y: f32,
+    phase: connection::Phase,
+    time: f32,
+    scale: f32,
+) {
+    use connection::Phase;
+    let mut saved = 0;
+    GdipSaveGraphics(c.graphics, &mut saved);
+    GdipTranslateWorldTransform(
+        c.graphics,
+        origin_x * c.scale,
+        origin_y * c.scale,
+        MatrixOrderAppend,
+    );
+    GdipScaleWorldTransform(c.graphics, scale, scale, MatrixOrderPrepend);
+    let (x, y) = (0.0, 0.0);
+    let ready = matches!(phase, Phase::Ready | Phase::UpdateAvailable);
+    let fault = phase == Phase::Fault;
+    let warning = matches!(phase, Phase::ConfirmRestart | Phase::UpdateAvailable);
+    let animated = matches!(phase, Phase::Preparing | Phase::Repairing);
+    let color = if fault {
+        RED
+    } else if warning {
+        AMBER
+    } else if ready || animated {
+        ACCENT
+    } else {
+        MUTED
+    };
+    let frame = if fault {
+        0xE3B8C2
+    } else if warning {
+        0xDAC9A8
+    } else {
+        0xA6B8DD
+    };
+    c.rounded(
+        x,
+        y + 8.0,
+        89.0,
+        62.0,
+        9.0,
+        if fault { 0xF4E0E7 } else { 0xDEE8FE },
+        Some(frame),
+    );
     c.rounded(x + 7.0, y + 15.0, 75.0, 42.0, 4.0, 0xF0F5FF, None);
     c.line(x + 44.0, y + 70.0, x + 44.0, y + 80.0, 0x8B9BBA, 2.0);
     c.line(x + 24.0, y + 81.0, x + 64.0, y + 81.0, 0x8B9BBA, 2.0);
@@ -1020,35 +1110,64 @@ unsafe fn connection_art(c: &Canvas, x: f32, y: f32, ready: bool, time: f32) {
         43.0,
         86.0,
         9.0,
-        0xE1E8F7,
-        Some(0xA6B7D7),
+        if fault { 0xF4E0E7 } else { 0xE1E8F7 },
+        Some(frame),
     );
     c.line(x + 179.0, y + 6.0, x + 195.0, y + 6.0, 0x8FA5CC, 2.0);
     c.line(x + 179.0, y + 75.0, x + 195.0, y + 75.0, 0x8FA5CC, 2.0);
     for index in 0..5 {
+        if (fault || warning) && index == 2 {
+            continue;
+        }
         c.ellipse(
             x + 106.0 + index as f32 * 11.0,
             y + 36.0,
             3.0,
             3.0,
-            argb(0x95AED0),
+            argb(if fault {
+                0xC9929F
+            } else if warning {
+                0xC6B18D
+            } else {
+                0x95AED0
+            }),
             None,
         );
     }
-    let px = if ready {
-        x + 124.0
-    } else {
-        x + 106.0 + ((time * 0.55).fract() * 44.0)
-    };
-    c.ellipse(px - 6.0, y + 31.0, 14.0, 14.0, 0x224DE1CA, None);
-    c.ellipse(
-        px - 1.0,
-        y + 36.0,
-        4.0,
-        4.0,
-        argb(if ready { GREEN } else { ACCENT }),
-        None,
-    );
+    if fault || warning {
+        let center = x + 130.0;
+        c.ellipse(
+            center - 12.0,
+            y + 25.0,
+            24.0,
+            24.0,
+            argb(if fault { 0xFBE9EF } else { 0xFFF5DF }),
+            Some(color),
+        );
+        if fault {
+            c.line(center - 4.0, y + 33.0, center + 4.0, y + 41.0, color, 2.0);
+            c.line(center + 4.0, y + 33.0, center - 4.0, y + 41.0, color, 2.0);
+        } else {
+            c.line(center, y + 31.0, center, y + 37.0, color, 2.0);
+            c.ellipse(center - 1.0, y + 41.0, 2.0, 2.0, argb(color), None);
+        }
+    } else if animated || ready {
+        let px = if ready {
+            x + 124.0
+        } else {
+            x + 106.0 + ((time * 0.55).fract() * 44.0)
+        };
+        c.ellipse(px - 6.0, y + 31.0, 14.0, 14.0, 0x224DE1CA, None);
+        c.ellipse(
+            px - 1.0,
+            y + 36.0,
+            4.0,
+            4.0,
+            argb(if ready { GREEN } else { ACCENT }),
+            None,
+        );
+    }
+    GdipRestoreGraphics(c.graphics, saved);
 }
 
 /// 绘制请求只读取原生控件数据，不借用 Window，允许系统在绘制和通知期间重入。
@@ -1060,6 +1179,9 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
         SETTINGS => Icon::Settings,
         START => Icon::Start,
         STOP => Icon::Stop,
+        REPAIR | CONFIRM_REPAIR => Icon::Restart,
+        CANCEL_REPAIR => Icon::Back,
+        CONNECTION_SETTINGS => Icon::Config,
         COPY => {
             if text(handle).starts_with("已复制") {
                 Icon::Check
@@ -1406,7 +1528,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         }
         return;
     }
-    let primary = matches!(id, COPY | START | form::SAVE);
+    let primary = matches!(id, COPY | START | form::SAVE | REPAIR | CONFIRM_REPAIR);
     if primary && !disabled {
         c.gradient(
             0.5,
