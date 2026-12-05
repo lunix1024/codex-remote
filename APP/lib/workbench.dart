@@ -385,6 +385,7 @@ class Workbench extends ChangeNotifier {
   Future<void> connectHost(
     ConnectionCredentials host, {
     String? replacingAddress,
+    bool useHostName = false,
   }) async {
     if (hostBusy || loginBusy) throw ApiException('正在连接，请稍候。');
     hostBusy = true;
@@ -397,6 +398,15 @@ class Workbench extends ChangeNotifier {
       if (token.isEmpty) throw ApiException('请输入 Token（访问口令）。');
       probe = RemoteApi(input.address);
       await probe.json('/api/login', body: {'password': token});
+      // 扫码时从已认证的主机读取真实电脑名，避免让用户再次填写。
+      // 已有备注优先保留；探测完成前不切断当前主机，也不保存尚未验证的凭据。
+      var name = host.name.trim();
+      if (useHostName) {
+        final targetStatus = await probe.json('/api/status');
+        if (name.isEmpty) {
+          name = targetStatus['hostName']?.toString().trim() ?? '';
+        }
+      }
       if (_disposed || generation != _session) {
         throw ApiException('连接状态已变化，请重试。');
       }
@@ -407,7 +417,7 @@ class Workbench extends ChangeNotifier {
       await _login(
         input.address.toString(),
         token,
-        name: host.name.trim(),
+        name: name,
         replacingAddress: replacingAddress,
         authenticatedClient: authenticated,
       );

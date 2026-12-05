@@ -1,5 +1,5 @@
 //! 主机窗口的视觉与交互层。保留原生控件的键盘和可访问名称，使用抗锯齿绘制统一外观。
-//! 连接与偏好设置是两个一级页面；仅编辑连接配置使用返回入口，状态和错误就地展示。
+//! 连接与偏好设置是两个一级页面；编辑配置与二维码放大使用返回入口，状态和错误就地展示。
 
 use super::*;
 use std::result::Result::Ok;
@@ -30,6 +30,7 @@ pub(super) enum Page {
     Connection,
     Preferences,
     Configuration,
+    QrCode,
 }
 
 pub(super) struct VisualState {
@@ -43,6 +44,8 @@ pub(super) struct VisualState {
     pub section_font: HFONT,
     pub button_font: HFONT,
     pub field_brush: HBRUSH,
+    pub qr: Option<codex_remote::connection_qr::ConnectionQr>,
+    pub qr_message: String,
     token: usize,
     last_status: String,
     started: Instant,
@@ -61,6 +64,8 @@ impl Default for VisualState {
             section_font: null_mut(),
             button_font: null_mut(),
             field_brush: null_mut(),
+            qr: None,
+            qr_message: "服务就绪后显示连接二维码".into(),
             token: 0,
             last_status: String::new(),
             started: Instant::now(),
@@ -163,11 +168,11 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     w.detail = label(w, 205, "正在连接电脑上的 Codex App…", w.font);
     label(w, 213, "主机状态", w.visual.small_font);
     label(w, 206, "连接手机", w.visual.section_font);
-    label(w, 207, "复制链接，在手机 App 中添加主机", w.font);
+    label(w, 207, "打开手机 App，选择扫码连接或扫码添加", w.font);
     label(
         w,
         209,
-        "链接已包含访问口令，无需手动输入。",
+        "二维码包含访问口令，请勿分享。",
         w.visual.small_font,
     );
     label(w, 214, "本机设备", w.visual.small_font);
@@ -187,6 +192,7 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     );
     label(w, 216, "保持电脑开机并联网。", w.font);
     label(w, 217, "手机即可随时接入。", w.visual.small_font);
+    label(w, 218, "点击二维码可放大", w.visual.small_font);
     w.notice = label(w, 210, "", w.font);
     label(w, 219, "偏好设置", w.title_font);
     label(w, 220, "按你的习惯，让连接保持就绪。", w.font);
@@ -213,6 +219,8 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     w.stop_button = button(w, STOP, "停止服务");
     button(w, HIDE, "收起到托盘");
     w.copy = button(w, COPY, "复制连接链接");
+    button(w, QR, "点击放大连接二维码");
+    EnableWindow(GetDlgItem(w.hwnd, QR as i32), 0);
     button(w, HOME, "连接");
     button(w, SETTINGS, "偏好设置");
     button(w, BACK, "返回偏好设置");
@@ -372,30 +380,30 @@ pub(super) unsafe fn layout(w: &Window) {
     place(SETTINGS, width - 166, 29, 138, 38);
     let top = 112;
     if w.visual.page == Page::Configuration {
+        SetWindowTextW(
+            GetDlgItem(w.hwnd, BACK as i32),
+            wide("返回偏好设置").as_ptr(),
+        );
         place(BACK, 28, top, 166, 38);
     }
     match w.visual.page {
         Page::Connection => {
-            let body = height - 82;
-            let hero_h = 158;
-            let cy = top + hero_h + 20;
-            let ch = (body - cy - 36).max(244);
-            let side = if width >= 840 { 258 } else { 220 };
-            let cw = width - 56 - side - 18;
+            // 二维码和连接操作共用一张宽卡片，最小窗口也能保持码面与文字分离。
+            let cy = 290;
+            let cw = width - 56;
+            let right = 284;
             place(213, 52, top + 23, cw - 20, 20);
             place(204, 52, top + 52, width - 360, 42);
             place(205, 52, top + 104, width - 360, 42);
-            place(206, 52, cy + 24, cw - 48, 26);
-            place(207, 52, cy + 58, cw - 48, 23);
-            place(LINKS, 52, cy + 96, cw - 48, 210);
-            place(COPY, 52, cy + 152, cw - 48, 44);
-            place(209, 52, cy + ch - 32, cw - 48, 20);
-            let sx = width - 28 - side;
-            place(214, sx + 24, cy + 24, side - 48, 20);
-            place(215, sx + 24, cy + 54, side - 48, 28);
-            place(216, sx + 24, cy + 105, side - 48, 24);
-            place(217, sx + 24, cy + 133, side - 48, 22);
-            place(HIDE, sx + 24, cy + ch - 67, side - 48, 42);
+            place(206, 52, cy + 22, 210, 26);
+            place(QR, 52, cy + 60, 200, 200);
+            place(218, 52, cy + 262, 210, 16);
+            place(215, right, cy + 22, width - right - 52, 26);
+            place(207, right, cy + 60, width - right - 52, 23);
+            place(LINKS, right, cy + 96, width - right - 52, 210);
+            place(COPY, right, cy + 152, width - right - 52, 44);
+            place(209, right, cy + 222, width - right - 52, 20);
+            place(HIDE, width - 320, height - 66, 150, 36);
 
             place(
                 if w.stop.is_some() { STOP } else { START },
@@ -406,8 +414,19 @@ pub(super) unsafe fn layout(w: &Window) {
             );
             if w.visual.copied_until.is_some() {
                 ShowWindow(GetDlgItem(w.hwnd, 209), SW_HIDE);
-                place(210, 52, cy + ch - 32, cw - 48, 20);
+                place(210, right, cy + 222, width - right - 52, 20);
             }
+        }
+        Page::QrCode => {
+            SetWindowTextW(
+                GetDlgItem(w.hwnd, BACK as i32),
+                wide("返回连接首页").as_ptr(),
+            );
+            place(BACK, 28, top, 166, 38);
+            place(206, 216, top, width - 244, 32);
+            let size = (width - 104).min(height - 260);
+            place(QR, (width - size) / 2, 180, size, size);
+            place(209, 52, height - 58, width - 104, 24);
         }
         Page::Preferences => {
             place(219, 28, top, width - 56, 32);
@@ -451,7 +470,10 @@ pub(super) unsafe fn layout(w: &Window) {
     }
     // 标签通过属性提供选中态，绘制函数无需借用窗口状态，避免 Win32 重入时的别名引用。
     for (id, active) in [
-        (HOME, w.visual.page == Page::Connection),
+        (
+            HOME,
+            matches!(w.visual.page, Page::Connection | Page::QrCode),
+        ),
         (
             SETTINGS,
             matches!(w.visual.page, Page::Preferences | Page::Configuration),
@@ -468,12 +490,14 @@ pub(super) unsafe fn layout(w: &Window) {
     let mut tab_order = vec![HOME, SETTINGS];
     tab_order.extend(match w.visual.page {
         Page::Connection => vec![
+            QR,
             LINKS,
             COPY,
             HIDE,
             if w.stop.is_some() { STOP } else { START },
         ],
         Page::Preferences => vec![AUTOSTART, CONFIG, QUIT],
+        Page::QrCode => vec![BACK, QR],
         Page::Configuration => vec![
             BACK,
             form::HOST,
@@ -661,10 +685,8 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
     DeleteObject(clip);
     match w.visual.page {
         Page::Connection => {
-            let side = if width >= 840 { 258 } else { 220 };
-            let cw = width - 56 - side - 18;
             let cy = 290;
-            let ch = (height - 82 - cy - 36).max(244);
+            let ch = (height - 82 - cy - 16).max(280);
             canvas.rounded(
                 28.0,
                 112.0,
@@ -703,15 +725,9 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
                 !w.addresses.is_empty(),
                 w.visual.started.elapsed().as_secs_f32(),
             );
-            canvas.panel(28.0, cy as f32, cw as f32, ch as f32, 20.0);
-            canvas.panel(
-                (width - 28 - side) as f32,
-                cy as f32,
-                side as f32,
-                ch as f32,
-                20.0,
-            );
+            canvas.panel(28.0, cy as f32, (width - 56) as f32, ch as f32, 20.0);
         }
+        Page::QrCode => {}
         Page::Preferences => {
             canvas.panel(28.0, 196.0, (width - 56) as f32, 194.0, 20.0);
             canvas.line(52.0, 294.0, (width - 52) as f32, 294.0, BORDER, 1.0);
@@ -1051,6 +1067,7 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
                 Icon::Copy
             }
         }
+        QR => Icon::Connection,
         HIDE => Icon::Tray,
         CONFIG => Icon::Config,
         QUIT => Icon::Quit,
@@ -1077,11 +1094,79 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
     })
 }
 
+/// 使用整数物理像素绘制二维码，四周保留四个模块的纯白留白。
+/// 不经过渐变、圆角裁切或平滑缩放，避免高 DPI 下模块边界变模糊而难以识别。
+unsafe fn draw_connection_qr(item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    let rect = item.rcItem;
+    fill(dc, &rect, 0xFFFFFF);
+    let pointer = GetWindowLongPtrW(GetParent(item.hwndItem), GWLP_USERDATA) as *const Window;
+    if pointer.is_null() {
+        return;
+    }
+    let visual = &(*pointer).visual;
+    if let Some(qr) = &visual.qr {
+        let modules = qr.size() + 8;
+        let pixel = ((rect.right - rect.left).min(rect.bottom - rect.top) / modules).max(1);
+        let left = rect.left + (rect.right - rect.left - modules * pixel) / 2 + 4 * pixel;
+        let top = rect.top + (rect.bottom - rect.top - modules * pixel) / 2 + 4 * pixel;
+        let black = CreateSolidBrush(0);
+        for y in 0..qr.size() {
+            for x in 0..qr.size() {
+                if qr.module(x, y) {
+                    FillRect(
+                        dc,
+                        &RECT {
+                            left: left + x * pixel,
+                            top: top + y * pixel,
+                            right: left + (x + 1) * pixel,
+                            bottom: top + (y + 1) * pixel,
+                        },
+                        black,
+                    );
+                }
+            }
+        }
+        DeleteObject(black);
+        if item.itemState & ODS_FOCUS != 0 {
+            let focus = RECT {
+                left: rect.left + 1,
+                top: rect.top + 1,
+                right: rect.right - 1,
+                bottom: rect.bottom - 1,
+            };
+            DrawFocusRect(dc, &focus);
+        }
+    } else {
+        let mut inset = RECT {
+            left: rect.left + 14,
+            top: rect.top + 28,
+            right: rect.right - 14,
+            bottom: rect.bottom - 14,
+        };
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, colorref(MUTED));
+        let previous = SelectObject(dc, (*pointer).font);
+        DrawTextW(
+            dc,
+            wide(&visual.qr_message).as_ptr(),
+            -1,
+            &mut inset,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(dc, previous);
+    }
+}
+
 pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
     let id = item.CtlID as usize;
     let mut rect = item.rcItem;
     let dc = item.hDC;
     let dpi = GetDpiForWindow(item.hwndItem).max(96) as f32 / 96.0;
+    if id == QR && item.CtlType == ODT_BUTTON {
+        draw_connection_qr(item);
+        return true;
+    }
     if item.CtlType == ODT_STATIC {
         let surface = match id {
             204 | 205 | 213 => HERO,

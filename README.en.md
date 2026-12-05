@@ -121,7 +121,7 @@ The Android client requires **Android 7.0 (API 24) or later**. Installing the AP
 
 1. Finish or stop any existing tasks before the first setup.
 2. Double-click `codex-remote.exe` to open the graphical host console and start the service, without a command window. It starts a shared desktop connection or reuses one previously started by this project. By default, it serves only the APP. When a Codex restart is needed, a confirmation dialog lets you restart or keep the existing desktop.
-3. The default listener uses all IPv4 interfaces on port `3210`. Paste a complete login link reachable from your phone into **主机地址** (Host address) in the APP; it extracts the address and Token automatically. For manual login, find the access password in `.runtime/access.txt` beside the program. The root URL does not serve a web page by default. Use `--web` to enable the web interface, or `--open` to enable it and open a browser.
+3. The default listener uses all IPv4 interfaces on port `3210`. Choose a reachable LAN or VPN address under **连接手机** and scan its QR code using **扫码连接** on the APP connection page or **扫码添加** beside the **主机管理** title. Click the desktop QR code to enlarge it. The APP remembers successful connections; switching from another connected host requires confirmation. You can also paste a complete login link into **主机地址**, or find the access password in `.runtime/access.txt` for manual login. The root URL does not serve a web page by default. Use `--web` to enable it, or `--open` to also open a browser.
 
 Without a fixed password, each startup generates a new one and invalidates old login links. Use the configuration file below to keep a fixed password. Do not share links containing login tokens.
 

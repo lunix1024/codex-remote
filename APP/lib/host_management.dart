@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'connection_store.dart';
+import 'scan_connection.dart';
 import 'ui/theme/remote_theme.dart';
 import 'workbench.dart';
 import 'ui/motion/remote_motion.dart';
@@ -106,6 +107,16 @@ class _HostManagementState extends State<_HostManagement> {
     if (connected == true && mounted) Navigator.pop(context);
   }
 
+  /// 直接进入扫码，成功后收起管理面板；取消或失败保持当前主机与列表上下文。
+  Future<void> scan([ConnectionCredentials? host]) async {
+    final connected = await showScanConnection(
+      context,
+      w,
+      replacingAddress: host?.address,
+    );
+    if (connected == true && mounted) Navigator.pop(context);
+  }
+
   Future<void> connect(ConnectionCredentials host) async {
     if (host.token.isEmpty) return edit(host);
     // 当前主机直接返回，避免无意义地重连并打断正在阅读的会话。
@@ -162,7 +173,43 @@ class _HostManagementState extends State<_HostManagement> {
       return PopScope(
         canPop: !busy,
         child: RemoteFormSheet(
-          title: const Text('主机管理'),
+          // 常规字号与标题同行，空间不足时整组操作换到标题下方并保持右对齐。
+          // 两个入口都保留图标和完整文字，不缩小点击区或用含义不明的纯图标。
+          title: LayoutBuilder(
+            builder: (context, constraints) {
+              final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              final add = TextButton.icon(
+                onPressed: busy ? null : () => edit(),
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('添加主机'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+              );
+              final scanButton = TextButton.icon(
+                onPressed: busy ? null : scan,
+                icon: const Icon(Icons.qr_code_scanner, size: 18),
+                label: const Text('扫码添加'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+              );
+              final actions = Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 4,
+                children: [add, scanButton],
+              );
+              if (constraints.maxWidth < 104 * scale + 208 * scale) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [const Text('主机管理'), actions],
+                );
+              }
+              return Row(
+                children: [const Text('主机管理'), const Spacer(), actions],
+              );
+            },
+          ),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -218,10 +265,17 @@ class _HostManagementState extends State<_HostManagement> {
                               tooltip: '管理 ${host.label}',
                               enabled: !busy,
                               icon: Icon(Icons.more_horiz, size: iconSize),
-                              onSelected: (action) =>
-                                  action == 'edit' ? edit(host) : remove(host),
+                              onSelected: (action) => switch (action) {
+                                'edit' => edit(host),
+                                'scan' => scan(host),
+                                _ => remove(host),
+                              },
                               itemBuilder: (_) => const [
                                 PopupMenuItem(value: 'edit', child: Text('编辑')),
+                                PopupMenuItem(
+                                  value: 'scan',
+                                  child: Text('重新扫码'),
+                                ),
                                 PopupMenuItem(
                                   value: 'delete',
                                   child: Text('删除'),
@@ -253,7 +307,7 @@ class _HostManagementState extends State<_HostManagement> {
             ),
           ),
           actions: [
-            // 所有操作固定在同一底栏：退出靠左，关闭和添加靠右。
+            // 添加入口已移到标题右侧；底栏仅保留退出和关闭。
             // 超大字号放不下时按组换行，保留完整文字和点击区域，不让操作随列表滚走。
             SizedBox(
               width: double.infinity,
@@ -289,13 +343,6 @@ class _HostManagementState extends State<_HostManagement> {
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
                         child: const Text('关闭'),
-                      ),
-                      FilledButton(
-                        onPressed: busy ? null : () => edit(),
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                        ),
-                        child: const Text('添加主机'),
                       ),
                     ],
                   ),

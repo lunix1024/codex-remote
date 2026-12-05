@@ -52,6 +52,7 @@ const QUIT: usize = 108;
 const HOME: usize = 109;
 const SETTINGS: usize = 110;
 const BACK: usize = 112;
+const QR: usize = 113;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "CodexRemote";
 
@@ -435,6 +436,11 @@ impl Window {
 
     unsafe fn clear_links(&mut self) {
         self.addresses.clear();
+        // 服务停止即撤下二维码，避免用户继续扫描上一轮启动的访问口令。
+        self.visual.qr = None;
+        self.visual.qr_message = "服务就绪后显示连接二维码".into();
+        EnableWindow(GetDlgItem(self.hwnd, QR as i32), 0);
+        InvalidateRect(GetDlgItem(self.hwnd, QR as i32), null(), 0);
         self.visual.copied_until = None;
         SetWindowTextW(self.copy, wide("复制连接链接").as_ptr());
         SendMessageW(self.combo, CB_RESETCONTENT, 0, 0);
@@ -558,10 +564,24 @@ impl Window {
         visual::refresh(self);
     }
 
-    unsafe fn select_link(&self) {
+    unsafe fn select_link(&mut self) {
         let selected = SendMessageW(self.combo, CB_GETCURSEL, 0, 0);
         if let Some(address) = self.addresses.get(selected as usize) {
             SetWindowTextW(self.link, wide(address).as_ptr());
+            // 地址切换时先丢弃旧码，编码失败也不会误显示上一个地址的凭据。
+            self.visual.qr = None;
+            match codex_remote::connection_qr::ConnectionQr::new(address) {
+                Ok(qr) => {
+                    self.visual.qr = Some(qr);
+                    self.visual.qr_message.clear();
+                }
+                Err(message) => self.visual.qr_message = message.into(),
+            }
+            EnableWindow(
+                GetDlgItem(self.hwnd, QR as i32),
+                self.visual.qr.is_some() as i32,
+            );
+            InvalidateRect(GetDlgItem(self.hwnd, QR as i32), null(), 0);
         }
     }
 
@@ -667,6 +687,10 @@ impl Window {
             START if !self.form.busy() => self.begin(),
             STOP if !self.form.busy() => self.request_stop(),
             HIDE => self.hide(),
+            QR if self.visual.qr.is_some() && !self.stopping => {
+                self.visual.navigate(visual::Page::QrCode);
+                self.layout();
+            }
             COPY if !self.addresses.is_empty() && !self.stopping => {
                 // 由标准编辑框处理 Unicode 剪贴板所有权，完整复制选中地址，不经 shell。
                 SendMessageW(self.link, EM_SETSEL, 0, -1);
@@ -695,6 +719,12 @@ impl Window {
                 self.layout();
             }
             BACK => {
+                if self.visual.page == visual::Page::QrCode {
+                    self.visual.navigate(visual::Page::Connection);
+                    self.layout();
+                    SetFocus(GetDlgItem(self.hwnd, QR as i32));
+                    return;
+                }
                 if self.visual.page != visual::Page::Configuration {
                     return;
                 }
@@ -806,7 +836,7 @@ unsafe extern "system" fn window_proc(
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT {
                     x: (*pointer).px(800),
-                    y: (*pointer).px(660),
+                    y: (*pointer).px(700),
                 };
                 return 0;
             }
@@ -1306,6 +1336,14 @@ mod tests {
                 "应优先选择手机可用地址"
             );
             assert_eq!(SendMessageW(window.combo, CB_GETCOUNT, 0, 0), 2);
+            assert!(window.visual.qr.is_some(), "就绪后必须生成当前局域网地址的二维码");
+            SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
+            window.select_link();
+            assert!(window.visual.qr.is_none(), "选择本机地址时不能残留上一张二维码");
+            assert_eq!(IsWindowEnabled(GetDlgItem(window.hwnd, QR as i32)), 0);
+            SendMessageW(window.combo, CB_SETCURSEL, 1, 0);
+            window.select_link();
+            assert!(window.visual.qr.is_some());
             window.show();
             assert_ne!(IsWindowVisible(window.hwnd), 0);
             window.layout();
@@ -1330,6 +1368,7 @@ mod tests {
             window.request_stop();
             assert!(*receiver.borrow());
             assert!(window.addresses.is_empty(), "停止时必须清空旧口令链接");
+            assert!(window.visual.qr.is_none(), "停止时必须清除二维码");
             // 停止请求后迟到的 Ready 不能把已停止的窗口重新标为就绪。
             window
                 .sender
@@ -1369,6 +1408,11 @@ mod tests {
                 let result = std::panic::catch_unwind(|| {
                     let hwnd = hwnd as HWND;
                     screenshot(hwnd, &directory.join("host-gui-ready.png"));
+                    SendMessageW(hwnd, WM_COMMAND, QR, 0);
+                    assert_eq!(text(GetDlgItem(hwnd, BACK as i32)), "返回连接首页");
+                    screenshot(hwnd, &directory.join("host-gui-qr-expanded.png"));
+                    SendMessageW(hwnd, WM_COMMAND, BACK, 0);
+                    assert_ne!(IsWindowVisible(GetDlgItem(hwnd, LINKS as i32)), 0);
                     SendMessageW(hwnd, WM_COMMAND, SETTINGS, 0);
                     assert_ne!(IsWindowVisible(GetDlgItem(hwnd, AUTOSTART as i32)), 0);
                     assert_eq!(IsWindowVisible(GetDlgItem(hwnd, BACK as i32)), 0,"一级设置页不显示返回");
@@ -1427,7 +1471,7 @@ mod tests {
                         0,
                         0,
                         800 * dpi / 96,
-                        660 * dpi / 96,
+                        700 * dpi / 96,
                         SWP_NOMOVE | SWP_NOZORDER,
                     );
                     screenshot(hwnd, &directory.join("host-gui-compact.png"));

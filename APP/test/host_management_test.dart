@@ -38,9 +38,11 @@ void main() {
     WidgetTester tester,
     Workbench w, {
     double scale = 1,
+    Size size = const Size(390, 844),
+    Brightness brightness = Brightness.light,
     GlobalKey? boundary,
   }) async {
-    tester.view.physicalSize = const Size(390, 844);
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -49,7 +51,7 @@ void main() {
         key: boundary,
         child: MaterialApp(
           debugShowCheckedModeBanner: false,
-          theme: RemoteTheme.build(Brightness.light),
+          theme: RemoteTheme.build(brightness),
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context)
                 .copyWith(textScaler: TextScaler.linear(scale)),
@@ -183,10 +185,18 @@ void main() {
     }
 
     await capture('host-entry-large-text');
+    // 先记录普通字号下两个入口与标题同行的实际渲染，再继续检查大字号表单。
+    await mount(tester, w, boundary: boundary);
+    await tester.tap(find.byTooltip('主机管理'));
+    await tester.pumpAndSettle();
+    await capture('host-management-scan-actions');
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    await mount(tester, w, scale: 1.6, boundary: boundary);
     await tester.tap(find.byTooltip('主机管理'));
     await tester.pumpAndSettle();
     await capture('host-management-large-text');
-    await tester.tap(find.widgetWithText(FilledButton, '添加主机'));
+    await tester.tap(find.widgetWithText(TextButton, '添加主机'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('保存并连接'), findsOneWidget);
@@ -206,6 +216,32 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('主机管理顶部操作在小屏、横屏、深色和超大字号下均可点击', (tester) async {
+    final w = await create();
+    for (final layout in [
+      (size: const Size(375, 812), scale: 1.0, brightness: Brightness.light),
+      (size: const Size(375, 812), scale: 1.0, brightness: Brightness.dark),
+      (size: const Size(844, 390), scale: 1.0, brightness: Brightness.light),
+      (size: const Size(375, 812), scale: 2.4, brightness: Brightness.dark),
+    ]) {
+      await mount(
+        tester,
+        w,
+        size: layout.size,
+        scale: layout.scale,
+        brightness: layout.brightness,
+      );
+      await tester.tap(find.byTooltip('主机管理'));
+      await tester.pumpAndSettle();
+      expect(find.text('添加主机').hitTestable(), findsOneWidget);
+      expect(find.text('扫码添加').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('主机管理直接退出且保留主机列表，再次打开仍可选择原主机', (tester) async {
     final w = await create();
     for (final host in w.hosts) {
@@ -214,14 +250,21 @@ void main() {
     await mount(tester, w);
     await tester.tap(find.byTooltip('主机管理'));
     await tester.pumpAndSettle();
-    // 检查真实布局位置：退出和其余按钮处于同一行，并位于最左侧。
+    // 添加与扫码位于标题右侧，底栏仅保留退出和关闭，避免操作入口重复。
     final exitRect = tester.getRect(find.widgetWithText(TextButton, '退出登录'));
     final closeRect = tester.getRect(find.widgetWithText(TextButton, '关闭'));
-    final addRect = tester.getRect(find.widgetWithText(FilledButton, '添加主机'));
+    final addRect = tester.getRect(find.widgetWithText(TextButton, '添加主机'));
+    final scanRect = tester.getRect(find.widgetWithText(TextButton, '扫码添加'));
+    final titleRect = tester.getRect(find.text('主机管理'));
     expect(exitRect.center.dy, closeTo(closeRect.center.dy, 1));
-    expect(exitRect.center.dy, closeTo(addRect.center.dy, 1));
+    expect(addRect.center.dy, closeTo(titleRect.center.dy, 1));
+    expect(scanRect.center.dy, closeTo(titleRect.center.dy, 1));
+    expect(addRect.left, greaterThan(titleRect.right));
+    expect(scanRect.left, greaterThan(addRect.right));
+    expect(addRect.bottom, lessThan(exitRect.top));
+    expect(find.byIcon(Icons.add), findsWidgets);
+    expect(find.byIcon(Icons.qr_code_scanner), findsOneWidget);
     expect(exitRect.left, lessThan(closeRect.left));
-    expect(closeRect.left, lessThan(addRect.left));
     await tester.tap(find.text('退出登录'));
     await tester.pumpAndSettle();
     expect(w.ready, isFalse);

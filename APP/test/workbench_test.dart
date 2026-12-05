@@ -130,7 +130,7 @@ void main() {
           await request.response.close();
           return;
         }
-        result = {'connected': true};
+        result = {'connected': true, 'hostName': '测试电脑'};
       } else if (path == '/api/codex-info') {
         quotaReads++;
         if (quotaFails) {
@@ -682,6 +682,34 @@ void main() {
     expect(reopened.ready, isFalse);
     expect(reopened.hosts, isEmpty);
     expect(loginCount, 2);
+  });
+
+  test('扫码先读取已认证主机名，已有备注优先，状态验证失败不切断当前会话', () async {
+    await w.connectHost(
+      ConnectionCredentials(w.address, 'secret'),
+      useHostName: true,
+    );
+    expect(w.hostLabel, '测试电脑');
+    await w.connectHost(
+      ConnectionCredentials(w.address, 'secret', name: '自定义备注'),
+      useHostName: true,
+    );
+    expect(w.hostLabel, '自定义备注');
+    await w.select('thread-a');
+    w.setDraft('保留当前草稿');
+    final currentApi = w.api;
+    rejectNextStatus = true;
+    await expectLater(
+      w.connectHost(
+        ConnectionCredentials('http://localhost:${server.port}/', 'new-secret'),
+        useHostName: true,
+      ),
+      throwsA(isA<ApiException>()),
+    );
+    expect(w.api, same(currentApi));
+    expect(w.hostLabel, '自定义备注');
+    expect(w.draft, '保留当前草稿');
+    expect(w.hosts, hasLength(1));
   });
 
   test('多主机切换与重启保留列表，草稿按主机隔离', () async {

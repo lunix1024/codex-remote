@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
 import 'host_management.dart';
+import 'scan_connection.dart';
 import 'workbench.dart';
 import 'session_settings.dart';
 import 'conversation.dart';
@@ -375,6 +376,19 @@ class _LoginPageState extends State<LoginPage> {
                 ),
                 const SizedBox(height: 10),
                 const Text('连接你的主机，让工作继续。'),
+                const SizedBox(height: 24),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: widget.w.loginBusy || widget.w.hostBusy
+                        ? null
+                        : () => showScanConnection(context, widget.w),
+                    icon: const Icon(Icons.qr_code_scanner),
+                    label: const Text('扫码连接'),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                const Text('或手动输入／粘贴连接链接'),
                 const SizedBox(height: 36),
                 // 连接字段共用轻量材质，长文和键盘由外层滚动区处理。
                 GlassPanel(

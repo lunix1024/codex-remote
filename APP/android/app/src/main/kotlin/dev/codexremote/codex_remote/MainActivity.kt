@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import java.io.File
 import java.util.UUID
 import io.flutter.embedding.android.FlutterActivity
@@ -25,6 +26,22 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // 相机权限被永久拒绝时，扫码页可以直接打开本应用的系统权限设置。
+        // 这里只导航到设置页，实际授权仍由用户在 Android 系统界面决定。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.codexremote/connection")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "openAppSettings") {
+                    result.notImplemented()
+                } else {
+                    try {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")))
+                        result.success(null)
+                    } catch (error: Exception) {
+                        result.error("SETTINGS_UNAVAILABLE", "无法打开权限设置，请在系统设置中允许相机权限。", null)
+                    }
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.codexremote/attachments")
             .setMethodCallHandler { call, result ->
                 if (call.method == "pick") {
