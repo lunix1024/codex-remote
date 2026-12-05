@@ -1,5 +1,5 @@
 //! 主机窗口的视觉与交互层。保留原生控件的键盘和可访问名称，使用抗锯齿绘制统一外观。
-//! 首页只展示状态与连接动作；偏好和运行记录独立成页，不常驻口令、调试字段或重复说明。
+//! 连接与偏好设置是两个一级页面；仅编辑连接配置使用返回入口，状态和错误就地展示。
 
 use super::*;
 use std::result::Result::Ok;
@@ -29,7 +29,7 @@ pub(super) enum Page {
     #[default]
     Connection,
     Preferences,
-    Activity,
+    Configuration,
 }
 
 pub(super) struct VisualState {
@@ -65,6 +65,13 @@ impl Default for VisualState {
             last_status: String::new(),
             started: Instant::now(),
         }
+    }
+}
+
+impl VisualState {
+    /// 两个一级页直接切换；配置草稿独立保留，导航不触发配置重载或服务启停。
+    pub fn navigate(&mut self, page: Page) {
+        self.page = page;
     }
 }
 
@@ -193,7 +200,7 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     label(
         w,
         228,
-        "修改配置后，重新启动服务生效。",
+        "在应用内修改，保存并一键重启服务。",
         w.visual.small_font,
     );
     label(
@@ -202,21 +209,83 @@ pub(super) unsafe fn initialize(w: &mut Window) {
         &format!("Codex Remote  ·  {}", env!("CARGO_PKG_VERSION")),
         w.visual.small_font,
     );
-    label(w, 211, "运行记录", w.title_font);
-    label(w, 230, "本次运行的状态与错误", w.font);
     w.start = button(w, START, "启动服务");
     w.stop_button = button(w, STOP, "停止服务");
     button(w, HIDE, "收起到托盘");
     w.copy = button(w, COPY, "复制连接链接");
     button(w, HOME, "连接");
     button(w, SETTINGS, "偏好设置");
-    button(w, LOGS, "运行记录");
-    button(w, CONFIG, "打开配置文件");
+    button(w, BACK, "返回偏好设置");
+    button(w, CONFIG, "编辑连接配置");
     button(w, QUIT, "退出程序");
     w.autostart = button(w, AUTOSTART, "开机启动：已关闭");
+    // 配置使用真正的原生输入控件，保留选中、复制、粘贴和键盘导航能力。
+    // 口令默认遮挡，页面切换后自动恢复遮挡。
+    label(w, 239, "连接配置", w.title_font);
+    label(
+        w,
+        238,
+        "保存后自动重启连接服务，电脑上的任务继续运行。",
+        w.font,
+    );
+    for (id, title) in [
+        (240, "监听地址"),
+        (241, "端口"),
+        (242, "固定访问口令（可选）"),
+        (247, "网页访问"),
+        (249, "启动时打开网页"),
+    ] {
+        label(w, id, title, w.font);
+    }
+    for (id, title) in [
+        (245, "所有网卡：0.0.0.0；仅本机：127.0.0.1。"),
+        (246, "留空时，每次启动生成新口令；固定口令至少 12 个字符。"),
+        (248, "允许使用浏览器连接此主机"),
+        (250, "开启网页访问后可用"),
+        (form::MESSAGE as usize, ""),
+    ] {
+        label(w, id, title, w.visual.small_font);
+    }
+    for (id, style) in [
+        (form::HOST, 0),
+        (form::PORT, ES_NUMBER as u32),
+        (form::PASSWORD, ES_PASSWORD as u32),
+    ] {
+        let field = w.control("EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32 | style, id);
+        SendMessageW(
+            field,
+            EM_SETLIMITTEXT,
+            if id == form::PASSWORD { 512 } else { 256 },
+            0,
+        );
+        SetPropW(field, wide("remote-font").as_ptr(), w.font);
+    }
+    for (id, title) in [
+        (form::REVEAL, "显示"),
+        (form::WEB, "网页访问：已关闭"),
+        (form::OPEN, "启动时打开网页：已关闭"),
+        (form::SAVE, "保存并重启服务"),
+        (form::RELOAD, "重新加载"),
+    ] {
+        button(w, id, title);
+    }
+    form::conceal(w);
+    form::sync(w);
     match autostart_enabled() {
         Ok(enabled) => set_autorun(w, enabled),
-        Err(error) => w.add_log(&format!("无法读取开机启动状态：{error}")),
+        Err(_) => {
+            // 读取失败直接标在相关设置处，避免只在独立记录页留下用户看不到的提示。
+            SetWindowTextW(
+                GetDlgItem(w.hwnd, 222),
+                wide("无法读取开机启动状态，请重新打开程序后重试。").as_ptr(),
+            );
+            SetPropW(
+                GetDlgItem(w.hwnd, 222),
+                wide("remote-color").as_ptr(),
+                RED as usize as HANDLE,
+            );
+            EnableWindow(w.autostart, 0);
+        }
     }
     w.combo = w.control(
         "COMBOBOX",
@@ -235,12 +304,6 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     SetPropW(w.combo, wide("remote-font").as_ptr(), w.visual.mono_font);
     // 完整链接仅供复制，不在默认页面展示口令；隐藏编辑框仍负责 Unicode 剪贴板。
     w.link = w.control("EDIT", "", ES_READONLY as u32 | ES_AUTOHSCROLL as u32, 208);
-    w.log = w.control(
-        "EDIT",
-        "",
-        WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32,
-        212,
-    );
     EnableWindow(w.copy, 0);
     EnableWindow(w.combo, 0);
     SetTimer(w.hwnd, 1, 100, None);
@@ -273,7 +336,7 @@ unsafe fn label(w: &Window, id: usize, text: &str, font: HFONT) -> HWND {
 unsafe fn button(w: &Window, id: usize, text: &str) -> HWND {
     let handle = w.control("BUTTON", text, WS_TABSTOP | BS_OWNERDRAW as u32, id);
     SetWindowSubclass(handle, Some(control_proc), 1, 0);
-    let font = if matches!(id, COPY | START) {
+    let font = if matches!(id, COPY | START | form::SAVE) {
         w.visual.button_font
     } else {
         w.font
@@ -304,9 +367,13 @@ pub(super) unsafe fn layout(w: &Window) {
     };
     place(202, 88, 22, 260, 30);
     place(203, 89, 56, 260, 19);
-    place(HOME, width - 260, 29, 72, 38);
-    place(SETTINGS, width - 178, 29, 126, 38);
+    // 一级导航保持简短；只有连接配置属于二级页面，避免给一级页面附加多余返回路径。
+    place(HOME, width - 288, 29, 108, 38);
+    place(SETTINGS, width - 166, 29, 138, 38);
     let top = 112;
+    if w.visual.page == Page::Configuration {
+        place(BACK, 28, top, 166, 38);
+    }
     match w.visual.page {
         Page::Connection => {
             let body = height - 82;
@@ -332,12 +399,11 @@ pub(super) unsafe fn layout(w: &Window) {
 
             place(
                 if w.stop.is_some() { STOP } else { START },
-                width - 266,
+                width - 160,
                 height - 66,
-                108,
+                132,
                 36,
             );
-            place(LOGS, width - 146, height - 66, 118, 36);
             if w.visual.copied_until.is_some() {
                 ShowWindow(GetDlgItem(w.hwnd, 209), SW_HIDE);
                 place(210, 52, cy + ch - 32, cw - 48, 20);
@@ -359,22 +425,76 @@ pub(super) unsafe fn layout(w: &Window) {
             place(229, 28, height - 57, width - 240, 22);
             place(QUIT, width - 158, height - 66, 130, 36);
         }
-        Page::Activity => {
-            place(211, 28, top, width - 56, 32);
-            place(230, 28, top + 44, width - 56, 24);
-            place(212, 48, top + 106, width - 96, height - top - 158);
-            place(229, 28, height - 57, width - 56, 22);
+        Page::Configuration => {
+            place(239, 216, top, width - 244, 32);
+            place(238, 28, 154, width - 56, 24);
+            place(240, 52, 220, width - 328, 22);
+            place(241, width - 252, 220, 200, 22);
+            place(form::HOST, 64, 255, width - 352, 24);
+            place(form::PORT, width - 240, 255, 176, 24);
+            place(245, 52, 294, width - 104, 20);
+            place(242, 52, 330, width - 104, 22);
+            place(form::PASSWORD, 64, 363, width - 236, 24);
+            place(form::REVEAL, width - 148, 356, 96, 38);
+            place(246, 52, 402, width - 104, 20);
+            let middle = width / 2;
+            place(247, 52, 442, middle - 150, 22);
+            place(248, 52, 476, middle - 70, 20);
+            place(form::WEB, middle - 84, 440, 64, 34);
+            place(249, middle + 20, 442, middle - 160, 22);
+            place(250, middle + 20, 476, middle - 72, 20);
+            place(form::OPEN, width - 116, 440, 64, 34);
+            place(form::MESSAGE as usize, 28, height - 103, width - 56, 24);
+            place(form::RELOAD, 28, height - 66, 150, 40);
+            place(form::SAVE, width - 244, height - 66, 216, 40);
         }
     }
     // 标签通过属性提供选中态，绘制函数无需借用窗口状态，避免 Win32 重入时的别名引用。
     for (id, active) in [
         (HOME, w.visual.page == Page::Connection),
-        (SETTINGS, w.visual.page == Page::Preferences),
+        (
+            SETTINGS,
+            matches!(w.visual.page, Page::Preferences | Page::Configuration),
+        ),
     ] {
         SetPropW(
             GetDlgItem(w.hwnd, id as i32),
             wide("remote-selected").as_ptr(),
             active as usize as HANDLE,
+        );
+    }
+    // Win32 的 Tab 顺序按子窗口 Z 顺序计算，而不是按屏幕坐标计算。
+    // 按当前页面的视觉阅读顺序重新排列，隐藏或禁用的控件由系统自动跳过。
+    let mut tab_order = vec![HOME, SETTINGS];
+    tab_order.extend(match w.visual.page {
+        Page::Connection => vec![
+            LINKS,
+            COPY,
+            HIDE,
+            if w.stop.is_some() { STOP } else { START },
+        ],
+        Page::Preferences => vec![AUTOSTART, CONFIG, QUIT],
+        Page::Configuration => vec![
+            BACK,
+            form::HOST,
+            form::PORT,
+            form::PASSWORD,
+            form::REVEAL,
+            form::WEB,
+            form::OPEN,
+            form::RELOAD,
+            form::SAVE,
+        ],
+    });
+    for id in tab_order {
+        SetWindowPos(
+            GetDlgItem(w.hwnd, id as i32),
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
         );
     }
     // 切页和复制反馈重排后保留键盘焦点，避免用户每次都从第一个控件重新 Tab。
@@ -405,6 +525,18 @@ pub(super) unsafe fn set_autorun(w: &mut Window, enabled: bool) {
         .as_ptr(),
     );
     InvalidateRect(w.autostart, null(), 0);
+}
+
+/// 提交反馈固定在操作区上方，保持字段位置稳定；错误不用弹窗打断输入。
+pub(super) unsafe fn form_message(w: &Window, message: &str, error: bool) {
+    let control = GetDlgItem(w.hwnd, form::MESSAGE);
+    SetPropW(
+        control,
+        wide("remote-color").as_ptr(),
+        (if error { RED } else { MUTED }) as usize as HANDLE,
+    );
+    SetWindowTextW(control, wide(message).as_ptr());
+    InvalidateRect(control, null(), 0);
 }
 
 pub(super) unsafe fn refresh(w: &mut Window) {
@@ -467,12 +599,17 @@ pub(super) unsafe fn resize_resources(w: &mut Window) {
     let mut child = GetWindow(w.hwnd, GW_CHILD);
     while !child.is_null() {
         let font = match GetDlgCtrlID(child) {
-            202 | 219 | 211 => w.title_font,
+            202 | 219 | 211 | 239 => w.title_font,
             204 => w.heading_font,
             206 | 215 | 221 | 223 | 226 => w.visual.section_font,
-            203 | 209 | 213 | 214 | 217 | 218 | 225 | 228 | 229 | 231 => w.visual.small_font,
+            203 | 209 | 213 | 214 | 217 | 218 | 225 | 228 | 229 | 231 | 245 | 246 | 248 | 250
+            | 251 => w.visual.small_font,
             value if value == LINKS as i32 => w.visual.mono_font,
-            value if value == COPY as i32 || value == START as i32 => w.visual.button_font,
+            value
+                if value == COPY as i32 || value == START as i32 || value == form::SAVE as i32 =>
+            {
+                w.visual.button_font
+            }
             _ => w.font,
         };
         SendMessageW(child, WM_SETFONT, font as usize, 0);
@@ -580,15 +717,56 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
             canvas.line(52.0, 294.0, (width - 52) as f32, 294.0, BORDER, 1.0);
             canvas.panel(28.0, 404.0, (width - 56) as f32, 128.0, 20.0);
         }
-        Page::Activity => canvas.rounded(
-            28.0,
-            196.0,
-            (width - 56) as f32,
-            (height - 282) as f32,
-            18.0,
-            FIELD,
-            Some(BORDER),
-        ),
+        Page::Configuration => {
+            canvas.panel(
+                28.0,
+                196.0,
+                (width - 56) as f32,
+                (height - 312).max(308) as f32,
+                20.0,
+            );
+            // 圆角输入框由背景绘制，内部保持无边框 EDIT；焦点和错误边框遵循同一套颜色。
+            for (id, field, x, y, fw) in [
+                (
+                    form::HOST,
+                    super::super::host_settings::Field::Host,
+                    52,
+                    248,
+                    width - 328,
+                ),
+                (
+                    form::PORT,
+                    super::super::host_settings::Field::Port,
+                    width - 252,
+                    248,
+                    200,
+                ),
+                (
+                    form::PASSWORD,
+                    super::super::host_settings::Field::Password,
+                    52,
+                    356,
+                    width - 212,
+                ),
+            ] {
+                let color = if w.form.error == Some(field) {
+                    RED
+                } else if GetFocus() == GetDlgItem(w.hwnd, id as i32) {
+                    ACCENT
+                } else {
+                    BORDER
+                };
+                canvas.rounded(
+                    x as f32,
+                    y as f32,
+                    fw as f32,
+                    38.0,
+                    10.0,
+                    FIELD,
+                    Some(color),
+                );
+            }
+        }
     }
     drop(canvas);
     BitBlt(target, 0, 0, rect.right, rect.bottom, dc, 0, 0, SRCCOPY);
@@ -858,6 +1036,47 @@ unsafe fn connection_art(c: &Canvas, x: f32, y: f32, ready: bool, time: f32) {
 }
 
 /// 绘制请求只读取原生控件数据，不借用 Window，允许系统在绘制和通知期间重入。
+/// 图标映射统一集中，按钮的文字仍是原生可访问名称；状态变化时同步切换相应图标。
+pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon> {
+    use icons::Icon;
+    Some(match id {
+        HOME => Icon::Connection,
+        SETTINGS => Icon::Settings,
+        START => Icon::Start,
+        STOP => Icon::Stop,
+        COPY => {
+            if text(handle).starts_with("已复制") {
+                Icon::Check
+            } else {
+                Icon::Copy
+            }
+        }
+        HIDE => Icon::Tray,
+        CONFIG => Icon::Config,
+        QUIT => Icon::Quit,
+        BACK => Icon::Back,
+        AUTOSTART => Icon::Power,
+        form::WEB => Icon::Globe,
+        form::OPEN => Icon::ExternalLink,
+        form::REVEAL => {
+            if text(handle) == "隐藏" {
+                Icon::EyeOff
+            } else {
+                Icon::Eye
+            }
+        }
+        form::RELOAD => Icon::Reload,
+        form::SAVE => {
+            if text(handle) == "保存并重启服务" {
+                Icon::Restart
+            } else {
+                Icon::Loading
+            }
+        }
+        _ => return None,
+    })
+}
+
 pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
     let id = item.CtlID as usize;
     let mut rect = item.rcItem;
@@ -947,6 +1166,88 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
     if item.CtlType != ODT_BUTTON {
         return false;
     }
+    // 悬停会连续重绘。先在内存里完成背景、圆角、图标和文字，再一次性提交，
+    // 避免屏幕看到“背景刚擦掉、文字还没画完”的中间帧，表现为按钮抖动或闪字。
+    if let Some(frame) = ControlFrame::new(item.hDC, item.rcItem.right, item.rcItem.bottom) {
+        let mut buffered = *item;
+        buffered.hDC = frame.dc;
+        draw_button(&buffered);
+        frame.present();
+    } else {
+        // 极端资源不足时仍保留可操作的按钮；缓冲资源始终通过 Drop 成对释放。
+        draw_button(item);
+    }
+    true
+}
+
+/// 每帧独立持有位图和内存 DC，按钮切页、缩放或提前返回时均不会泄漏 GDI 对象。
+struct ControlFrame {
+    target: HDC,
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+impl ControlFrame {
+    unsafe fn new(target: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(target);
+        if dc.is_null() {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(target, width, height);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let previous = SelectObject(dc, bitmap);
+        if previous.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Self {
+            target,
+            dc,
+            bitmap,
+            previous,
+            width,
+            height,
+        })
+    }
+    unsafe fn present(&self) {
+        BitBlt(
+            self.target,
+            0,
+            0,
+            self.width,
+            self.height,
+            self.dc,
+            0,
+            0,
+            SRCCOPY,
+        );
+    }
+}
+impl Drop for ControlFrame {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// 仅负责完成整帧内容；实际目标是内存 DC，不在这里向可见窗口逐步输出。
+unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
+    let id = item.CtlID as usize;
+    let mut rect = item.rcItem;
+    let dc = item.hDC;
+    let dpi = GetDpiForWindow(item.hwndItem).max(96) as f32 / 96.0;
     let surface = if matches!(id, COPY | HIDE | AUTOSTART | CONFIG) {
         CARD
     } else {
@@ -963,7 +1264,7 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
     let hover = GetPropW(item.hwndItem, wide("remote-hover").as_ptr()) as usize as f32 / 100.0;
     let selected = !GetPropW(item.hwndItem, wide("remote-selected").as_ptr()).is_null();
     let mut text_color = TEXT;
-    if id == AUTOSTART {
+    if matches!(id, AUTOSTART | form::WEB | form::OPEN) {
         if item.itemState & ODS_FOCUS != 0 {
             c.rounded(
                 0.5,
@@ -982,7 +1283,13 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
             width - 4.0,
             height - 6.0,
             (height - 6.0) / 2.0,
-            if checked { 0x4F68B0 } else { 0xCFD8E8 },
+            if disabled {
+                0xDCE2ED
+            } else if checked {
+                0x4F68B0
+            } else {
+                0xCFD8E8
+            },
             None,
         );
         let diameter = height - 14.0;
@@ -995,9 +1302,26 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
             argb(if checked { 0xFFFFFF } else { 0xFFFFFF }),
             None,
         );
-        return true;
+        if let Some(icon) = button_icon(id, item.hwndItem) {
+            icons::draw(
+                c.graphics,
+                dpi,
+                icon,
+                left + (diameter - 12.0) / 2.0,
+                7.0 + (diameter - 12.0) / 2.0,
+                12.0,
+                if disabled {
+                    0xA4AEBF
+                } else if checked {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+            );
+        }
+        return;
     }
-    let primary = matches!(id, COPY | START);
+    let primary = matches!(id, COPY | START | form::SAVE);
     if primary && !disabled {
         c.gradient(
             0.5,
@@ -1074,41 +1398,35 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
         dc,
         GetPropW(item.hwndItem, wide("remote-font").as_ptr()) as HFONT,
     );
-    if id == COPY {
-        // 线性图标与文字作为一个整体居中，使用绘制路径，避免字体图标在不同机器替换。
+    if let Some(symbol) = button_icon(id, item.hwndItem) {
+        // 图标与实际文字宽度作为一组居中，统一 18px 图标和 8px 间距。
+        // 每档 DPI 都从 Lucide 路径重新描边，避免位图拉伸或字体图标替换导致的模糊。
         let caption = wide(text(item.hwndItem));
         let mut size: SIZE = std::mem::zeroed();
         GetTextExtentPoint32W(dc, caption.as_ptr(), (caption.len() - 1) as i32, &mut size);
-        let x = (width - (size.cx as f32 / dpi + 28.0)) / 2.0;
-        let cy = height / 2.0;
-        let icon = Canvas::new(dc, dpi);
-        if text(item.hwndItem).starts_with("已复制") {
-            icon.line(x, cy, x + 5.0, cy + 5.0, text_color, 1.8);
-            icon.line(x + 5.0, cy + 5.0, x + 15.0, cy - 6.0, text_color, 1.8);
-        } else {
-            for (x1, y1, x2, y2) in [
-                (x + 5.0, cy - 7.0, x + 16.0, cy - 7.0),
-                (x + 16.0, cy - 7.0, x + 16.0, cy + 5.0),
-                (x + 16.0, cy + 5.0, x + 5.0, cy + 5.0),
-                (x + 5.0, cy + 5.0, x + 5.0, cy - 7.0),
-                (x + 1.0, cy - 3.0, x + 1.0, cy + 9.0),
-                (x + 1.0, cy + 9.0, x + 12.0, cy + 9.0),
-            ] {
-                icon.line(x1, y1, x2, y2, text_color, 1.5);
-            }
-        }
-        drop(icon);
-        rect.left += (28.0 * dpi) as i32;
+        let x = ((width - (size.cx as f32 / dpi + 26.0)) / 2.0).max(12.0);
+        let canvas = Canvas::new(dc, dpi);
+        icons::draw(
+            canvas.graphics,
+            dpi,
+            symbol,
+            x,
+            (height - 18.0) / 2.0,
+            18.0,
+            text_color,
+        );
+        drop(canvas);
+        rect.left = ((x + 26.0) * dpi).round() as i32;
+        rect.right -= (12.0 * dpi).round() as i32;
     }
     DrawTextW(
         dc,
         wide(text(item.hwndItem)).as_ptr(),
         -1,
         &mut rect,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
     SelectObject(dc, previous);
-    true
 }
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -1152,6 +1470,9 @@ unsafe extern "system" fn control_proc(
         }
     }
     match message {
+        // 自绘按钮的整帧已经包含完整底色；阻止系统在提交前再擦一次背景。
+        // 否则即便内容有双缓冲，原生 WM_ERASEBKGND 仍会先露出一帧底色。
+        WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
             if GetPropW(hwnd, wide("remote-target").as_ptr()) as usize != 100 {
                 SetPropW(hwnd, wide("remote-target").as_ptr(), 100usize as HANDLE);
@@ -1172,6 +1493,12 @@ unsafe extern "system" fn control_proc(
         WM_TIMER if wparam == 9 => {
             let target = GetPropW(hwnd, wide("remote-target").as_ptr()) as usize;
             let current = GetPropW(hwnd, wide("remote-hover").as_ptr()) as usize;
+            // KillTimer 不会撤回已经到达的 WM_TIMER；完成后迟到的消息只能保持终态。
+            // 原先把“等于目标”归入减小分支，会出现 100→86→100 的往返，造成颜色跳动。
+            if current == target {
+                KillTimer(hwnd, 9);
+                return 0;
+            }
             let next = if GetPropW(hwnd, wide("remote-motion").as_ptr()).is_null() {
                 target
             } else if target > current {
@@ -1213,6 +1540,18 @@ unsafe extern "system" fn control_proc(
 unsafe fn paint_selector(hwnd: HWND, dc: HDC) {
     let mut rect: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rect);
+    // 地址框与按钮共享整帧缓冲，鼠标在两者之间经过时不会出现不同的闪烁表现。
+    if let Some(frame) = ControlFrame::new(dc, rect.right, rect.bottom) {
+        draw_selector(hwnd, frame.dc);
+        frame.present();
+    } else {
+        draw_selector(hwnd, dc);
+    }
+}
+
+unsafe fn draw_selector(hwnd: HWND, dc: HDC) {
+    let mut rect: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rect);
     if !copy_background(hwnd, dc, &rect) {
         fill(dc, &rect, CARD);
     }
@@ -1236,6 +1575,19 @@ unsafe fn paint_selector(hwnd: HWND, dc: HDC) {
         } else {
             BORDER
         }),
+    );
+    icons::draw(
+        canvas.graphics,
+        dpi,
+        icons::Icon::Network,
+        14.0,
+        (height - 18.0) / 2.0,
+        18.0,
+        if IsWindowEnabled(hwnd) != 0 {
+            ACCENT
+        } else {
+            MUTED
+        },
     );
     let center = height / 2.0;
     canvas.line(
@@ -1273,7 +1625,7 @@ unsafe fn paint_selector(hwnd: HWND, dc: HDC) {
     if label.is_empty() {
         label = "等待连接就绪".into();
     }
-    rect.left += (14.0 * dpi) as i32;
+    rect.left += (42.0 * dpi) as i32;
     rect.right -= (44.0 * dpi) as i32;
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(

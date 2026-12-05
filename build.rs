@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 嵌入系统控件主题和 DPI 声明，发布的单文件 EXE 不依赖旁置 manifest。
     println!("cargo:rerun-if-changed=assets/host.manifest");
     println!("cargo:rerun-if-changed=assets/brand/windows.ico");
+    println!("cargo:rerun-if-changed=assets/host-icons.LICENSE.txt");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
@@ -54,9 +55,15 @@ fn compile_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
         .to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
+    // 将原始 Lucide / Feather 授权一并嵌入 EXE，单独分发可执行文件时也保留完整声明。
+    let notice_path = root
+        .join("assets/host-icons.LICENSE.txt")
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     std::fs::write(
         &source,
-        format!("#pragma code_page(65001)\nLANGUAGE 0, 0\n1 ICON \"{icon_path}\"\n"),
+        format!("#pragma code_page(65001)\nLANGUAGE 0, 0\n1 ICON \"{icon_path}\"\n2 RCDATA \"{notice_path}\"\n"),
     )?;
     let compiler = windows_resource_compiler();
     let status = Command::new(&compiler)

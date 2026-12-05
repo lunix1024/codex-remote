@@ -1,6 +1,8 @@
 // 发布和开发产物双击都不创建命令框；内部适配器仍使用父进程传入的协议管道。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod host_settings;
 #[cfg(windows)]
 mod host_window;
 
@@ -88,7 +90,7 @@ where
 }
 
 /// 环境变量先快照，再与配置和参数合并；测试可传入独立值，不修改进程全局环境。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EnvironmentConfig {
     host: Option<String>,
     port: Option<String>,
