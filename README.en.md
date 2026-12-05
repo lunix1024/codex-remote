@@ -129,6 +129,8 @@ Press `Ctrl+C` in the host service terminal to stop the service; the desktop and
 
 Confirming a Codex App restart closes existing windows and interrupts running tasks. The program first attempts a normal shutdown. If the desktop has not exited after 8 seconds, it terminates desktop processes whose installation paths have been verified, reopens the APP, and checks the shared connection. It retries only once. Non-interactive startup, `--check`, and the internal attach entry point never restart the desktop automatically.
 
+If Codex fails during startup after an update with “本次桌面已有启动记录”, use the fixed EXE. When switching, exit the old host service and Codex once before running the new EXE to clear the routing override inherited by the old processes. The fix preserves Codex's native cloud routing so its durable backend no longer competes with the local shared connection for the adapter lock. This issue does not require signing in to Codex again. See the [startup compatibility fix record](docs/Codex更新后启动失败修复.md) for the cause and validation scope.
+
 ## Configuration
 
 ### Startup configuration file
@@ -263,7 +265,9 @@ copy /Y target\release\codex-remote.exe codex-remote.exe
 
 Then double-click `codex-remote.exe` in the project root. Build tools are not needed on the phone or other devices accessing the service.
 
-To update an existing deployment, stop the host service using that EXE before replacing it. After changing the web client, build the web assets first, then rebuild the Rust program to embed the new pages in the EXE.
+To update an existing deployment, press `Ctrl+C` in the host window and close the finished window, replace `codex-remote.exe`, then launch the new EXE. Matching adapter compatibility fingerprints reuse the connection immediately. An older adapter offers an optional Codex restart: enter `y` to update, or press Enter or enter `n` to keep using the existing adapter and backend. Restarting interrupts active tasks; declining preserves them. The phone must log in to the host service again.
+
+The desktop adapter runs from a separate copy in `.runtime/desktop-adapters/`, addressed by the executable's contents, so it no longer locks the main EXE. Identical builds reuse the cache; updates preserve copies still in use. Compatibility fingerprints cover adapter sources, shared foundations, and dependencies; UI, host API, or release-version changes alone do not trigger an update prompt. Legacy records without a fingerprint also offer an optional update. Non-interactive startup keeps using a healthy existing connection. Keep `.runtime/` while the desktop is running. Adapter changes take effect after the confirmed restart or the next normal Codex restart. Switching from early versions that still lock the main EXE requires exiting the old host service and Codex once. After changing the web client, build the web assets first, then rebuild the Rust program to embed the new pages in the EXE.
 
 | Directory | Contents |
 | --- | --- |

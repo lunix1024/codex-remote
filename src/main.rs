@@ -325,19 +325,41 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
 
 /// 双击 EXE 和交互终端共用友好的确认提示，默认保留现有桌面。
 /// 自动化或重定向输入不展示会阻塞的确认，也不能把管道中的任意内容当成重启授权。
-fn confirm_desktop_restart(reason: &str) -> bool {
+fn confirm_desktop_restart(prompt: desktop::RestartPrompt<'_>) -> bool {
+    let (reason, optional) = match prompt {
+        desktop::RestartPrompt::Required(reason) => (reason, false),
+        desktop::RestartPrompt::AdapterUpdate(reason) => (reason, true),
+    };
     if !io::stdin().is_terminal() {
         eprintln!("\n  💡 {reason}");
-        eprintln!("\n  💡 需要你确认后才能重启 Codex App，请在终端中打开程序再试一次。");
+        if optional {
+            eprintln!(
+                "\n  💡 本次继续使用原桥接。需要更新时，请在交互终端启动并确认重启 Codex App。"
+            );
+        } else {
+            eprintln!("\n  💡 需要你确认后才能重启 Codex App，请在终端中打开程序再试一次。");
+        }
         return false;
     }
-    println!("\n  🔄 Codex App 需要重新连接。\n");
+    if optional {
+        println!("\n  🔄 检测到可更新的桌面桥接。\n");
+    } else {
+        println!("\n  🔄 Codex App 需要重新连接。\n");
+    }
     println!("     {reason}");
-    println!("     是否帮你重启桌面，并继续连接工作台？\n");
+    if optional {
+        println!("     是否帮你重启 Codex App，启用当前桥接并继续连接？\n");
+    } else {
+        println!("     是否帮你重启桌面，并继续连接工作台？\n");
+    }
     println!("  💡 重启会关闭现有窗口，并中断正在执行的任务。");
     println!("     请先确认任务已完成或可以停止。");
     println!("     如果桌面没有响应，会结束对应的桌面进程后重新打开。\n");
-    print!("     输入 y 确认重启，直接回车保留当前桌面 [y/N]：");
+    if optional {
+        print!("     输入 y 重启并更新桥接，直接回车继续使用原桥接 [y/N]：");
+    } else {
+        print!("     输入 y 确认重启，直接回车保留当前桌面 [y/N]：");
+    }
     if io::stdout().flush().is_err() {
         return false;
     }

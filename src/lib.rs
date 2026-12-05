@@ -1,4 +1,7 @@
 pub mod adapter;
+#[cfg(test)]
+mod adapter_build;
+mod adapter_snapshot;
 pub mod attachments;
 pub mod auth;
 pub mod bridge;

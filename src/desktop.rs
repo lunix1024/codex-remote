@@ -15,6 +15,13 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 /// 仅对可以通过重建桌面共享连接恢复的状态提供重启确认；安装和文件权限错误直接报告。
 const DESKTOP_RESTART_REQUIRED: &str = "DESKTOP_RESTART_REQUIRED";
 
+/// 区分断线恢复与可选的桥接升级：前者拒绝后结束启动，后者拒绝后继续复用健康连接。
+/// 确认界面据此给出准确文案；两种情况都必须得到明确同意，才能关闭 Codex。
+pub enum RestartPrompt<'a> {
+    Required(&'a str),
+    AdapterUpdate(&'a str),
+}
+
 #[derive(Clone)]
 pub struct AttachedConnection {
     pub url: String,
@@ -40,6 +47,9 @@ struct ConnectionRecord {
     pid: u32,
     engine_pid: u32,
     kind: String,
+    /// 旧版记录没有构建指纹，仍允许附加，并在交互启动时提示可重启以启用当前桥接。
+    #[serde(default)]
+    adapter_fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -448,11 +458,16 @@ fn assert_desktop_stopped(installation: &DesktopInstallation) -> Result<()> {
 
 /// 正式入口与隔离 GUI 验收共用同一份命令构造。验收只在返回的 Command 上追加
 /// 独立 Electron/CODEX_HOME 目录，不复制参数清理和桌面工具环境的核心实现。
-pub fn desktop_command(
+/// 桌面只持有独立桥接副本的路径，主机服务退出后即可替换用户下载的主 EXE。
+pub async fn desktop_command(
     installation: &DesktopInstallation,
     exe: &Path,
     directory: &Path,
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
+    let runtime = directory
+        .parent()
+        .ok_or_else(|| AppError::internal("桌面会话目录缺少运行目录。"))?;
+    let adapter = crate::adapter_snapshot::prepare(exe, runtime).await?;
     let mut command = tokio::process::Command::new(&installation.executable);
     command
         .current_dir(installation.executable.parent().unwrap())
@@ -462,11 +477,11 @@ pub fn desktop_command(
     // 仅修改本次子进程环境。移除旧路线和旧包装器变量，保留桌面工具需要的其余环境。
     let replaced = [
         "CODEX_APP_SERVER_WS_URL",
+        "CODEX_APP_SERVER_FORCE_CLI",
         "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
         "CODEX_APP_RUNTIME_CLI_PATH",
         "CODEX_REMOTE_ATTACH_FILE",
         "CODEX_CLI_PATH",
-        "CODEX_APP_SERVER_FORCE_CLI",
         "CODEX_REMOTE_NODE_BINARY",
         "CODEX_REMOTE_DESKTOP_ADAPTER",
         "CODEX_REMOTE_DESKTOP_BINARY",
@@ -482,8 +497,11 @@ pub fn desktop_command(
         }
     }
     command
-        .env("CODEX_CLI_PATH", exe)
-        .env("CODEX_APP_SERVER_FORCE_CLI", "1")
+        .env("CODEX_CLI_PATH", adapter)
+        // CLI 路径只替换桌面的本地后端入口；不能强制所有 host 使用 CLI。
+        // 新版 durable 默认连接云端，FORCE_CLI=1 会把它也改成同目录的适配器，
+        // 与 local 争抢启动锁并使 Codex 自身初始化失败。显式移除还可覆盖旧桌面继承的值。
+        .env_remove("CODEX_APP_SERVER_FORCE_CLI")
         .env("CODEX_REMOTE_INTERNAL_MODE", "adapter")
         .env("CODEX_REMOTE_DESKTOP_BINARY", &installation.binary)
         .env("CODEX_REMOTE_DESKTOP_RUNTIME", directory);
@@ -492,7 +510,7 @@ pub fn desktop_command(
         windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
             | windows_sys::Win32::System::Threading::DETACHED_PROCESS,
     );
-    command
+    Ok(command)
 }
 
 /// 内部适配器和桌面保留独立进程组；用户关闭网页终端不会结束桌面及其后端。
@@ -507,29 +525,53 @@ pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
     start_desktop(&runtime, exe, &installation).await
 }
 
-/// 正常连接优先复用；只有连接类错误才询问，拒绝或关闭输入都不会触碰桌面。
-/// 重试最多一次，防止安装或协议不兼容时反复弹出确认、重复关闭用户的桌面。
+/// 正常连接先校验构建；仅旧版或无法确认构建的健康桥接提供可选升级。
+/// 拒绝升级继续连接，断线恢复仍按原逻辑处理；整个启动最多确认并重启一次。
 pub async fn prepare_with_confirmation(
     runtime: &Path,
     exe: &Path,
-    confirm: impl FnOnce(&str) -> bool,
+    confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
 ) -> Result<AttachedConnection> {
-    recover_connection(prepare(runtime, exe).await, confirm, || {
-        restart(runtime, exe)
-    })
-    .await
+    match prepare(runtime, exe).await {
+        Ok(connection) => {
+            let record = read_record(&connection.record_path).await?;
+            let reason = match record.adapter_fingerprint {
+                Some(fingerprint) if fingerprint == crate::adapter_snapshot::fingerprint() => None,
+                Some(_) => Some("检测到旧版桥接仍在运行。重启 Codex App 后，可以启用当前程序附带的新版桥接。"),
+                None => Some("当前桥接没有构建信息，暂时无法确认是否为新版。可以重启 Codex App，切换到当前程序附带的桥接。"),
+            };
+            refresh_adapter(connection, reason, confirm, || restart(runtime, exe)).await
+        }
+        attempt => recover_connection(attempt, confirm, || restart(runtime, exe)).await,
+    }
+}
+
+/// 桥接升级是可选操作：默认保留当前任务和健康连接，不把“暂不更新”当成启动失败。
+/// 确认后只调用一次现有重启流程，不递归检查，也不自动重放任何任务或审批。
+async fn refresh_adapter<T, F: std::future::Future<Output = Result<T>>>(
+    connection: T,
+    reason: Option<&str>,
+    confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
+    restart: impl FnOnce() -> F,
+) -> Result<T> {
+    if let Some(reason) = reason {
+        if confirm(RestartPrompt::AdapterUpdate(reason)) {
+            return restart().await;
+        }
+    }
+    Ok(connection)
 }
 
 /// 将确认与实际操作隔开，便于用内存替身验证拒绝确认和失败重试不会产生进程副作用。
 async fn recover_connection<T, F: std::future::Future<Output = Result<T>>>(
     attempt: Result<T>,
-    confirm: impl FnOnce(&str) -> bool,
+    confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
     restart: impl FnOnce() -> F,
 ) -> Result<T> {
     match attempt {
         Ok(connection) => Ok(connection),
         Err(error) if error.code == DESKTOP_RESTART_REQUIRED => {
-            if !confirm(&error.message) {
+            if !confirm(RestartPrompt::Required(&error.message)) {
                 return Err(
                     AppError::new(409, "已为你保留当前桌面。准备好后，再启动工作台就好。")
                         .with_code("DESKTOP_RESTART_CANCELLED"),
@@ -577,6 +619,7 @@ async fn start_desktop(
         return Err(error);
     }
     let mut desktop = desktop_command(installation, exe, &directory)
+        .await?
         .spawn()
         .map_err(|_| AppError::internal("无法启动 Codex App，请检查安装权限。"))?;
     let record_path = directory.join("connection.json");
@@ -613,6 +656,44 @@ async fn start_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_startup_preserves_native_durable_routing() {
+        // 新版桌面同时管理 local 与 durable。FORCE_CLI 会让云端 durable 也启动
+        // 本地适配器，两份 app-server 争用同一 adapter.lock，进而使桌面初始化失败。
+        // 回归从真实桌面命令构造处检查：移除继承的强制路由，但保留 local 的入口。
+        let installation = DesktopInstallation {
+            executable: PathBuf::from(r"C:\App\Codex.exe"),
+            binary: PathBuf::from(r"C:\App\resources\codex.exe"),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("codex-remote.exe");
+        tokio::fs::write(&exe, b"MZ fake host only").await.unwrap();
+        let runtime = root.path().join("desktop-session-0123456789abcdefabcd");
+        let command = desktop_command(&installation, &exe, &runtime)
+            .await
+            .unwrap();
+        let environment: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("CODEX_APP_SERVER_FORCE_CLI")),
+            Some(&None),
+            "不能把 durable 云端连接强制改为第二个本地适配器"
+        );
+        let adapter = environment
+            .get(std::ffi::OsStr::new("CODEX_CLI_PATH"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(adapter, exe.as_os_str(), "桌面不能继续占用主 EXE");
+        assert_eq!(
+            tokio::fs::read(adapter).await.unwrap(),
+            tokio::fs::read(&exe).await.unwrap()
+        );
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("CODEX_REMOTE_DESKTOP_RUNTIME")),
+            Some(&Some(runtime.as_os_str()))
+        );
+    }
+
     #[tokio::test]
     async fn healthy_connection_and_install_errors_never_request_a_restart() {
         let result = recover_connection(
@@ -637,11 +718,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_adapter_never_prompts_or_restarts() {
+        let result = refresh_adapter(
+            7,
+            None,
+            |_| panic!("相同构建不能提示升级"),
+            || async { panic!("相同构建不能重启桌面") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 7);
+    }
+
+    #[tokio::test]
+    async fn declining_adapter_update_keeps_the_healthy_connection() {
+        let result = refresh_adapter(
+            7,
+            Some("旧桥接可更新"),
+            |prompt| {
+                assert!(matches!(
+                    prompt,
+                    RestartPrompt::AdapterUpdate("旧桥接可更新")
+                ));
+                false
+            },
+            || async { panic!("暂不更新时不能关闭桌面或中断任务") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 7);
+    }
+
+    #[tokio::test]
+    async fn confirming_adapter_update_restarts_once_without_a_second_prompt() {
+        use std::cell::Cell;
+        // 同时覆盖成功与失败；失败也直接返回，不能再次确认或反复重启桌面。
+        for successful in [true, false] {
+            let prompts = Cell::new(0);
+            let restarts = Cell::new(0);
+            let result = refresh_adapter(
+                7,
+                Some("旧桥接可更新"),
+                |_| {
+                    prompts.set(prompts.get() + 1);
+                    true
+                },
+                || async {
+                    restarts.set(restarts.get() + 1);
+                    if successful {
+                        Ok(42)
+                    } else {
+                        Err(AppError::internal("升级重启失败").with_code(DESKTOP_RESTART_REQUIRED))
+                    }
+                },
+            )
+            .await;
+            assert_eq!((prompts.get(), restarts.get()), (1, 1));
+            if successful {
+                assert_eq!(result.unwrap(), 42);
+            } else {
+                assert_eq!(result.unwrap_err().message, "升级重启失败");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn declining_confirmation_preserves_desktop_without_starting_recovery() {
         let result = recover_connection::<(), _>(
             Err(AppError::new(409, "桌面需要连接").with_code(DESKTOP_RESTART_REQUIRED)),
             |reason| {
-                assert_eq!(reason, "桌面需要连接");
+                assert!(matches!(reason, RestartPrompt::Required("桌面需要连接")));
                 false
             },
             || async {
@@ -737,6 +883,7 @@ mod tests {
             pid: 1,
             engine_pid: 2,
             kind: "desktop-shared".into(),
+            adapter_fingerprint: None,
         };
         assert!(validate_record(&record).is_ok());
         for url in [

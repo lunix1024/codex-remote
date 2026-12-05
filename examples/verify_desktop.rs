@@ -23,7 +23,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !exe.is_file() {
         return Err("请先运行 cargo build，生成 Rust 主程序".into());
     }
-    let mut command = desktop::desktop_command(&installation, &exe, temporary.path());
+    let mut command = desktop::desktop_command(&installation, &exe, temporary.path()).await?;
+    // 本地共享入口应继续生效，但不能强制 durable 等其他 host 也走本地 CLI。
+    // 同时检查正式命令的环境清理结果，防止空账号的隔离桌面未启用 durable 时漏掉回归。
+    let native_routing = command
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "CODEX_APP_SERVER_FORCE_CLI" && value.is_none());
+    if !native_routing {
+        return Err("桌面启动命令仍在强制覆盖原生后端路由".into());
+    }
+    let independent_adapter = command.as_std().get_envs().any(|(key, value)| {
+        key == "CODEX_CLI_PATH" && value.is_some_and(|path| path != exe.as_os_str())
+    });
+    if !independent_adapter {
+        return Err("桌面仍在直接使用主 EXE，更新时会继续占用它".into());
+    }
     // 同时覆盖 Chromium 最早期参数和 Electron JS 初始化的 userData，防止已有桌面
     // 的单实例机制接收本次启动。两个测试目录均为空，不复制任何登录凭据或会话库。
     command
@@ -38,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gui = command.spawn()?;
     let gui_pid = gui.id().ok_or("无法读取本次测试桌面的 PID")?;
     let mut record = None;
-    let mut evidence = json!({"implementation":"rust","checkedAtUnixMs":storage::now_ms(),"isolatedDesktop":true,"modelRequests":0,"createdThreads":0,"existingDesktopStopped":false});
+    let mut evidence = json!({"implementation":"rust","checkedAtUnixMs":storage::now_ms(),"isolatedDesktop":true,"modelRequests":0,"createdThreads":0,"existingDesktopStopped":false,"nativeDurableRoutingPreserved":native_routing,"independentAdapterExecutable":independent_adapter});
     let verification: Result<(), Box<dyn std::error::Error>> = async {
         let record_path = temporary.path().join("connection.json");
         let started = tokio::time::Instant::now();
@@ -59,6 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if raw["implementation"] != "rust" {
             return Err("隔离桌面未使用 Rust 适配器".into());
         }
+        if raw["adapterFingerprint"] != env!("CODEX_REMOTE_ADAPTER_FINGERPRINT") {
+            return Err("隔离桌面桥接与当前程序的兼容指纹不一致".into());
+        }
+        evidence["adapterBuildMatches"] = json!(true);
         let rpc = Rpc::new(attached.url.clone(), attached.token.clone());
         record = Some(attached);
         rpc.connect().await?;

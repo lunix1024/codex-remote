@@ -346,6 +346,9 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
     if !directory.is_absolute() || !directory.is_dir() {
         return Err(AppError::internal("本次桌面运行目录无效。"));
     }
+    // 记录运行中的桥接自身构建，而不是读取后来可能被替换的主 EXE。
+    // 主机重启后据此判断是否需要提示升级，现有协议消息和请求编号均不受影响。
+    let adapter_fingerprint = crate::adapter_snapshot::fingerprint();
     let files = AdapterFiles::acquire(&directory).await?;
     let record_path = directory.join("connection.json");
     if record_path.exists() {
@@ -406,7 +409,7 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
         let (socket, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_with_config(request, Some(config), false)).await
             .map_err(|_| AppError::internal("桌面共享连接超时。"))?.map_err(|_| AppError::internal("桌面共享连接失败。"))?;
         // WS 就绪后才原子发布连接记录；另一端不能读到尚未启动完成的后端。
-        storage::write_json(&record_path, &json!({"url":endpoint,"token":token,"binary":binary,"pid":std::process::id(),"enginePid":engine_pid,"kind":"desktop-shared","implementation":"rust"})).await?;
+        storage::write_json(&record_path, &json!({"url":endpoint,"token":token,"binary":binary,"pid":std::process::id(),"enginePid":engine_pid,"kind":"desktop-shared","implementation":"rust","adapterFingerprint":adapter_fingerprint})).await?;
         tokio::select! {
             result = relay_streams(socket, tokio::io::stdin(), tokio::io::stdout(), MESSAGE_LIMIT) => result,
             _ = tokio::signal::ctrl_c() => Ok(()),
