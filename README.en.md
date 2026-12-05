@@ -120,12 +120,14 @@ The Android client requires **Android 7.0 (API 24) or later**. Installing the AP
 ### Start and connect
 
 1. Finish or stop any existing tasks before the first setup.
-2. Double-click `codex-remote.exe`. It starts a shared desktop connection or reuses one previously started by this project. By default, it serves only the APP. If Codex App was opened independently or the shared connection is no longer valid, the startup window asks whether to restart it. Enter `y` to restart and reconnect, or press Enter to keep the current desktop session.
+2. Double-click `codex-remote.exe` to open the graphical host console and start the service, without a command window. It starts a shared desktop connection or reuses one previously started by this project. By default, it serves only the APP. When a Codex restart is needed, a confirmation dialog lets you restart or keep the existing desktop.
 3. The default listener uses all IPv4 interfaces on port `3210`. Paste a complete login link reachable from your phone into **主机地址** (Host address) in the APP; it extracts the address and Token automatically. For manual login, find the access password in `.runtime/access.txt` beside the program. The root URL does not serve a web page by default. Use `--web` to enable the web interface, or `--open` to enable it and open a browser.
 
 Without a fixed password, each startup generates a new one and invalidates old login links. Use the configuration file below to keep a fixed password. Do not share links containing login tokens.
 
-Press `Ctrl+C` in the host service terminal to stop the service; the desktop and running tasks continue. Start future sessions through `codex-remote.exe` as well: launching Codex App independently from the Start menu does not automatically share its connection. Restarting the host service requires logging in again, even with a fixed password.
+The graphical console shares the phone app’s mist blue gradient theme, with connection status and phone access on the home page; preferences and activity logs are separate. Select an accessible LAN or VPN address and use “复制连接链接” to copy the complete login link to the phone. Minimizing or closing the window keeps the service in the system tray. Click the tray icon to restore it, or right-click to start, stop, or exit. Enable “开机启动” under “偏好设置” to start minimized to the tray when the current Windows user signs in, without administrator rights. Keep the EXE at a stable path and re-enable the option after moving it. Login startup reads the configuration beside the EXE and does not save temporary command-line arguments or passwords.
+
+Use “停止服务” or “退出程序” to stop the service; the desktop and running tasks continue. After editing configuration, stop and start the service to apply it. Use `codex-remote.exe --console` for terminal mode, where `Ctrl+C` stops the service. Start future sessions through this program as well: launching Codex App independently from the Start menu does not automatically share its connection. Restarting the host service requires logging in again, even with a fixed password.
 
 Confirming a Codex App restart closes existing windows and interrupts running tasks. The program first attempts a normal shutdown. If the desktop has not exited after 8 seconds, it terminates desktop processes whose installation paths have been verified, reopens the APP, and checks the shared connection. It retries only once. Non-interactive startup, `--check`, and the internal attach entry point never restart the desktop automatically.
 
@@ -161,7 +163,7 @@ The [example configuration](codex-remote.json.example) includes a `field_desc` s
 | `password` | `--password`, fixed access password | Randomly generated at each startup |
 | `web` | `true` enables `--web`; `false` disables the web interface | `false` |
 | `open` | `true` corresponds to `--open`; `false` to `--no-open` | `false` |
-| `pause` | Wait for Enter on exit; `false` corresponds to `--no-pause` | `true` |
+| `pause` | Wait for Enter on exit in terminal mode; `false` corresponds to `--no-pause` | `true` |
 | `check` | `true` corresponds to `--check`, checking the installation and then exiting | `false` |
 | `help` | `true` corresponds to `--help` / `-h`, showing help and then exiting | `false` |
 
@@ -181,6 +183,8 @@ codex-remote.exe --host 0.0.0.0 --port 3210 --no-open
 
 | Option | Purpose / default behavior |
 | --- | --- |
+| `--console` | Use terminal mode instead of the default graphical host console |
+| `--tray` | Start the graphical console in the system tray; used for login startup |
 | `--host <address>` | Listen address; overrides `HOST`; defaults to `0.0.0.0` (all IPv4 interfaces) |
 | `--port <port>` | Listen port; overrides `PORT`; defaults to `3210`, range 1–65535 |
 | `--password <password>` | Fixed access password |
@@ -265,7 +269,7 @@ copy /Y target\release\codex-remote.exe codex-remote.exe
 
 Then double-click `codex-remote.exe` in the project root. Build tools are not needed on the phone or other devices accessing the service.
 
-To update an existing deployment, press `Ctrl+C` in the host window and close the finished window, replace `codex-remote.exe`, then launch the new EXE. Matching adapter compatibility fingerprints reuse the connection immediately. An older adapter offers an optional Codex restart: enter `y` to update, or press Enter or enter `n` to keep using the existing adapter and backend. Restarting interrupts active tasks; declining preserves them. The phone must log in to the host service again.
+To update an existing deployment, use “退出程序” in the window or tray menu, replace `codex-remote.exe`, then launch the new EXE. Matching adapter compatibility fingerprints reuse the connection immediately. An older adapter offers an optional Codex restart: choose Yes to update or No to keep the existing adapter and backend. Terminal mode still accepts `y` to confirm. Restarting interrupts active tasks; declining preserves them. The phone must log in to the host service again.
 
 The desktop adapter runs from a separate copy in `.runtime/desktop-adapters/`, addressed by the executable's contents, so it no longer locks the main EXE. Identical builds reuse the cache; updates preserve copies still in use. Compatibility fingerprints cover adapter sources, shared foundations, and dependencies; UI, host API, or release-version changes alone do not trigger an update prompt. Legacy records without a fingerprint also offer an optional update. Non-interactive startup keeps using a healthy existing connection. Keep `.runtime/` while the desktop is running. Adapter changes take effect after the confirmed restart or the next normal Codex restart. Switching from early versions that still lock the main EXE requires exiting the old host service and Codex once. After changing the web client, build the web assets first, then rebuild the Rust program to embed the new pages in the EXE.
 

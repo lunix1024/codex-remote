@@ -9,7 +9,7 @@
   "web": false,
   "open_desc": "是否自动打开浏览器（布尔值）。true 自动打开，false 不打开；默认 false。设为 true 时，请同时将 web 设为 true，或省略 web 使其自动开启。",
   "open": false,
-  "pause_desc": "退出后是否等待回车（布尔值）。true 等待回车后关闭窗口，false 直接退出；默认 true。仅交互终端有效，不影响重启 Codex App 前的确认提示。",
+  "pause_desc": "终端模式退出后是否等待回车（布尔值）。true 等待回车后关闭窗口，false 直接退出；默认 true。仅 --console 交互终端有效，图形窗口不使用此项，不影响重启 Codex App 前的确认提示。",
   "pause": true,
   "check_desc": "是否只检查 Codex App 安装（布尔值）。true 检查安装后退出，不启动桌面或连接服务；false 正常运行。默认 false，日常使用保持 false。",
   "check": false,

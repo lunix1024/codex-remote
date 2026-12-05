@@ -1,0 +1,1486 @@
+//! Windows 主机控制窗口。网络与桌面准备在后台线程执行，UI 线程只操作原生控件。
+//! 托盘、登录自启动及窗口资源均属于当前用户；停止服务只断开远程连接。
+
+#[path = "host_visual.rs"]
+mod visual;
+
+use super::{application_directory, configured_options, launch_with_ui, options, HostUi};
+use codex_remote::{
+    desktop::RestartPrompt,
+    error::{AppError, Result},
+    platform::wide,
+};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    path::Path,
+    ptr::{null, null_mut},
+    sync::mpsc,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{
+        Console::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemServices::SS_OWNERDRAW,
+        Threading::CreateMutexW,
+    },
+    UI::{
+        Controls::*, HiDpi::*, Input::KeyboardAndMouse::EnableWindow, Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+const SHOW_MESSAGE: u32 = WM_APP + 2;
+const LAYOUT_MESSAGE: u32 = WM_APP + 3;
+const HIDE_MESSAGE: u32 = WM_APP + 4;
+const START: usize = 101;
+const STOP: usize = 102;
+const COPY: usize = 103;
+const HIDE: usize = 104;
+const AUTOSTART: usize = 105;
+const CONFIG: usize = 106;
+const LINKS: usize = 107;
+const QUIT: usize = 108;
+const HOME: usize = 109;
+const SETTINGS: usize = 110;
+const LOGS: usize = 111;
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "CodexRemote";
+
+thread_local! { static IN_CALLBACK: Cell<bool> = const { Cell::new(false) }; }
+
+/// Win32 的 SendMessage、模态窗口和窗口尺寸调整均可能同步重入窗口过程。
+/// 重入时交给系统默认处理；尺寸变更延后处理，避免同时借用同一份 Rust 状态。
+struct CallbackGuard;
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        IN_CALLBACK.with(|busy| busy.set(false));
+    }
+}
+
+/// 消息不携带窗口指针。所有 UI 状态都由消息循环线程持有，后台仅发送业务数据。
+enum Event {
+    Ready(Vec<String>),
+    Notice(String),
+    Finished(std::result::Result<(), String>),
+    Confirm {
+        reason: String,
+        optional: bool,
+        reply: mpsc::SyncSender<bool>,
+    },
+}
+
+struct Window {
+    hwnd: HWND,
+    args: Vec<OsString>,
+    events: mpsc::Receiver<Event>,
+    sender: mpsc::Sender<Event>,
+    stop: Option<tokio::sync::watch::Sender<bool>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    addresses: Vec<String>,
+    closing: bool,
+    stopping: bool,
+    quiet_start: bool,
+    tray_added: bool,
+    taskbar_created: u32,
+    dpi: u32,
+    font: HFONT,
+    title_font: HFONT,
+    heading_font: HFONT,
+    icon: HICON,
+    small_icon: HICON,
+    status: HWND,
+    detail: HWND,
+    combo: HWND,
+    link: HWND,
+    start: HWND,
+    stop_button: HWND,
+    copy: HWND,
+    autostart: HWND,
+    notice: HWND,
+    log: HWND,
+    logs: Vec<String>,
+    visual: visual::VisualState,
+}
+
+/// 窗口仍可在配置损坏时打开；用户修正文件后点击启动即可重新读取，不必退出程序。
+pub fn run(args: Vec<OsString>, tray: bool) -> Result<()> {
+    // GUI 的状态与错误均在窗口展示，不继承启动器的日志管道。否则启动器退出后，
+    // 后续“停止再启动”的终端输出可能遇到断管道，导致后台线程意外退出。
+    // 仅图形入口清空标准输出；显式 --console、诊断与适配器的协议管道保持原样。
+    unsafe {
+        SetStdHandle(STD_OUTPUT_HANDLE, null_mut());
+        SetStdHandle(STD_ERROR_HANDLE, null_mut());
+    }
+    run_initialized(args, tray, |window| unsafe { window.begin() })
+}
+
+/// 初始化回调也用于隔离的原生窗口验收：注入假链接，不连接真实桌面或读取个人会话。
+fn run_initialized(
+    args: Vec<OsString>,
+    tray: bool,
+    initialize: impl FnOnce(&mut Window),
+) -> Result<()> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 与启动器和父进程分开分组，防止任务栏沿用终端或 Codex 本体的图标身份。
+        let app_id = if cfg!(test) {
+            "CodexRemote.Host.Tests"
+        } else {
+            "CodexRemote.Host"
+        };
+        SetCurrentProcessExplicitAppUserModelID(wide(app_id).as_ptr());
+        let exe = std::env::current_exe()?;
+        // 同一份 EXE 的二次启动唤回现有窗口，避免重复服务及多个托盘图标。
+        use sha2::{Digest, Sha256};
+        let identity = format!(
+            "{:x}",
+            Sha256::digest(exe.to_string_lossy().to_lowercase().as_bytes())
+        );
+        let class_name = wide(format!("CodexRemoteHost-{identity}"));
+        let mutex = CreateMutexW(
+            null(),
+            0,
+            wide(format!(r"Local\CodexRemoteHost-{identity}")).as_ptr(),
+        );
+        if mutex.is_null() {
+            return Err(AppError::internal("无法创建窗口启动锁。"));
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(class_name.as_ptr(), null());
+            CloseHandle(mutex);
+            if !tray {
+                if existing.is_null() {
+                    return Err(AppError::internal("主机仍在后台运行，但窗口不可用。请先退出旧版主机进程后再启动；这不会停止 Codex 桌面任务。"));
+                }
+                // 新启动的进程继承了用户激活权限，把它交给原窗口以便可靠地回到前台。
+                let mut owner = 0;
+                GetWindowThreadProcessId(existing, &mut owner);
+                if owner != 0 {
+                    AllowSetForegroundWindow(owner);
+                }
+                if PostMessageW(existing, SHOW_MESSAGE, 0, 0) == 0 {
+                    return Err(AppError::internal(
+                        "无法唤回已有主机窗口，请使用与原进程一致的用户权限启动。",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let instance = GetModuleHandleW(null());
+        let icon = shell_icon(48).unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION));
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: icon,
+            hbrBackground: null_mut(),
+            ..std::mem::zeroed()
+        };
+        if RegisterClassW(&class) == 0 {
+            CloseHandle(mutex);
+            return Err(AppError::internal("无法注册主机窗口。"));
+        }
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES,
+        });
+        let (sender, events) = mpsc::channel();
+        let mut state = Box::new(Window {
+            hwnd: null_mut(),
+            args,
+            events,
+            sender,
+            stop: None,
+            worker: None,
+            addresses: Vec::new(),
+            closing: false,
+            stopping: false,
+            quiet_start: tray,
+            tray_added: false,
+            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            dpi: 96,
+            font: null_mut(),
+            title_font: null_mut(),
+            heading_font: null_mut(),
+            icon,
+            small_icon: null_mut(),
+            status: null_mut(),
+            detail: null_mut(),
+            combo: null_mut(),
+            link: null_mut(),
+            start: null_mut(),
+            stop_button: null_mut(),
+            copy: null_mut(),
+            autostart: null_mut(),
+            notice: null_mut(),
+            log: null_mut(),
+            logs: Vec::new(),
+            visual: visual::VisualState::default(),
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            class_name.as_ptr(),
+            wide("Codex Remote").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            800,
+            780,
+            null_mut(),
+            null_mut(),
+            instance,
+            (&mut *state as *mut Window).cast(),
+        );
+        if hwnd.is_null() {
+            CloseHandle(mutex);
+            return Err(AppError::internal("无法创建主机窗口。"));
+        }
+        state.add_tray();
+        // 托盘添加失败时保留可见窗口，确保用户始终有入口能够退出程序。
+        if !tray || !state.tray_added {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        {
+            IN_CALLBACK.with(|busy| busy.set(true));
+            let _guard = CallbackGuard;
+            initialize(&mut state);
+        }
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &message) == 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        // 意外 WM_QUIT / 窗口销毁也必须停止主机，否则 join 会永久等待服务线程，
+        // 留下仍占端口、仍持单实例锁，却没有窗口和托盘的不可恢复进程。
+        if let Some(stop) = state.stop.take() {
+            let _ = stop.send(true);
+        }
+        // 丢弃尚未处理的确认请求，同时让后续请求发送失败，避免后台等待已消失的 UI。
+        let (_, disconnected) = mpsc::channel();
+        drop(std::mem::replace(&mut state.events, disconnected));
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        if let Some(worker) = state.worker.take() {
+            let _ = worker.join();
+        }
+        for font in [state.font, state.title_font, state.heading_font] {
+            if !font.is_null() {
+                DeleteObject(font);
+            }
+        }
+        for icon in [state.icon, state.small_icon] {
+            if !icon.is_null() && icon != LoadIconW(null_mut(), IDI_APPLICATION) {
+                DestroyIcon(icon);
+            }
+        }
+        UnregisterClassW(class_name.as_ptr(), instance);
+        CloseHandle(mutex);
+    }
+    Ok(())
+}
+
+impl Window {
+    /// 显式给窗口和窗口类设置两档图标，任务栏与标题栏均使用当前 DPI 的原生尺寸。
+    /// 句柄一直保留到窗口退出；跨屏幕更换时先切换全部引用，再释放旧图标。
+    unsafe fn refresh_shell_icons(&mut self) {
+        let large_size = GetSystemMetricsForDpi(SM_CXICON, self.dpi).max(16) as u32;
+        let small_size = GetSystemMetricsForDpi(SM_CXSMICON, self.dpi).max(16) as u32;
+        let large = shell_icon(large_size).unwrap_or(self.icon);
+        let small = shell_icon(small_size).unwrap_or(null_mut());
+        let previous_large = std::mem::replace(&mut self.icon, large);
+        let previous_small = std::mem::replace(&mut self.small_icon, small);
+        SetClassLongPtrW(self.hwnd, GCLP_HICON, large as isize);
+        SetClassLongPtrW(self.hwnd, GCLP_HICONSM, small as isize);
+        SendMessageW(self.hwnd, WM_SETICON, ICON_BIG as usize, large as isize);
+        SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        if self.tray_added {
+            let mut data = self.tray_data();
+            data.uFlags = NIF_ICON;
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+        for previous in [previous_large, previous_small] {
+            if !previous.is_null()
+                && previous != large
+                && previous != small
+                && previous != LoadIconW(null_mut(), IDI_APPLICATION)
+            {
+                DestroyIcon(previous);
+            }
+        }
+    }
+    fn px(&self, value: i32) -> i32 {
+        ((value as i64 * self.dpi as i64) / 96) as i32
+    }
+
+    /// 原生控件自带键盘焦点和可访问名称；统一字体和间距，避免自行绘制交互控件。
+    unsafe fn control(&self, class: &str, text: &str, style: u32, id: usize) -> HWND {
+        let hwnd = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            0,
+            0,
+            self.hwnd,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        SendMessageW(hwnd, WM_SETFONT, self.font as usize, 1);
+        hwnd
+    }
+
+    /// 视觉层只管理控件、布局和绘制，主机服务仍由原生命周期负责。
+    unsafe fn initialize(&mut self) {
+        visual::initialize(self);
+    }
+
+    unsafe fn layout(&self) {
+        visual::layout(self);
+    }
+
+    unsafe fn add_log(&mut self, message: &str) {
+        self.logs.push(message.to_owned());
+        if self.logs.len() > 80 {
+            self.logs.remove(0);
+        }
+        SetWindowTextW(self.log, wide(self.logs.join("\r\n")).as_ptr());
+        SendMessageW(self.log, EM_SETSEL, usize::MAX, -1);
+        SendMessageW(self.log, EM_SCROLLCARET, 0, 0);
+    }
+
+    unsafe fn begin(&mut self) {
+        if self.stop.is_some() {
+            return;
+        }
+        let args = self.args.clone();
+        let sender = self.sender.clone();
+        let quiet_start = std::mem::take(&mut self.quiet_start);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        self.stop = Some(stop);
+        self.stopping = false;
+        self.clear_links();
+        EnableWindow(self.start, 0);
+        EnableWindow(self.stop_button, 1);
+        SetWindowTextW(self.status, wide("正在准备连接").as_ptr());
+        SetWindowTextW(self.detail, wide("正在连接电脑上的 Codex App…").as_ptr());
+        self.add_log("正在启动主机服务…");
+        self.update_tray("Codex Remote · 正在启动");
+        self.worker = Some(std::thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let exe = std::env::current_exe()?;
+                let config = configured_options(&application_directory(&exe))?;
+                let options = options(&args, config)?;
+                if options.check || options.help {
+                    return Err(AppError::new(
+                        400,
+                        "配置中的 check / help 仅用于诊断，请设为 false 后启动服务。",
+                    ));
+                }
+                let ready_sender = sender.clone();
+                let confirm_sender = sender.clone();
+                let runtime = tokio::runtime::Runtime::new()?;
+                let result = runtime.block_on(launch_with_ui(
+                    options,
+                    None,
+                    Some(HostUi {
+                        shutdown,
+                        ready: Box::new(move |links| {
+                            let _ = ready_sender.send(Event::Ready(links));
+                        }),
+                        confirm: Box::new(move |prompt| {
+                            let (reason, optional) = match prompt {
+                                RestartPrompt::Required(reason) => (reason, false),
+                                RestartPrompt::AdapterUpdate(reason) => (reason, true),
+                            };
+                        // 登录自启动遇到健康旧桥接时直接复用；更新可等待下次桌面正常重启。
+                        // 必须重启才能连接的情形仍弹窗，绝不静默结束用户正在执行的任务。
+                        if optional && quiet_start {
+                            let _ = confirm_sender.send(Event::Notice("当前共享连接可用，已继续复用。桥接更新可在下次正常重启 Codex 时生效。".into()));
+                            return false;
+                        }
+                            let (reply, response) = mpsc::sync_channel(1);
+                            if confirm_sender
+                                .send(Event::Confirm {
+                                    reason: reason.into(),
+                                    optional,
+                                    reply,
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            response.recv().unwrap_or(false)
+                        }),
+                    }),
+                ));
+                runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+                result
+            })();
+            let _ = sender.send(Event::Finished(result.map_err(|error| error.to_string())));
+        }));
+    }
+
+    unsafe fn clear_links(&mut self) {
+        self.addresses.clear();
+        self.visual.copied_until = None;
+        SetWindowTextW(self.copy, wide("复制连接链接").as_ptr());
+        SendMessageW(self.combo, CB_RESETCONTENT, 0, 0);
+        SetWindowTextW(self.link, wide("服务就绪后显示连接链接").as_ptr());
+        EnableWindow(self.copy, 0);
+        EnableWindow(self.combo, 0);
+    }
+
+    unsafe fn request_stop(&mut self) {
+        if let Some(stop) = &self.stop {
+            self.stopping = true;
+            let _ = stop.send(true);
+            EnableWindow(self.stop_button, 0);
+            EnableWindow(self.copy, 0);
+            self.clear_links();
+            SetWindowTextW(self.status, wide("正在停止服务…").as_ptr());
+            SetWindowTextW(
+                self.detail,
+                wide("正在断开手机连接，电脑上的任务继续运行。").as_ptr(),
+            );
+        } else if self.closing {
+            DestroyWindow(self.hwnd);
+        }
+    }
+
+    unsafe fn poll(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Notice(message) => self.add_log(&message),
+                Event::Ready(addresses) if !self.stopping => {
+                    self.addresses = addresses;
+                    for address in &self.addresses {
+                        // 下拉列表只显示主机地址；完整含口令链接在下方只读框中可选中复制。
+                        let label = address.split('#').next().unwrap_or(address);
+                        SendMessageW(self.combo, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+                    }
+                    let selected = preferred_link_index(&self.addresses);
+                    SendMessageW(self.combo, CB_SETCURSEL, selected, 0);
+                    self.select_link();
+                    EnableWindow(self.copy, 1);
+                    EnableWindow(self.combo, 1);
+                    SetWindowTextW(self.status, wide("服务已就绪").as_ptr());
+                    SetWindowTextW(self.detail, wide("在手机继续同一场对话。").as_ptr());
+                    self.add_log("主机服务已就绪，可复制链接到手机 APP。");
+                    self.update_tray("Codex Remote · 服务已就绪");
+                }
+                Event::Ready(_) => {}
+                Event::Finished(result) => {
+                    self.stop = None;
+                    self.stopping = false;
+                    self.clear_links();
+                    if let Some(worker) = self.worker.take() {
+                        let _ = worker.join();
+                    }
+                    EnableWindow(self.start, 1);
+                    EnableWindow(self.stop_button, 0);
+                    match result {
+                        Ok(()) => {
+                            SetWindowTextW(self.status, wide("服务已停止").as_ptr());
+                            SetWindowTextW(
+                                self.detail,
+                                wide("点击启动服务，重新接回手机。电脑上的任务继续运行。").as_ptr(),
+                            );
+                            self.add_log("主机服务已停止。");
+                            self.update_tray("Codex Remote · 服务已停止");
+                        }
+                        Err(error) => {
+                            self.visual.page = visual::Page::Connection;
+                            SetWindowTextW(self.status, wide("连接需要处理").as_ptr());
+                            SetWindowTextW(self.detail, wide(&error).as_ptr());
+                            self.add_log(&error);
+                            self.update_tray("Codex Remote · 需要处理");
+                            // 静默登录启动遇到错误也应显示原因，避免只有托盘却无法连接。
+                            if !self.closing {
+                                self.show();
+                            }
+                        }
+                    }
+                    if self.closing {
+                        DestroyWindow(self.hwnd);
+                    }
+                }
+                Event::Confirm {
+                    reason,
+                    optional,
+                    reply,
+                } => {
+                    if self.stopping || self.closing {
+                        let _ = reply.send(false);
+                        continue;
+                    }
+                    self.show();
+                    let question = if optional {
+                        "是否重启 Codex App 并更新共享连接？选择“否”继续使用原连接。"
+                    } else {
+                        "是否重启 Codex App 并继续连接？选择“否”保留当前桌面。"
+                    };
+                    let answer = MessageBoxW(self.hwnd, wide(format!("{reason}\n\n{question}\n\n重启会关闭现有窗口并中断正在执行的任务，请先确认任务可以停止。")).as_ptr(),
+                        wide("确认重启 Codex App").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                    let _ = reply.send(answer && !self.stopping && !self.closing);
+                }
+            }
+        }
+        visual::refresh(self);
+    }
+
+    unsafe fn select_link(&self) {
+        let selected = SendMessageW(self.combo, CB_GETCURSEL, 0, 0);
+        if let Some(address) = self.addresses.get(selected as usize) {
+            SetWindowTextW(self.link, wide(address).as_ptr());
+        }
+    }
+
+    unsafe fn show(&self) {
+        ShowWindow(self.hwnd, SW_RESTORE);
+        SetForegroundWindow(self.hwnd);
+    }
+
+    unsafe fn hide(&mut self) {
+        if !self.tray_added {
+            self.add_tray();
+        }
+        if self.tray_added {
+            if IsWindowVisible(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        } else {
+            show_error("系统托盘当前不可用，请保留窗口，或点击“退出程序”。");
+        }
+    }
+
+    unsafe fn tray_data(&self) -> NOTIFYICONDATAW {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = 1;
+        data.hIcon = if self.small_icon.is_null() {
+            self.icon
+        } else {
+            self.small_icon
+        };
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = TRAY_MESSAGE;
+        data
+    }
+
+    unsafe fn add_tray(&mut self) {
+        let mut data = self.tray_data();
+        copy_wide(&mut data.szTip, "Codex Remote · 主机服务");
+        self.tray_added = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+    }
+
+    unsafe fn update_tray(&self, tip: &str) {
+        let mut data = self.tray_data();
+        copy_wide(&mut data.szTip, tip);
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+
+    unsafe fn menu(&mut self) {
+        let menu = CreatePopupMenu();
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            SHOW_MESSAGE as usize,
+            wide("显示主窗口").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if self.stop.is_some() { MF_GRAYED } else { 0 },
+            START,
+            wide("启动服务").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if self.stop.is_none() || self.stopping {
+                    MF_GRAYED
+                } else {
+                    0
+                },
+            STOP,
+            wide("停止服务").as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, QUIT, wide("退出程序").as_ptr());
+        let mut point: POINT = std::mem::zeroed();
+        GetCursorPos(&mut point);
+        SetForegroundWindow(self.hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            self.hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+        if command != 0 {
+            self.command(command as usize);
+        }
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+    }
+
+    unsafe fn command(&mut self, command: usize) {
+        match command {
+            START => self.begin(),
+            STOP => self.request_stop(),
+            HIDE => self.hide(),
+            COPY if !self.addresses.is_empty() && !self.stopping => {
+                // 由标准编辑框处理 Unicode 剪贴板所有权，完整复制选中地址，不经 shell。
+                SendMessageW(self.link, EM_SETSEL, 0, -1);
+                SendMessageW(self.link, WM_COPY, 0, 0);
+                SetWindowTextW(self.notice, wide("已复制，去手机 App 粘贴即可。").as_ptr());
+                self.visual.copied_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                SetWindowTextW(self.copy, wide("已复制链接").as_ptr());
+                self.layout();
+            }
+            AUTOSTART => {
+                let enabled = !self.visual.autorun;
+                if let Err(error) = set_autostart(enabled) {
+                    show_error(&error.to_string());
+                } else {
+                    visual::set_autorun(self, enabled);
+                    self.add_log(if enabled {
+                        "已开启登录自启动。"
+                    } else {
+                        "已关闭登录自启动。"
+                    });
+                }
+            }
+            HOME | SETTINGS | LOGS => {
+                self.visual.page = match command {
+                    HOME => visual::Page::Connection,
+                    SETTINGS => visual::Page::Preferences,
+                    _ => visual::Page::Activity,
+                };
+                self.layout();
+            }
+            CONFIG => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let directory = application_directory(&exe);
+                    let config = directory.join("codex-remote.json");
+                    // 没有配置时打开程序目录，避免自动写入口令或覆盖已有配置。
+                    let target = if config.is_file() { config } else { directory };
+                    if ShellExecuteW(
+                        self.hwnd,
+                        wide("open").as_ptr(),
+                        wide(target).as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    ) as isize
+                        <= 32
+                    {
+                        show_error("无法打开配置，请在程序同目录手动编辑 codex-remote.json。");
+                    }
+                    self.add_log("修改配置后，请停止并重新启动服务，使配置生效。");
+                }
+            }
+            QUIT => {
+                self.closing = true;
+                self.request_stop();
+            }
+            value if value == SHOW_MESSAGE as usize => self.show(),
+            _ => {}
+        }
+    }
+}
+
+/// 窗口状态由 run 中的 Box 保持地址稳定，直到消息循环结束才释放。
+/// 回调不访问全局可变状态；WM_NCCREATE 安装指针，其余消息在 UI 线程顺序处理。
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // 系统关闭按钮先发送 SC_CLOSE，DefWindowProc 会同步重入 WM_CLOSE。
+    // 必须在重入保护之前拦截，异步转为“收起到托盘”；不能让保护分支调用默认关闭，
+    // 否则 HWND 和托盘会被销毁，而消息循环退出后又卡在后台服务的 join 上。
+    let system_command = wparam as u32 & 0xfff0;
+    if message == WM_CLOSE
+        || (message == WM_SYSCOMMAND && matches!(system_command, SC_CLOSE | SC_MINIMIZE))
+        || (message == WM_SIZE && wparam == SIZE_MINIMIZED as usize)
+    {
+        PostMessageW(hwnd, HIDE_MESSAGE, 0, 0);
+        return 0;
+    }
+    if message == WM_DRAWITEM && lparam != 0 {
+        if visual::draw_item(&*(lparam as *const DRAWITEMSTRUCT)) {
+            return 1;
+        }
+    }
+    if message == WM_ERASEBKGND {
+        return 1;
+    }
+    if message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX {
+        return visual::edit_color(hwnd, wparam as HDC);
+    }
+    if message == WM_DESTROY {
+        // DestroyWindow 常从已借用状态的方法中同步触发；清理仅使用 HWND，不重借状态。
+        KillTimer(hwnd, 1);
+        visual::destroy(hwnd);
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        PostQuitMessage(0);
+        return 0;
+    }
+    if IN_CALLBACK.with(|busy| busy.replace(true)) {
+        if message == WM_SIZE {
+            PostMessageW(hwnd, LAYOUT_MESSAGE, 0, 0);
+        }
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+    let _guard = CallbackGuard;
+    if message == WM_NCCREATE {
+        let create = &*(lparam as *const CREATESTRUCTW);
+        let state = create.lpCreateParams as *mut Window;
+        (*state).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+    }
+    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Window;
+    if !pointer.is_null() {
+        // 使用原始指针在每个分支创建短期借用，避免跨 DefWindowProcW 的重入持有引用。
+        match message {
+            WM_CREATE => {
+                (*pointer).initialize();
+                return 0;
+            }
+            WM_SIZE | LAYOUT_MESSAGE => {
+                (*pointer).layout();
+                return 0;
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT {
+                    x: (*pointer).px(800),
+                    y: (*pointer).px(660),
+                };
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let state = &mut *pointer;
+                state.dpi = (wparam & 0xffff) as u32;
+                visual::resize_resources(state);
+                state.refresh_shell_icons();
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER,
+                );
+                state.layout();
+                return 0;
+            }
+            WM_PAINT => {
+                let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut paint);
+                visual::paint(&*pointer, dc);
+                EndPaint(hwnd, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT => {
+                visual::paint(&*pointer, wparam as HDC);
+                return 0;
+            }
+            WM_TIMER => {
+                (*pointer).poll();
+                return 0;
+            }
+            WM_COMMAND => {
+                if wparam & 0xffff == LINKS && (wparam >> 16) == CBN_SELCHANGE as usize {
+                    (*pointer).select_link();
+                } else {
+                    (*pointer).command(wparam & 0xffff);
+                }
+                return 0;
+            }
+            HIDE_MESSAGE => {
+                (*pointer).hide();
+                return 0;
+            }
+            SHOW_MESSAGE => {
+                (*pointer).show();
+                return 0;
+            }
+            TRAY_MESSAGE => {
+                match lparam as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => (*pointer).show(),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => (*pointer).menu(),
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_QUERYENDSESSION => {
+                if let Some(stop) = &(*pointer).stop {
+                    let _ = stop.send(true);
+                }
+                return 1;
+            }
+            _ if message != 0 && message == (*pointer).taskbar_created => {
+                (*pointer).add_tray();
+                if !(*pointer).tray_added {
+                    (*pointer).show();
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+unsafe fn make_font(height: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        wide("Microsoft YaHei UI").as_ptr(),
+    )
+}
+
+fn copy_wide(buffer: &mut [u16], value: &str) {
+    for (slot, value) in buffer.iter_mut().take(127).zip(value.encode_utf16()) {
+        *slot = value;
+    }
+}
+
+/// 手机通常使用局域网；优先常见私网地址，避免把虚拟网卡或回环放在默认位置。
+fn preferred_link_index(addresses: &[String]) -> usize {
+    addresses
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, address)| {
+            let host = url::Url::parse(address)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            if host.starts_with("192.168.") {
+                0
+            } else if host.starts_with("10.") {
+                1
+            } else if host == "127.0.0.1" || host == "[::1]" {
+                4
+            } else {
+                2
+            }
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+/// 复用项目现有品牌图标并预乘透明度；窗口及托盘无需依赖磁盘旁的图片文件。
+unsafe fn shell_icon(size: u32) -> Option<HICON> {
+    let icon = LoadImageW(
+        GetModuleHandleW(null()),
+        1usize as *const u16,
+        IMAGE_ICON,
+        size as i32,
+        size as i32,
+        LR_DEFAULTCOLOR,
+    );
+    if icon.is_null() {
+        brand_icon(size)
+    } else {
+        Some(icon)
+    }
+}
+
+/// 界面内品牌图使用原始 PNG；资源加载失败时也可作为窗口图标的安全回退。
+unsafe fn brand_icon(size: u32) -> Option<HICON> {
+    let image = image::load_from_memory(include_bytes!("../assets/brand/icon.png"))
+        .ok()?
+        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let mut pixels = image.into_raw();
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = pixel[3] as u16;
+        let red = pixel[0];
+        pixel[0] = (pixel[2] as u16 * alpha / 255) as u8;
+        pixel[1] = (pixel[1] as u16 * alpha / 255) as u8;
+        pixel[2] = (red as u16 * alpha / 255) as u8;
+    }
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: size as i32,
+        biHeight: -(size as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..std::mem::zeroed()
+    };
+    let mut bits = null_mut();
+    let color = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if color.is_null() {
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+    let mask_bits = vec![0u8; (size as usize).div_ceil(16) * 2 * size as usize];
+    let mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr().cast());
+    let icon = CreateIconIndirect(&ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: color,
+    });
+    DeleteObject(color);
+    DeleteObject(mask);
+    if icon.is_null() {
+        None
+    } else {
+        Some(icon)
+    }
+}
+
+/// Run 项命令只含带引号的 EXE 路径和 --tray。口令及临时命令行参数不写入注册表，
+/// 开机使用程序目录的配置文件。HKCU 不要求管理员权限，关闭时只删除本应用的值。
+fn autostart_command(exe: &Path) -> String {
+    format!("\"{}\" --tray", exe.display())
+}
+
+fn autostart_enabled() -> Result<bool> {
+    read_autostart(RUN_KEY, RUN_VALUE, &std::env::current_exe()?)
+}
+
+fn read_autostart(subkey: &str, value: &str, exe: &Path) -> Result<bool> {
+    unsafe {
+        let mut key = null_mut();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(subkey).as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        );
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(AppError::internal("无法读取当前用户的开机启动项。"));
+        }
+        let mut length = 0;
+        let mut kind = 0;
+        let status = RegQueryValueExW(
+            key,
+            wide(value).as_ptr(),
+            null(),
+            &mut kind,
+            null_mut(),
+            &mut length,
+        );
+        if status == ERROR_FILE_NOT_FOUND {
+            RegCloseKey(key);
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS || kind != REG_SZ || length > 32768 {
+            RegCloseKey(key);
+            return Err(AppError::internal("开机启动项格式无效或无法读取。"));
+        }
+        let mut buffer = vec![0u16; (length as usize).div_ceil(2)];
+        let status = RegQueryValueExW(
+            key,
+            wide(value).as_ptr(),
+            null(),
+            &mut kind,
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+        );
+        RegCloseKey(key);
+        if status != ERROR_SUCCESS {
+            return Err(AppError::internal("无法读取开机启动命令。"));
+        }
+        let actual = String::from_utf16_lossy(&buffer)
+            .trim_end_matches('\0')
+            .to_owned();
+        Ok(actual.eq_ignore_ascii_case(&autostart_command(exe)))
+    }
+}
+
+fn set_autostart(enabled: bool) -> Result<()> {
+    write_autostart(RUN_KEY, RUN_VALUE, &std::env::current_exe()?, enabled)
+}
+
+fn write_autostart(subkey: &str, value: &str, exe: &Path, enabled: bool) -> Result<()> {
+    unsafe {
+        let mut key = null_mut();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide(subkey).as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE,
+            null(),
+            &mut key,
+            null_mut(),
+        );
+        if status != ERROR_SUCCESS {
+            return Err(AppError::internal("无法修改当前用户的开机启动项。"));
+        }
+        let status = if enabled {
+            let command = wide(autostart_command(exe));
+            RegSetValueExW(
+                key,
+                wide(value).as_ptr(),
+                0,
+                REG_SZ,
+                command.as_ptr().cast(),
+                (command.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteValueW(key, wide(value).as_ptr())
+        };
+        RegCloseKey(key);
+        if status != ERROR_SUCCESS && !(status == ERROR_FILE_NOT_FOUND && !enabled) {
+            return Err(AppError::internal(
+                "开机启动设置失败，请检查当前用户的注册表权限。",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn show_error(message: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(message).as_ptr(),
+            wide("Codex Remote").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// 显式命令行/诊断模式优先附加现有终端。普通双击入口和内部协议适配器不调用它。
+pub fn attach_console() {
+    unsafe {
+        // 被脚本重定向的标准句柄已经可用，不能让 AllocConsole 替换它们，否则 --help /
+        // --check 的输出无法被调用者捕获。内部适配器更不会进入此分支。
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+        if [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].iter().any(|kind| {
+            let handle = GetStdHandle(*kind);
+            !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && GetFileType(handle) == FILE_TYPE_PIPE
+        }) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            AllocConsole();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；仅测试异常退出后的线程清理"]
+    fn unexpected_message_loop_exit_stops_the_background_worker() {
+        // 真实 GetMessage 退出后必须通知后台停止，不能再卡在 join 并一直持有单实例锁。
+        let (observed, result) = mpsc::sync_channel(1);
+        let mut created_window = 0usize;
+        run_initialized(Vec::new(), false, |window| {
+            created_window = window.hwnd as usize;
+            let (stop, receiver) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            let events = window.sender.clone();
+            window.worker = Some(std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while !*receiver.borrow() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = observed.send(*receiver.borrow());
+                let _ = events.send(Event::Finished(Ok(())));
+            }));
+            let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let hwnd = created_window;
+            std::thread::spawn(move || unsafe {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if PostThreadMessageW(thread, WM_QUIT, 0, 0) == 0 {
+                    PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+                }
+            });
+        })
+        .unwrap();
+        let worker_stopped = result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let window_destroyed = unsafe { IsWindow(created_window as HWND) == 0 };
+        if !window_destroyed {
+            // 即使未来回归也在断言前清理测试窗口，不让已释放状态的指针遗留给系统。
+            unsafe {
+                SetWindowLongPtrW(created_window as HWND, GWLP_USERDATA, 0);
+                DestroyWindow(created_window as HWND);
+            }
+        }
+        assert!(worker_stopped, "消息循环退出后未通知后台服务停止");
+        assert!(window_destroyed, "消息循环退出后仍遗留窗口");
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；只测试隔离窗口的关闭与恢复，不连接 Codex"]
+    fn system_close_and_minimize_preserve_the_tray_window() {
+        // 必须从 SC_CLOSE 进入：系统关闭按钮会在 DefWindowProc 内同步发送 WM_CLOSE。
+        // 直接调用 hide() 无法覆盖这条重入链路，会漏掉“服务还在、窗口和托盘消失”。
+        let (sender, receiver) = mpsc::sync_channel(1);
+        run_initialized(Vec::new(), false, |window| {
+            let hwnd = window.hwnd as usize;
+            std::thread::spawn(move || unsafe {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let hwnd = hwnd as HWND;
+                SendMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+                // 关闭操作允许通过消息队列收起窗口；等待该原生消息链处理完成。
+                SendMessageW(hwnd, WM_NULL, 0, 0);
+                let hidden_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while IsWindow(hwnd) != 0
+                    && IsWindowVisible(hwnd) != 0
+                    && std::time::Instant::now() < hidden_deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let close_preserved = IsWindow(hwnd) != 0;
+                let close_hidden = IsWindowVisible(hwnd) == 0;
+                let mut restored = false;
+                let mut minimized_to_tray = false;
+                if close_preserved {
+                    SendMessageW(hwnd, SHOW_MESSAGE, 0, 0);
+                    restored = IsWindowVisible(hwnd) != 0;
+                    SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+                    SendMessageW(hwnd, WM_NULL, 0, 0);
+                    let hidden_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    while IsWindowVisible(hwnd) != 0 && std::time::Instant::now() < hidden_deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    minimized_to_tray = IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) == 0;
+                    PostMessageW(hwnd, WM_COMMAND, QUIT, 0);
+                }
+                let _ = sender.send((close_preserved, close_hidden, restored, minimized_to_tray));
+            });
+        })
+        .unwrap();
+        let (close_preserved, close_hidden, restored, minimized_to_tray) = receiver
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(
+            close_preserved,
+            "系统关闭按钮销毁了托盘宿主窗口，后台服务会成为无法唤回的孤立进程"
+        );
+        assert!(close_hidden, "关闭窗口应收起到托盘");
+        assert!(restored, "单实例唤醒消息应恢复原窗口");
+        assert!(minimized_to_tray, "系统最小化按钮应收起到托盘并保留窗口");
+    }
+
+    #[test]
+    fn startup_registry_round_trip_is_isolated_from_real_login_entries() {
+        // 只在唯一测试子键操作，绝不修改真实的 Run 项；同时验证更新路径与幂等关闭。
+        let subkey = format!(r"Software\CodexRemoteTest-{}", uuid::Uuid::new_v4());
+        let exe = Path::new(r"C:\测试 用户\Remote & Codex\codex-remote.exe");
+        assert!(!read_autostart(&subkey, "Fixture", exe).unwrap());
+        write_autostart(&subkey, "Fixture", exe, true).unwrap();
+        assert!(read_autostart(&subkey, "Fixture", exe).unwrap());
+        assert!(
+            !read_autostart(&subkey, "Fixture", Path::new(r"D:\new\codex-remote.exe")).unwrap()
+        );
+        write_autostart(&subkey, "Fixture", exe, false).unwrap();
+        write_autostart(&subkey, "Fixture", exe, false).unwrap();
+        assert!(!read_autostart(&subkey, "Fixture", exe).unwrap());
+        unsafe {
+            assert_eq!(
+                RegDeleteKeyW(HKEY_CURRENT_USER, wide(subkey).as_ptr()),
+                ERROR_SUCCESS
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；仅使用假链接，不连接真实 Codex"]
+    fn native_window_ready_stop_error_and_tray_lifecycle() {
+        let mut tested_window = 0usize;
+        let (captured, capture_result) = mpsc::sync_channel(1);
+        run_initialized(Vec::new(), true, |window| unsafe {
+            tested_window = window.hwnd as usize;
+            assert_ne!(
+                SendMessageW(window.hwnd, WM_GETICON, ICON_BIG as usize, 0),
+                0,
+                "任务栏需要显式的大图标"
+            );
+            assert_ne!(
+                SendMessageW(window.hwnd, WM_GETICON, ICON_SMALL as usize, 0),
+                0,
+                "标题栏需要显式的小图标"
+            );
+            assert!(window.tray_added, "系统托盘图标创建失败");
+            assert_eq!(IsWindowVisible(window.hwnd), 0, "托盘启动不应显示窗口");
+            let (stop, receiver) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            window
+                .sender
+                .send(Event::Ready(vec![
+                    "http://127.0.0.1:3210/#token=isolated-gui-fixture".into(),
+                    "http://192.168.1.100:3210/#token=isolated-gui-fixture".into(),
+                ]))
+                .unwrap();
+            window.poll();
+            assert_eq!(text(window.status), "服务已就绪");
+            assert!(
+                text(window.link).contains("192.168.1.100"),
+                "应优先选择手机可用地址"
+            );
+            assert_eq!(SendMessageW(window.combo, CB_GETCOUNT, 0, 0), 2);
+            window.show();
+            assert_ne!(IsWindowVisible(window.hwnd), 0);
+            window.layout();
+            assert_eq!(
+                IsWindowVisible(window.link),
+                0,
+                "首页不应展示含口令的完整链接"
+            );
+            assert_eq!(IsWindowVisible(window.log), 0, "运行记录默认收起");
+            assert_eq!(
+                IsWindowVisible(window.autostart),
+                0,
+                "启动偏好只在设置页展示"
+            );
+            // 截图只包含合成测试凭据，可用于检查中文、布局及系统控件实际渲染。
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+            std::fs::create_dir_all(&directory).unwrap();
+            window.hide();
+            assert_eq!(IsWindowVisible(window.hwnd), 0);
+            window.command(SHOW_MESSAGE as usize);
+            assert_ne!(IsWindowVisible(window.hwnd), 0);
+            window.request_stop();
+            assert!(*receiver.borrow());
+            assert!(window.addresses.is_empty(), "停止时必须清空旧口令链接");
+            // 停止请求后迟到的 Ready 不能把已停止的窗口重新标为就绪。
+            window
+                .sender
+                .send(Event::Ready(vec!["http://invalid/".into()]))
+                .unwrap();
+            window.sender.send(Event::Finished(Ok(()))).unwrap();
+            window.poll();
+            assert_eq!(text(window.status), "服务已停止");
+            assert!(window.stop.is_none());
+            window
+                .sender
+                .send(Event::Finished(Err(
+                    "隔离测试：端口被占用，请修改配置后重试。".into(),
+                )))
+                .unwrap();
+            window.poll();
+            assert!(text(window.detail).contains("端口被占用"));
+            assert_ne!(IsWindowVisible(window.hwnd), 0, "错误必须能够看见");
+            // 再次进入合成的就绪状态，视觉验收不读取真实主机名或个人凭据。
+            let (ready_stop, _) = tokio::sync::watch::channel(false);
+            window.stop = Some(ready_stop);
+            EnableWindow(window.start, 0);
+            EnableWindow(window.stop_button, 1);
+            window.logs.clear();
+            SetWindowTextW(GetDlgItem(window.hwnd, 215), wide("我的工作电脑").as_ptr());
+            window
+                .sender
+                .send(Event::Ready(vec![
+                    "http://192.168.1.100:3210/#token=isolated-gui-fixture".into(),
+                ]))
+                .unwrap();
+            window.poll();
+            let hwnd = window.hwnd as usize;
+            let sender = window.sender.clone();
+            // 从独立线程请求截图，让 UI 先进入正常消息循环，系统主题可完成首次绘制。
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let result = std::panic::catch_unwind(|| {
+                    let hwnd = hwnd as HWND;
+                    screenshot(hwnd, &directory.join("host-gui-ready.png"));
+                    SendMessageW(hwnd, WM_COMMAND, SETTINGS, 0);
+                    assert_ne!(IsWindowVisible(GetDlgItem(hwnd, AUTOSTART as i32)), 0);
+                    assert_eq!(IsWindowVisible(GetDlgItem(hwnd, 212)), 0);
+                    screenshot(hwnd, &directory.join("host-gui-preferences.png"));
+                    SendMessageW(hwnd, WM_COMMAND, LOGS, 0);
+                    assert_ne!(IsWindowVisible(GetDlgItem(hwnd, 212)), 0);
+                    screenshot(hwnd, &directory.join("host-gui-activity.png"));
+                    SendMessageW(hwnd, WM_COMMAND, HOME, 0);
+                    let dpi = GetDpiForWindow(hwnd) as i32;
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        800 * dpi / 96,
+                        660 * dpi / 96,
+                        SWP_NOMOVE | SWP_NOZORDER,
+                    );
+                    screenshot(hwnd, &directory.join("host-gui-compact.png"));
+                });
+                let _ = captured.send(result.is_ok());
+                let _ = sender.send(Event::Finished(Ok(())));
+                PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+            });
+        })
+        .unwrap();
+        assert!(
+            capture_result
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap(),
+            "原生窗口交互或截图验收失败"
+        );
+        assert_eq!(
+            unsafe { IsWindow(tested_window as HWND) },
+            0,
+            "退出必须销毁窗口"
+        );
+    }
+
+    unsafe fn text(hwnd: HWND) -> String {
+        let mut buffer = vec![0u16; GetWindowTextLengthW(hwnd) as usize + 1];
+        let length = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        String::from_utf16_lossy(&buffer[..length as usize])
+    }
+
+    /// 通过本程序窗口的 WM_PRINT 绘制截图，不抓取其他应用或用户桌面。
+    unsafe fn screenshot(hwnd: HWND, path: &Path) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> i32;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect);
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let screen = GetDC(hwnd);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let previous = SelectObject(dc, bitmap);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        assert_ne!(PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT), 0);
+        SelectObject(dc, previous);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        assert_ne!(
+            GetDIBits(
+                dc,
+                bitmap,
+                0,
+                height as u32,
+                pixels.as_mut_ptr().cast(),
+                &mut info,
+                DIB_RGB_COLORS
+            ),
+            0
+        );
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+            .unwrap()
+            .save(path)
+            .unwrap();
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(hwnd, screen);
+    }
+
+    #[test]
+    fn startup_quotes_paths_and_never_contains_credentials() {
+        // 带空格、中文及 & 的路径保持为一个程序参数，启动时不会经过 shell 解释。
+        let command = autostart_command(Path::new(r"C:\用户目录\Remote & Codex\codex-remote.exe"));
+        assert_eq!(
+            command,
+            "\"C:\\用户目录\\Remote & Codex\\codex-remote.exe\" --tray"
+        );
+        assert!(!command.contains("password"));
+    }
+
+    #[test]
+    fn brand_icon_uses_the_requested_physical_resolution() {
+        // 150% 和 200% 缩放必须生成原生物理尺寸的位图，不能再放大固定 40 像素图标。
+        unsafe {
+            for size in [16, 48, 72, 96] {
+                let icon = brand_icon(size).unwrap();
+                let mut info: ICONINFO = std::mem::zeroed();
+                assert_ne!(GetIconInfo(icon, &mut info), 0);
+                let mut bitmap: BITMAP = std::mem::zeroed();
+                assert_ne!(
+                    GetObjectW(
+                        info.hbmColor,
+                        std::mem::size_of::<BITMAP>() as i32,
+                        (&mut bitmap as *mut BITMAP).cast()
+                    ),
+                    0
+                );
+                assert_eq!(
+                    (bitmap.bmWidth, bitmap.bmHeight),
+                    (size as i32, size as i32)
+                );
+                DeleteObject(info.hbmColor);
+                DeleteObject(info.hbmMask);
+                DestroyIcon(icon);
+            }
+        }
+    }
+
+    #[test]
+    fn phone_link_defaults_to_lan_before_vpn_or_loopback() {
+        let links = [
+            "http://127.0.0.1:3210/#token=fixture",
+            "http://10.10.10.1:3210/#token=fixture",
+            "http://192.168.1.10:3210/#token=fixture",
+        ]
+        .map(str::to_owned);
+        assert_eq!(preferred_link_index(&links), 2);
+        assert_eq!(preferred_link_index(&links[..2]), 1);
+    }
+}

@@ -69,3 +69,6 @@ try {
 } finally {
     $icon.Dispose()
 }
+
+# Windows EXE 和任务栏共用同一母版，并为不同屏幕缩放保留原生尺寸。
+& (Join-Path $PSScriptRoot 'export-windows-icon.ps1')

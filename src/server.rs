@@ -690,6 +690,18 @@ pub async fn run(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    run_with_ready(config, attached, listener, shutdown, |_| {}).await
+}
+
+/// 窗口直接接收已完成鉴权初始化的连接链接，不读取日志或重复生成口令。
+/// 回调只在桌面连接成功且即将监听时执行一次；原命令行和测试入口继续使用 run。
+pub async fn run_with_ready(
+    config: Config,
+    attached: AttachedConnection,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    ready: impl FnOnce(Vec<String>) + Send,
+) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = if let Some((certificate, key)) = &config.tls {
         Some(
@@ -783,6 +795,7 @@ pub async fn run(
     if config.web_enabled && config.open_browser {
         open_browser(&address);
     }
+    ready(addresses.clone());
     // 启动链接只用于终端与打开浏览器，长期运行的鉴权状态不持有该明文链接。
     drop(address);
     drop(addresses);

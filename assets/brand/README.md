@@ -4,6 +4,7 @@
 
 - `icon.png`：用户选定的原始母版，与 `concepts/2026-12-05/light-palettes/icon-a-glacier.png` 完全一致。
 - `icon-preview.png`：128px 预览。
+- `windows.ico`：Windows 任务栏、EXE 和快捷方式使用的 16–256px 十档原生图标，构建时嵌入程序；可单独运行 `scripts/export-windows-icon.ps1` 从母版更新。
 - 网页：登录页、侧栏、欢迎页共用 `web/src/assets/brand-mark.png`，浏览器图标使用 `web/src/assets/favicon.png`；构建时内联资源，兼容主机的三文件资源白名单。
 - 安卓：登录页与空会话使用 `APP/assets/brand/mark.png`，深浅色模式均保留原图颜色；五档启动器位图位于安卓 mipmap 资源目录。
 - Android 8+ 自适应图标继续沿用前景四边各 18% 的安全留白，抵消系统外扩与外圈裁切，使桌面上的连接环占比接近原图；不能因更换母版而取消留白。外圈背景色为母版四角平均色 `#DCEDFC`，由导出脚本同步更新。

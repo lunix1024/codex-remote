@@ -26,6 +26,28 @@ use tokio_tungstenite::{
 const TOKEN: &str = "http-contract-fixture-private-token-123456789";
 const PASSWORD: &str = "only-for-rust-http-contract-2026";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn window_ready_links_authenticate_and_shutdown_releases_listener() {
+    // 穿过真实鉴权与监听器，保证窗口拿到当前口令，停止后能立即重新绑定同一端口。
+    let mut app = Harness::start_with_web(false).await;
+    assert_eq!(app.ready_links.len(), 1);
+    let link = url::Url::parse(&app.ready_links[0]).unwrap();
+    assert_eq!(link.origin().ascii_serialization(), app.base);
+    let fields: HashMap<_, _> = url::form_urlencoded::parse(link.fragment().unwrap().as_bytes())
+        .into_owned()
+        .collect();
+    assert_eq!(fields.get("token").unwrap(), PASSWORD);
+    app.login().await;
+    let port = link.port().unwrap();
+    app.shutdown().await;
+    let rebound = TcpListener::bind(("127.0.0.1", port)).expect("停止服务后未释放监听端口");
+    drop(rebound);
+    // 同一模拟桌面继续存活；重启网关不应关闭或替换它。
+    app.restart().await;
+    app.login().await;
+    app.shutdown().await;
+}
+
 /// 手机首条成功发送必须把名称写回共享会话，不能仅在本应用用 preview 做临时标题。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_mobile_message_names_the_shared_thread_once() {
@@ -1276,6 +1298,7 @@ struct Harness {
     client: Client,
     base: String,
     password: String,
+    ready_links: Vec<String>,
 }
 
 impl Harness {
@@ -1364,9 +1387,22 @@ impl Harness {
             record_path: directory.path().join("fixture-record.json"),
         };
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(server::run(config, attached, listener, async {
-            let _ = stopped.await;
-        }));
+        let (ready, ready_links) = oneshot::channel();
+        let task = tokio::spawn(server::run_with_ready(
+            config,
+            attached,
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+            move |links| {
+                let _ = ready.send(links);
+            },
+        ));
+        let ready_links = timeout(Duration::from_secs(15), ready_links)
+            .await
+            .expect("窗口就绪通知超时")
+            .expect("服务未通知就绪即退出");
         let client = Client::builder()
             .timeout(Duration::from_secs(8))
             .build()
@@ -1393,6 +1429,7 @@ impl Harness {
             client,
             base,
             password,
+            ready_links,
         }
     }
 

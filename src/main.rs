@@ -1,3 +1,9 @@
+// 发布和开发产物双击都不创建命令框；内部适配器仍使用父进程传入的协议管道。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod host_window;
+
 use codex_remote::{
     adapter, auth, desktop,
     error::{AppError, Result},
@@ -255,6 +261,30 @@ fn application_directory(exe: &Path) -> PathBuf {
 }
 
 async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
+    launch_with_ui(options, internal, None).await
+}
+
+/// 图形入口和命令行共用完整的主机生命周期；窗口只提供通知、确认和停止信号。
+struct HostUi {
+    ready: Box<dyn FnOnce(Vec<String>) + Send>,
+    confirm: Box<dyn Fn(desktop::RestartPrompt<'_>) -> bool + Send>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+/// watch 会保留停止状态，避免服务尚在初始化时丢掉一次性的退出请求。
+async fn wait_for_stop(receiver: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*receiver.borrow_and_update() {
+        if receiver.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn launch_with_ui(
+    options: Options,
+    internal: Option<&str>,
+    mut ui: Option<HostUi>,
+) -> Result<()> {
     if !cfg!(windows) {
         return Err(AppError::new(
             400,
@@ -291,6 +321,12 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
         let connection = desktop::load_attached(Path::new(&file)).await?;
         desktop::probe(&connection).await?;
         connection
+    } else if let Some(ui) = &mut ui {
+        // 初始化阶段也可取消；取消只释放主机资源，不结束 Codex 的桌面及任务。
+        tokio::select! {
+            connection = desktop::prepare_with_confirmation(&runtime, &exe, |prompt| (ui.confirm)(prompt)) => connection?,
+            _ = wait_for_stop(&mut ui.shutdown) => return Ok(()),
+        }
     } else {
         desktop::prepare_with_confirmation(&runtime, &exe, confirm_desktop_restart).await?
     };
@@ -304,7 +340,23 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
             ))
         }
     };
-    server::run(
+    let (ready, shutdown): (
+        _,
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ) = if let Some(mut ui) = ui {
+        (
+            ui.ready,
+            Box::pin(async move { wait_for_stop(&mut ui.shutdown).await }),
+        )
+    } else {
+        (
+            Box::new(|_| {}) as Box<dyn FnOnce(Vec<String>) + Send>,
+            Box::pin(async {
+                let _ = tokio::signal::ctrl_c().await;
+            }),
+        )
+    };
+    server::run_with_ready(
         server::Config {
             runtime,
             host: options.host,
@@ -316,9 +368,8 @@ async fn launch(options: Options, internal: Option<&str>) -> Result<()> {
         },
         attached,
         listener,
-        async {
-            let _ = tokio::signal::ctrl_c().await;
-        },
+        shutdown,
+        ready,
     )
     .await
 }
@@ -377,12 +428,37 @@ fn restart_answer(answer: &str) -> bool {
 
 /// 帮助文本供命令行和配置文件共用；显式 --help 始终可用，不受损坏配置文件影响。
 fn print_help() {
-    println!("✨ Codex Remote · 双击就能开工\n\n用法：codex-remote.exe [--host 地址] [--port 端口] [--password 固定口令] [--check] [--web] [--no-web] [--open] [--no-open] [--no-pause]\n\n默认只提供 APP 连接，不开启网页，也不打开浏览器。\n--web 启用网页访问；--open 同时启用网页并打开浏览器；--no-web 恢复仅 APP 模式。\n未配置时每次启动生成新口令，启动窗口的链接可直接粘贴到 APP 登录。\n启动配置可写入程序同目录的 codex-remote.json：{{\"password\":\"至少12个字符的口令\"}}。\n支持 host、port、password、web、open、pause、check、help，详见 codex-remote.json.example。\n优先级：命令行 > 环境变量 > 配置文件 > 默认值；固定口令支持 12 至 512 个 UTF-16 字符单位。");
+    println!("✨ Codex Remote · 双击就能开工\n\n用法：codex-remote.exe [--console | --tray] [--host 地址] [--port 端口] [--password 固定口令] [--check] [--web] [--no-web] [--open] [--no-open] [--no-pause]\n\n双击默认打开图形控制台；最小化或关闭窗口后收到托盘，使用“退出程序”停止。\n--console 使用传统终端模式；--tray 启动后收起到托盘。\n可在窗口勾选开机启动，登录 Windows 后自动运行。\n默认只提供 APP 连接，不开启网页，也不打开浏览器。\n--web 启用网页访问；--open 同时启用网页并打开浏览器；--no-web 恢复仅 APP 模式。\n未配置时每次启动生成新口令，启动窗口的链接可直接粘贴到 APP 登录。\n启动配置可写入程序同目录的 codex-remote.json：{{\"password\":\"至少12个字符的口令\"}}。\n支持 host、port、password、web、open、pause、check、help，详见 codex-remote.json.example。\n优先级：命令行 > 环境变量 > 配置文件 > 默认值；固定口令支持 12 至 512 个 UTF-16 字符单位。");
 }
 
 fn main() {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let internal = std::env::var("CODEX_REMOTE_INTERNAL_MODE").ok();
+    #[cfg(windows)]
+    if internal.is_none() {
+        // 诊断参数继续输出到终端；日常运行默认使用窗口，--tray 供登录自启动使用。
+        // 兼容配置文件中的诊断模式；读取失败交给图形窗口显示，不在这里吞掉错误。
+        let configured_diagnostic = std::env::current_exe()
+            .ok()
+            .and_then(|exe| configured_options(&application_directory(&exe)).ok())
+            .is_some_and(|config| config.check == Some(true) || config.help == Some(true));
+        let console = configured_diagnostic
+            || args.iter().any(|value| {
+                matches!(
+                    value.to_str(),
+                    Some("--console" | "--check" | "--help" | "-h")
+                )
+            });
+        let tray = args.iter().any(|value| value == "--tray");
+        args.retain(|value| value != "--console" && value != "--tray");
+        if !console {
+            if let Err(error) = host_window::run(args, tray) {
+                host_window::show_error(&error.to_string());
+            }
+            return;
+        }
+        host_window::attach_console();
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(value) => value,
         Err(_) => {
@@ -455,6 +531,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_request_is_retained_before_service_initialization() {
+        // 用户在服务尚未准备好时退出，也不能丢掉停止请求或永久等待下一次变化。
+        let (sender, mut receiver) = tokio::sync::watch::channel(false);
+        sender.send(true).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            wait_for_stop(&mut receiver),
+        )
+        .await
+        .unwrap();
+        let (sender, mut receiver) = tokio::sync::watch::channel(false);
+        drop(sender);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            wait_for_stop(&mut receiver),
+        )
+        .await
+        .unwrap();
+    }
 
     // 单元测试不读取当前用户的环境变量，避免真实口令或其他测试影响配置优先级。
     fn options(args: &[OsString], config: FileConfig) -> Result<Options> {
