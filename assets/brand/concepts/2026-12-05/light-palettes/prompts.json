@@ -1,0 +1,45 @@
+{
+  "description": "连接图标浅色配色候选，保留已选双环连接造型。",
+  "generator": "内置 imagegen，基于原图编辑",
+  "source": "C:\\Users\\41236\\.codex\\generated_images\\01a24567-d99c-7b82-830d-e973097daf27\\exec-548787d9-f02d-4ed6-92b6-5a0ea31e74cd.png",
+  "date": "2026-12-05",
+  "paletteNote": "色值是生成时的配色目标；图片包含材质渐变与光影，实际像素颜色会有变化。",
+  "concepts": [
+    {
+      "id": "A",
+      "name": "冰川蓝",
+      "file": "icon-a-glacier.png",
+      "palette": {
+        "background": "#EAF3FB",
+        "upperLink": "#178EA5",
+        "lowerLink": "#4965C7"
+      },
+      "rationale": "冰蓝浅底搭配青蓝与靛蓝连接环，清爽、理性，接近 APP 的雾蓝界面。",
+      "prompt": "Use case: style-transfer.\nAsset type: recoloring an existing Android app icon for Codex Remote.\nInput image 1 is the EDIT TARGET, not merely inspiration.\nEdit ONLY the palette, background and lighting response of the attached existing two-link icon.\nSTRICT INVARIANTS: Keep the EXACT original interlocking two rounded C-link geometry, silhouette, two cut-end shapes, the horizontal/diagonal relationship, overlap order, negative-space shapes, proportions, scale, center position, composition and front-facing viewpoint. Do not redesign the links, add links, merge them into a knot, rotate the mark, change the framing or alter the safe margins.\nPreserve the premium sculpted translucent-glass volume and original elegant soft bevels, but adapt the highlights and shadows for a LIGHT background: deeper colored body tones, delicate white edge reflections, soft ambient contact shading only. Remove the night-scene neon aura. Make the two colored links clearly separated from the light background and from each other, even as a small launcher icon. No washed-out near-white links.\nReplace ALL dark navy background, INCLUDING the inner negative-space holes and gaps, with the new light background. No residual black or dark patches.\nOutput ONE square icon at the original aspect ratio, background full bleed to all four edges. No rounded-square outer tile, no border, no comparison grid, no text, no label, no watermark or mockup.\n\nCOLOR DIRECTION A — GLACIER BLUE:\nBackground: a very light airy glacier blue (#EAF3FB), extremely subtle smooth tonal variation, visibly light all the way to the edges.\nUpper-left link: refined medium-deep ocean teal-blue (#178EA5), with lighter glacial highlights and deeper cyan-blue in the thickness.\nLower-right link: medium indigo/cornflower blue (#4965C7), with cool periwinkle reflections and deeper cobalt in the overlap.\nColor art direction: calm, polished, professional productivity software; close analogous blue-teal harmony, white daylight reflections, comfortable brightness, elegant rather than fluorescent.\nKeep the emblem colored and substantial against its bright icy-blue background."
+    },
+    {
+      "id": "B",
+      "name": "暖瓷青金",
+      "file": "icon-b-porcelain.png",
+      "palette": {
+        "background": "#F7F2E8",
+        "upperLink": "#18857C",
+        "lowerLink": "#C18B43"
+      },
+      "rationale": "暖瓷白底搭配深玉青与香槟琥珀，用冷暖对比突出两端连接，温润且有辨识度。",
+      "prompt": "Use case: style-transfer.\nAsset type: recoloring an existing Android app icon for Codex Remote.\nInput image 1 is the EDIT TARGET, not merely inspiration.\nEdit ONLY the palette, background and lighting response of the attached existing two-link icon.\nSTRICT INVARIANTS: Keep the EXACT original interlocking two rounded C-link geometry, silhouette, two cut-end shapes, the horizontal/diagonal relationship, overlap order, negative-space shapes, proportions, scale, center position, composition and front-facing viewpoint. Do not redesign the links, add links, merge them into a knot, rotate the mark, change the framing or alter the safe margins.\nPreserve the premium sculpted translucent-glass volume and original elegant soft bevels, but adapt the highlights and shadows for a LIGHT background: deeper colored body tones, delicate white edge reflections, soft ambient contact shading only. Remove the night-scene neon aura. Make the two colored links clearly separated from the light background and from each other, even as a small launcher icon. No washed-out near-white links.\nReplace ALL dark navy background, INCLUDING the inner negative-space holes and gaps, with the new light background. No residual black or dark patches.\nOutput ONE square icon at the original aspect ratio, background full bleed to all four edges. No rounded-square outer tile, no border, no comparison grid, no text, no label, no watermark or mockup.\n\nCOLOR DIRECTION B — WARM PORCELAIN / JADE & AMBER:\nBackground: very light warm porcelain ivory (#F7F2E8), softly luminous, almost white cream, no yellow-heavy or beige-dirty cast.\nUpper-left link: jewel-like restrained jade-teal (#18857C), with pale mint daylight highlights and rich petrol-green volume.\nLower-right link: sophisticated champagne-amber (#C18B43), with honey-gold reflections, gently deeper warm bronze in the thickness. It is translucent colored glass, NOT metallic gold, NOT brown plastic.\nColor art direction: carefully balanced cool jade against warm amber on pale porcelain, composed and refined, an approachable premium personal productivity tool. Moderate saturation, a confident silhouette and soft daylight.\nKeep this as the EXACT same original two-link icon, not a new design."
+    },
+    {
+      "id": "C",
+      "name": "柔雾紫",
+      "file": "icon-c-lilac.png",
+      "palette": {
+        "background": "#F1ECF8",
+        "upperLink": "#7757BD",
+        "lowerLink": "#BB6A94"
+      },
+      "rationale": "浅薰衣草底搭配鸢尾紫与灰玫瑰，降低冷硬感，柔和但保留足够明度差。",
+      "prompt": "Use case: style-transfer.\nAsset type: recoloring an existing Android app icon for Codex Remote.\nInput image 1 is the EDIT TARGET, not merely inspiration.\nEdit ONLY the palette, background and lighting response of the attached existing two-link icon.\nSTRICT INVARIANTS: Keep the EXACT original interlocking two rounded C-link geometry, silhouette, two cut-end shapes, the horizontal/diagonal relationship, overlap order, negative-space shapes, proportions, scale, center position, composition and front-facing viewpoint. Do not redesign the links, add links, merge them into a knot, rotate the mark, change the framing or alter the safe margins.\nPreserve the premium sculpted translucent-glass volume and original elegant soft bevels, but adapt the highlights and shadows for a LIGHT background: deeper colored body tones, delicate white edge reflections, soft ambient contact shading only. Remove the night-scene neon aura. Make the two colored links clearly separated from the light background and from each other, even as a small launcher icon. No washed-out near-white links.\nReplace ALL dark navy background, INCLUDING the inner negative-space holes and gaps, with the new light background. No residual black or dark patches.\nOutput ONE square icon at the original aspect ratio, background full bleed to all four edges. No rounded-square outer tile, no border, no comparison grid, no text, no label, no watermark or mockup.\n\nCOLOR DIRECTION C — SOFT LILAC / IRIS & DUSTY ROSE:\nBackground: extremely light misty lavender (#F1ECF8), airy and close to off-white, delicately cool, no dark purple vignette.\nUpper-left link: elegant medium-deep iris purple (#7757BD), with pale lavender glass highlights and deeper violet thickness.\nLower-right link: muted dusty rose / mauve (#BB6A94), with soft rose-quartz highlights and deeper berry shading.\nColor art direction: a low-strain luminous lavender color family, quiet creative sophistication, beautiful cool-violet and warm-mauve balance, clearly legible colored glass against a bright backdrop. No hot pink, no neon purple, no childish candy gradients.\nKeep the original two-link silhouette, exact geometry and sculpted glass material unchanged apart from palette and daylight illumination."
+    }
+  ]
+}
