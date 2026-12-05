@@ -1,24 +1,49 @@
 # README 功能截图
 
-本目录保存根目录 [README](../../../README.md) 使用的真实 APP 截屏，便于随仓库一起展示，不依赖本机构建目录或外部图床。
+本目录保存中英文 [README](../../../README.md) 使用的界面图，随仓库展示，不依赖外部图床。界面来自实际程序渲染，使用独立演示数据；未重绘界面、替换文字或拼入控件。
 
-- 采集日期：2026-12-01。
-- APP：0.3.1，安卓构建号 11；使用当前 release 构建的独立调试签名副本，保留模拟器原有应用数据，正式 APK 未修改。
-- 设备：Android Studio 的 `Medium_Phone_API_36.0`，Android 16 / API 36，x86_64，1080 × 2400。
-- 数据：独立本地 HTTP/SSE 演示服务中的固定项目、会话、模型选项、附件和待审批请求；没有连接个人 Codex 会话，也没有请求模型或执行截图中的命令。
-- 采集方式：通过 ADB 操作页面，等待页面稳定后使用 `screencap -p` 截取完整屏幕；未重绘界面或拼入功能控件。模拟器启动 APP 时使用 `--ez enable-impeller false` 兼容渲染选项，避免虚拟 GPU 伪影，APP 源码未改动。
+## Windows 桌面端
+
+2026-12-06 整理，使用当前 0.3.2 代码生成的原生窗口验收截图：
+
+| 文件 | 展示内容 | 来源 |
+| --- | --- | --- |
+| [host-connection.png](host-connection.png) | 服务已就绪、二维码、地址选择与收起到托盘 | `.tmp/host-gui-ready.png` |
+| [host-configuration.png](host-configuration.png) | 连接配置表单、遮挡口令与保存并重启服务 | `.tmp/host-gui-configuration.png` |
+
+两图由[原生窗口验收](../../../src/host_window.rs)的 `native_window_ready_stop_error_and_tray_lifecycle` 生成。窗口使用临时配置、合成的服务就绪状态、演示主机名“我的工作电脑”和地址 `192.168.1.100`；二维码仅含测试口令 `isolated-gui-fixture`，没有真实主机凭据。截图中的地址和二维码不能用于连接读者的电脑。
+
+## Android 当前界面
+
+2026-12-06 更新下列两图，复用 2026-12-05 由当前 0.3.2 Flutter 测试生成的实际控件渲染，390 × 844，浅色、普通字号：
+
+| 文件 | 展示内容 | 生成来源 |
+| --- | --- | --- |
+| [hosts.png](hosts.png) | 当前主机、添加主机、扫码添加与退出登录 | [host_management_test.dart](../../../APP/test/host_management_test.dart)，`build/verification/host-management-scan-actions.png` |
+| [settings.png](settings.png) | 普通 / Plan、模型、五档思考强度与审核权限 | [selection_controls_test.dart](../../../APP/test/selection_controls_test.dart)，`build/verification/selection-light-form.png` |
+
+这两图直接捕获 Flutter `RenderRepaintBoundary`，使用项目主题、字体和演示状态，没有连接个人 Codex，也未调用相机或发送模型任务。它们不是模拟器系统截屏，不包含 Android 状态栏、导航栏或真实相机画面；主机名、地址与模型均为测试数据。
+
+## Android 模拟器截图
+
+以下六图保留 2026-12-01 采集的 0.3.1 界面，用于展示聊天、审批和附件等通用流程；不代表新版主机管理或设置界面：
 
 | 文件 | 展示内容 |
 | --- | --- |
 | [conversation.png](conversation.png) | 浅色聊天、Markdown、代码与折叠的执行过程 |
 | [conversation-dark.png](conversation-dark.png) | 同一会话随系统切换的深色模式 |
 | [threads.png](threads.png) | 项目筛选、搜索、归档开关与会话状态 |
-| [hosts.png](hosts.png) | 多主机列表、当前主机标识、添加与退出入口 |
-| [settings.png](settings.png) | 会话模型、思考强度与审核模式 |
 | [approval.png](approval.png) | 命令审批及展开的操作详情 |
 | [attachments.png](attachments.png) | 图片缩略图、文件卡片与用户消息 |
 | [thread-details.png](thread-details.png) | 会话完整名称、项目、工作目录、状态与时间 |
 
-截图中的模型名称和任务内容仅为演示。主机地址为模拟器反向映射到本机演示服务的回环地址，不是手机连接电脑时应填写的地址；实际连接请按根目录的[开始使用](../../../README.md#开始使用)配置。
+- APP：0.3.1，安卓构建号 11，使用独立调试签名副本，保留模拟器原有应用数据，正式 APK 未修改。
+- 设备：Android Studio `Medium_Phone_API_36.0`，Android 16 / API 36，x86_64，1080 × 2400。
+- 数据：独立本地 HTTP/SSE 演示服务，固定项目、会话、模型、附件和待审批请求；没有连接个人会话或执行演示命令。
+- 方式：通过 ADB 导航，等待稳定后使用 `screencap -p`。启动时使用 `--ez enable-impeller false` 兼容虚拟 GPU，APP 源码未改动。
 
-更新截图时应使用对应版本的 APP 和固定演示数据，避免放入真实访问口令、带 Token 的链接或私人会话。深色截图采集完成后恢复原来的系统浅色模式。
+## 更新约定
+
+更新受功能变化影响的截图时，记录对应版本、来源和采集方式。使用演示主机名、口令和会话；真实二维码可还原访问口令，不得直接放入公开文档。当前图均为原始采集文件的直接副本。
+
+实际连接请按根目录的[开始使用](../../../README.md#开始使用)选择地址；测试或模拟器使用的回环地址不应直接填入真实手机。
