@@ -22,14 +22,18 @@ String effortLabel(String value) =>
     const {
       'none': '无',
       'minimal': '最少',
-      'low': '低',
+      'low': '轻度',
       'medium': '中',
       'high': '高',
-      'xhigh': '很高',
+      'xhigh': '极高',
       'max': '最高',
       'ultra': 'Ultra',
     }[value] ??
     value;
+
+/// 与电脑端统一常用强度的顺序；仍需与主机目录取交集，不能给模型补造能力。
+const desktopEffortOrder = ['low', 'medium', 'high', 'xhigh', 'ultra'];
+
 String reviewerLabel(dynamic value) =>
     const {
       'auto_review': '帮我批准',
@@ -60,11 +64,19 @@ class SessionSettingsFields extends StatelessWidget {
     final models = objects(options['models']);
     final model = value['model']?.toString() ?? '';
     final current = models.where((item) => item['id'] == model).firstOrNull;
-    final efforts = objects(current?['efforts'])
+    final availableEfforts = objects(current?['efforts'])
         .map((item) => item['reasoningEffort'].toString())
         .toSet();
     final effort = value['effort']?.toString() ?? '';
-    if (effort.isNotEmpty) efforts.add(effort);
+    // max 不属于电脑端菜单，即使旧会话仍保存该值，也不能把它重新补成第六档。
+    // 原始设置保留在草稿中，只有用户主动选档才改变；其他未知值继续兼容显示。
+    if (effort.isNotEmpty) availableEfforts.add(effort);
+    availableEfforts.remove('max');
+    final efforts = [
+      for (final item in desktopEffortOrder)
+        if (availableEfforts.contains(item)) item,
+      ...availableEfforts.where((item) => !desktopEffortOrder.contains(item)),
+    ];
     final reviewer = value['approvalsReviewer'] == 'guardian_subagent'
         ? 'auto_review'
         : value['approvalsReviewer']?.toString() ?? '';
@@ -174,6 +186,13 @@ class SessionSettingsFields extends StatelessWidget {
             ],
           ),
         ),
+        if (effort == 'max') ...[
+          const SizedBox(height: 8),
+          Text(
+            '当前会话使用旧版“最高”强度，可重新选择以上档位。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
         const SizedBox(height: 24),
         SelectionSection(
           label: '审核权限',

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/main.dart';
+import 'package:codex_remote/session_settings.dart';
 import 'package:codex_remote/workbench.dart';
 
 /// 真实 Flutter 控件验证手机选择流程；不连接主机，不创建模型任务。
@@ -101,7 +102,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('快速模型').last);
     await tester.pumpAndSettle();
-    expect(find.text('低'), findsOneWidget);
+    expect(find.text('轻度'), findsOneWidget);
     expect(find.text('高'), findsNothing);
     // 模拟键盘后的短视口；字段区滚动，取消和保存按钮仍可触达。
     tester.view.physicalSize = const Size(390, 390);
@@ -116,4 +117,72 @@ void main() {
     });
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final currentEffort in ['high', 'max']) {
+    testWidgets('GPT 6.1 Sol 对齐电脑五档，旧强度 $currentEffort 不会被静默改写', (
+      tester,
+    ) async {
+      var value = <String, dynamic>{
+        'model': 'gpt-6.1-sol',
+        'effort': currentEffort,
+        'approvalsReviewer': 'user',
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: StatefulBuilder(
+                builder: (context, update) => SessionSettingsFields(
+                  options: {
+                    'models': [
+                      {
+                        'id': 'gpt-6.1-sol',
+                        'name': 'GPT 6.1 Sol',
+                        // 故意打乱主机目录，验证五档按电脑顺序展示且不补回旧 max。
+                        'efforts': [
+                          for (final effort in [
+                            'ultra',
+                            'max',
+                            'high',
+                            'low',
+                            'xhigh',
+                            'medium',
+                          ])
+                            {'reasoningEffort': effort},
+                        ],
+                      },
+                    ],
+                  },
+                  value: value,
+                  onChanged: (next) => update(() => value = next),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(
+        tester
+            .widgetList<ChoiceChip>(find.byType(ChoiceChip))
+            .map((chip) => (chip.label as Text).data)
+            .toList(),
+        ['轻度', '中', '高', '极高', 'Ultra'],
+      );
+      expect(value['effort'], currentEffort);
+      // 每个中文档位都必须提交对应的原协议值，尤其 Ultra 不能误写为 max。
+      for (final (label, effort) in [
+        ('轻度', 'low'),
+        ('中', 'medium'),
+        ('高', 'high'),
+        ('极高', 'xhigh'),
+        ('Ultra', 'ultra'),
+      ]) {
+        await tester.tap(find.widgetWithText(ChoiceChip, label));
+        await tester.pumpAndSettle();
+        expect(value['effort'], effort);
+      }
+      expect(find.text('当前会话使用旧版“最高”强度，可重新选择以上档位。'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
 }

@@ -8,15 +8,20 @@ import { actions, connected, isThreadActive, threadCapabilities } from '@/lib/co
 import type { RecordData, WorkbenchState } from '@/lib/types'
 
 const fallback = '__default__'
-export const effortLabel = (value: string) => ({ none: '无', minimal: '最少', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高', ultra: 'Ultra' } as Record<string, string>)[value] || value
+export const effortLabel = (value: string) => ({ none: '无', minimal: '最少', low: '轻度', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: 'Ultra' } as Record<string, string>)[value] || value
+/** 电脑端的常用强度顺序；实际选项仍取自主机支持的目录。 */
+const desktopEffortOrder = ['low', 'medium', 'high', 'xhigh', 'ultra']
 export const reviewerLabel = (value: string) => ({ user: '请求批准', auto_review: '帮我批准', guardian_subagent: '帮我批准' } as Record<string, string>)[value] || '主机设置'
 
 /** 新建与已有会话共用字段，模型和强度使用主机返回的目录。 */
 export function SessionSettingsFields({ options, value, onChange, disabled = false }: { options: RecordData; value: RecordData; onChange: (value: RecordData) => void; disabled?: boolean }) {
   const models: RecordData[] = options.models || []
   const model = models.find(item => item.id === value.model)
-  const efforts = [...new Set<string>((model?.efforts || []).map((item: RecordData) => item.reasoningEffort))]
-  if (value.effort && !efforts.includes(value.effort)) efforts.push(value.effort)
+  const availableEfforts = new Set<string>((model?.efforts || []).map((item: RecordData) => item.reasoningEffort))
+  // 旧会话中的 max 保留原始设置，但不能重新成为第六个可选档位；其余未知值继续兼容。
+  if (value.effort) availableEfforts.add(value.effort)
+  availableEfforts.delete('max')
+  const efforts = [...desktopEffortOrder.filter(item => availableEfforts.has(item)), ...[...availableEfforts].filter(item => !desktopEffortOrder.includes(item))]
   const changeModel = (id: string) => {
     const next = { ...value }; delete next.effort
     if (id === fallback) delete next.model
@@ -30,11 +35,11 @@ export function SessionSettingsFields({ options, value, onChange, disabled = fal
         {value.model && !model && <SelectItem value={value.model}>{value.model}</SelectItem>}
         {models.map(item => <SelectItem key={item.id} value={item.id} className="min-h-11">{item.name || item.id}</SelectItem>)}
       </SelectContent></Select></div>
-    <div className="space-y-2"><Label htmlFor="session-effort">思考强度</Label><Select value={value.effort || fallback} disabled={disabled || !efforts.length} onValueChange={effort => { if (effort !== fallback) onChange({ ...value, effort }) }}>
-      <SelectTrigger id="session-effort" className="h-11 w-full"><SelectValue /></SelectTrigger><SelectContent position="popper">
+    <div className="space-y-2"><Label htmlFor="session-effort">思考强度</Label><Select value={value.effort === 'max' ? '' : value.effort || fallback} disabled={disabled || !efforts.length} onValueChange={effort => { if (effort !== fallback) onChange({ ...value, effort }) }}>
+      <SelectTrigger id="session-effort" className="h-11 w-full"><SelectValue placeholder="请选择强度" /></SelectTrigger><SelectContent position="popper">
         {!value.effort && <SelectItem value={fallback}>模型默认</SelectItem>}
         {efforts.map(effort => <SelectItem key={effort} value={effort} className="min-h-11">{effortLabel(effort)}</SelectItem>)}
-      </SelectContent></Select></div>
+      </SelectContent></Select>{value.effort === 'max' && <p className="text-xs leading-5 text-muted-foreground">当前会话使用旧版“最高”强度，可重新选择以上档位。</p>}</div>
     <div className="space-y-2"><Label htmlFor="session-reviewer">审核权限</Label><Select value={value.approvalsReviewer === 'guardian_subagent' ? 'auto_review' : value.approvalsReviewer || fallback} onValueChange={approvalsReviewer => onChange({ ...value, approvalsReviewer })} disabled={disabled}>
       <SelectTrigger id="session-reviewer" className="h-11 w-full"><SelectValue /></SelectTrigger><SelectContent position="popper">
         {!value.approvalsReviewer && <SelectItem value={fallback} disabled>请选择审核模式</SelectItem>}

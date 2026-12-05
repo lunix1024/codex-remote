@@ -240,6 +240,9 @@ void main() {
                                 {'reasoningEffort': 'medium'},
                                 {'reasoningEffort': 'high'},
                                 {'reasoningEffort': 'xhigh'},
+                                // 使用真实六档目录，验证电脑五档在窄屏、大字号和横屏下的布局。
+                                {'reasoningEffort': 'max'},
+                                {'reasoningEffort': 'ultra'},
                               ],
                             },
                             {
