@@ -56,7 +56,7 @@ You need a **Windows computer** with Codex App installed and signed in, and a ph
 
 1. **Prepare the computer.** First-time sharing may require reopening Codex App. Finish or stop any running tasks first.
 2. **Start the host.** Double-click `codex-remote.exe` and wait for “服务已就绪” (Service ready) on the **连接** (Connection) page. If it shows “连接需要修复” (Connection needs repair), follow the card; see [Connection states](#connection-states).
-3. **Choose an address.** Under **连接手机** (Connect your phone), select a LAN or VPN address the phone can reach. The QR code updates with the address; click it to enlarge.
+3. **Choose an address.** Under **连接手机** (Connect your phone), select a LAN or VPN address the phone can reach. For tunnels or port forwarding, use **自定义地址** (Custom address) to enter the external URL. The QR code updates with the address; click it to enlarge.
 4. **Scan on the phone.** Install and open the APK, then select **扫码连接** (Scan to connect). To add another host, select **扫码添加** (Scan to add) in host management. Successful connections are remembered and restored on later launches.
 
 Alternatively, select **复制连接链接** (Copy connection link) on the computer and paste it into **主机地址** (Host address) in the APP. It extracts the address and access password. For manual entry, find the current password in `.runtime/access.txt`.
@@ -201,6 +201,10 @@ APP APIs are enabled by default. Enable **网页访问** (Web access) in Prefere
 Codex Remote prepares the shared connection. Start or repair it through this program. If an existing independent desktop must restart, the top card explains the impact and waits for confirmation.
 
 ## Phone and remote access
+
+For tunnels, port forwarding, or an HTTPS reverse proxy, click **自定义地址 (Custom address)** next to the copy button. Enter the complete external address, such as `http://203.0.113.8:18080` or `https://remote.example.com:8443`, then click **保存并使用 (Save and use)**. The QR code and copied link update immediately with the current access token; no service restart is needed. Local addresses remain available in the dropdown.
+
+The EXE remembers the root address in `.runtime/connection-address.json` beside the executable and selects it on the next launch. This file does not store tokens. Existing query strings and fragments are removed, and each service restart rebuilds the link with the new token. The app and web client require the service root `/`; configure reverse proxies at the domain root rather than a subpath such as `/codex/`.
 
 The default listener is `0.0.0.0:3210`. The address selector under Connect your phone offers local, LAN, VPN, and virtual-adapter candidates; selecting one updates the QR code and copied link. These candidates do not guarantee reachability, which depends on routing, Windows Firewall, and the VPN.
 

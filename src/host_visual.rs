@@ -1,5 +1,5 @@
 //! 主机窗口的视觉与交互层。保留原生控件的键盘和可访问名称，使用抗锯齿绘制统一外观。
-//! 连接与偏好设置是两个一级页面；编辑配置与二维码放大使用返回入口，状态和错误就地展示。
+//! 连接与偏好设置是两个一级页面；配置、自定义地址与二维码放大提供返回入口，错误就地展示。
 
 use super::*;
 use std::result::Result::Ok;
@@ -31,6 +31,7 @@ pub(super) enum Page {
     Connection,
     Preferences,
     Configuration,
+    CustomAddress,
     QrCode,
 }
 
@@ -229,6 +230,51 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     button(w, CONFIRM_REPAIR, "确认重启");
     button(w, CANCEL_REPAIR, "取消");
     button(w, CONNECTION_SETTINGS, "连接设置");
+    button(w, address::OPEN, "自定义地址");
+    button(w, address::SAVE, "保存并使用");
+    button(w, address::CANCEL, "取消");
+    label(w, 260, "自定义访问地址", w.title_font);
+    label(
+        w,
+        261,
+        "填写手机实际访问的映射域名或 IP，可包含对外端口。",
+        w.font,
+    );
+    label(w, 262, "对外访问地址", w.font);
+    label(
+        w,
+        263,
+        "例如 https://remote.example.com 或 http://203.0.113.8:18080",
+        w.visual.small_font,
+    );
+    label(
+        w,
+        264,
+        "自动使用当前访问口令，无需手动拼接到地址。",
+        w.visual.small_font,
+    );
+    label(w, address::MESSAGE as usize, "", w.visual.small_font);
+    label(
+        w,
+        266,
+        "记住此地址，下次启动时沿用；服务重启后自动更新口令。",
+        w.visual.small_font,
+    );
+    // 地址使用真正的原生编辑控件，保留选中、粘贴、长地址横向滚动和辅助技术支持。
+    let address_field = w.control(
+        "EDIT",
+        "",
+        WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        address::INPUT,
+    );
+    SendMessageW(address_field, EM_SETLIMITTEXT, 2048, 0);
+    SendMessageW(
+        address_field,
+        EM_SETCUEBANNER,
+        1,
+        wide("https://remote.example.com:8443").as_ptr() as isize,
+    );
+    SetPropW(address_field, wide("remote-font").as_ptr(), w.font);
     w.autostart = button(w, AUTOSTART, "开机启动：已关闭");
     // 配置使用真正的原生输入控件，保留选中、复制、粘贴和键盘导航能力。
     // 口令默认遮挡，页面切换后自动恢复遮挡。
@@ -347,7 +393,7 @@ unsafe fn label(w: &Window, id: usize, text: &str, font: HFONT) -> HWND {
 unsafe fn button(w: &Window, id: usize, text: &str) -> HWND {
     let handle = w.control("BUTTON", text, WS_TABSTOP | BS_OWNERDRAW as u32, id);
     SetWindowSubclass(handle, Some(control_proc), 1, 0);
-    let font = if matches!(id, COPY | START | form::SAVE) {
+    let font = if matches!(id, COPY | START | form::SAVE | address::SAVE) {
         w.visual.button_font
     } else {
         w.font
@@ -378,7 +424,7 @@ pub(super) unsafe fn layout(w: &Window) {
     };
     place(202, 88, 22, 260, 30);
     place(203, 89, 56, 260, 19);
-    // 一级导航保持简短；只有连接配置属于二级页面，避免给一级页面附加多余返回路径。
+    // 一级导航保持简短；编辑和放大页面提供返回入口，一级页面不附加多余返回路径。
     place(HOME, width - 288, 29, 108, 38);
     place(SETTINGS, width - 166, 29, 138, 38);
     let top = 112;
@@ -417,7 +463,9 @@ pub(super) unsafe fn layout(w: &Window) {
             place(215, right, cy + 22, width - right - 52, 26);
             place(207, right, cy + 60, width - right - 52, 23);
             place(LINKS, right, cy + 96, width - right - 52, 210);
-            place(COPY, right, cy + 152, width - right - 52, 44);
+            // 主操作保持在左侧，自定义入口使用次级按钮；最小窗口中两者仍有独立点击范围。
+            place(COPY, right, cy + 152, width - right - 204, 44);
+            place(address::OPEN, width - 192, cy + 152, 140, 44);
             place(209, right, cy + ch - 32, width - right - 52, 20);
             place(HIDE, width - 320, height - 66, 150, 36);
 
@@ -443,6 +491,24 @@ pub(super) unsafe fn layout(w: &Window) {
             let size = (width - 104).min(height - 260);
             place(QR, (width - size) / 2, 180, size, size);
             place(209, 52, height - 58, width - 104, 24);
+        }
+        Page::CustomAddress => {
+            SetWindowTextW(
+                GetDlgItem(w.hwnd, BACK as i32),
+                wide("返回连接首页").as_ptr(),
+            );
+            place(BACK, 28, top, 166, 38);
+            place(260, 216, top, width - 244, 32);
+            place(261, 52, 220, width - 104, 24);
+            place(262, 52, 272, width - 104, 22);
+            place(address::INPUT, 64, 313, width - 128, 24);
+            place(263, 52, 358, width - 104, 20);
+            // 校验提示紧邻输入框，错误时保留草稿；提示区预留高度，不挤动底部按钮。
+            place(address::MESSAGE as usize, 52, 390, width - 104, 40);
+            place(264, 52, 442, width - 104, 20);
+            place(266, 52, 480, width - 104, 20);
+            place(address::CANCEL, width - 330, height - 138, 96, 42);
+            place(address::SAVE, width - 222, height - 138, 170, 42);
         }
         Page::Preferences => {
             place(219, 28, top, width - 56, 32);
@@ -488,7 +554,10 @@ pub(super) unsafe fn layout(w: &Window) {
     for (id, active) in [
         (
             HOME,
-            matches!(w.visual.page, Page::Connection | Page::QrCode),
+            matches!(
+                w.visual.page,
+                Page::Connection | Page::QrCode | Page::CustomAddress
+            ),
         ),
         (
             SETTINGS,
@@ -513,11 +582,13 @@ pub(super) unsafe fn layout(w: &Window) {
             QR,
             LINKS,
             COPY,
+            address::OPEN,
             HIDE,
             if w.stop.is_some() { STOP } else { START },
         ],
         Page::Preferences => vec![AUTOSTART, CONFIG, QUIT],
         Page::QrCode => vec![BACK, QR],
+        Page::CustomAddress => vec![BACK, address::INPUT, address::CANCEL, address::SAVE],
         Page::Configuration => vec![
             BACK,
             form::HOST,
@@ -574,6 +645,18 @@ pub(super) unsafe fn set_autorun(w: &mut Window, enabled: bool) {
 /// 提交反馈固定在操作区上方，保持字段位置稳定；错误不用弹窗打断输入。
 pub(super) unsafe fn form_message(w: &Window, message: &str, error: bool) {
     let control = GetDlgItem(w.hwnd, form::MESSAGE);
+    SetPropW(
+        control,
+        wide("remote-color").as_ptr(),
+        (if error { RED } else { MUTED }) as usize as HANDLE,
+    );
+    SetWindowTextW(control, wide(message).as_ptr());
+    InvalidateRect(control, null(), 0);
+}
+
+/// 映射地址的保存错误在当前表单就地展示，不打断现有连接或弹出模态窗口。
+pub(super) unsafe fn address_message(w: &Window, message: &str, error: bool) {
+    let control = GetDlgItem(w.hwnd, address::MESSAGE);
     SetPropW(
         control,
         wide("remote-color").as_ptr(),
@@ -650,14 +733,17 @@ pub(super) unsafe fn resize_resources(w: &mut Window) {
     let mut child = GetWindow(w.hwnd, GW_CHILD);
     while !child.is_null() {
         let font = match GetDlgCtrlID(child) {
-            202 | 219 | 211 | 239 => w.title_font,
+            202 | 219 | 211 | 239 | 260 => w.title_font,
             204 => w.heading_font,
             206 | 215 | 221 | 223 | 226 => w.visual.section_font,
             203 | 209 | 213 | 214 | 217 | 218 | 225 | 228 | 229 | 231 | 245 | 246 | 248 | 250
-            | 251 => w.visual.small_font,
+            | 251 | 263 | 264 | 265 | 266 => w.visual.small_font,
             value if value == LINKS as i32 => w.visual.mono_font,
             value
-                if value == COPY as i32 || value == START as i32 || value == form::SAVE as i32 =>
+                if value == COPY as i32
+                    || value == START as i32
+                    || value == form::SAVE as i32
+                    || value == address::SAVE as i32 =>
             {
                 w.visual.button_font
             }
@@ -773,6 +859,31 @@ pub(super) unsafe fn paint(w: &Window, target: HDC) {
             canvas.panel(28.0, cy as f32, (width - 56) as f32, ch as f32, 20.0);
         }
         Page::QrCode => {}
+        Page::CustomAddress => {
+            canvas.panel(
+                28.0,
+                196.0,
+                (width - 56) as f32,
+                (height - 270).max(340) as f32,
+                20.0,
+            );
+            let color = if w.address.error {
+                RED
+            } else if GetFocus() == GetDlgItem(w.hwnd, address::INPUT as i32) {
+                ACCENT
+            } else {
+                BORDER
+            };
+            canvas.rounded(
+                52.0,
+                304.0,
+                (width - 104) as f32,
+                44.0,
+                10.0,
+                FIELD,
+                Some(color),
+            );
+        }
         Page::Preferences => {
             canvas.panel(28.0, 196.0, (width - 56) as f32, 194.0, 20.0);
             canvas.line(52.0, 294.0, (width - 52) as f32, 294.0, BORDER, 1.0);
@@ -1194,6 +1305,9 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
         CONFIG => Icon::Config,
         QUIT => Icon::Quit,
         BACK => Icon::Back,
+        address::OPEN => Icon::Globe,
+        address::SAVE => Icon::Check,
+        address::CANCEL => Icon::Back,
         AUTOSTART => Icon::Power,
         form::WEB => Icon::Globe,
         form::OPEN => Icon::ExternalLink,
@@ -1305,7 +1419,7 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
         } else {
             match id {
                 203 | 205 | 207 | 209 | 213 | 214 | 217 | 218 | 220 | 222 | 224 | 227 | 228
-                | 229 | 230 => MUTED,
+                | 229 | 230 | 261 | 263 | 264 | 266 => MUTED,
                 210 | 225 | 231 => GREEN,
                 _ => TEXT,
             }
@@ -1314,7 +1428,7 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
         SetTextColor(dc, colorref(color));
         let font = GetPropW(item.hwndItem, wide("remote-font").as_ptr()) as HFONT;
         let previous = SelectObject(dc, font);
-        let flags = if id == 205 {
+        let flags = if id == 205 || id == address::MESSAGE as usize {
             DT_WORDBREAK | DT_NOPREFIX
         } else {
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX
@@ -1528,7 +1642,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         }
         return;
     }
-    let primary = matches!(id, COPY | START | form::SAVE | REPAIR | CONFIRM_REPAIR);
+    let primary = matches!(
+        id,
+        COPY | START | form::SAVE | address::SAVE | REPAIR | CONFIRM_REPAIR
+    );
     if primary && !disabled {
         c.gradient(
             0.5,

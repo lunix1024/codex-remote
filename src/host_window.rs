@@ -1,6 +1,8 @@
 //! Windows 主机控制窗口。网络与桌面准备在后台线程执行，UI 线程只操作原生控件。
 //! 托盘、登录自启动及窗口资源均属于当前用户；停止服务只断开远程连接。
 
+#[path = "host_address.rs"]
+mod address;
 #[path = "host_connection.rs"]
 mod connection;
 #[path = "host_form.rs"]
@@ -33,7 +35,7 @@ use windows_sys::Win32::{
     UI::{
         Controls::*,
         HiDpi::*,
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_LEFT},
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_LEFT, VK_RETURN},
         Shell::*,
         WindowsAndMessaging::*,
     },
@@ -96,6 +98,7 @@ struct Window {
     stop: Option<tokio::sync::watch::Sender<bool>>,
     worker: Option<std::thread::JoinHandle<()>>,
     addresses: Vec<String>,
+    address: address::State,
     closing: bool,
     stopping: bool,
     connection: connection::State,
@@ -212,6 +215,7 @@ fn run_initialized(
             stop: None,
             worker: None,
             addresses: Vec::new(),
+            address: address::State::default(),
             closing: false,
             stopping: false,
             connection: connection::State::default(),
@@ -422,6 +426,8 @@ impl Window {
 
     unsafe fn clear_links(&mut self) {
         self.addresses.clear();
+        // 仅撤下本轮链接的位置，保存的根地址和用户当前选择模式跨服务重启保留。
+        self.address.custom_index = None;
         // 服务停止即撤下二维码，避免用户继续扫描上一轮启动的访问口令。
         self.visual.qr = None;
         self.visual.qr_message = "服务就绪后显示连接二维码".into();
@@ -457,16 +463,10 @@ impl Window {
                 Event::UpdateAvailable => connection::offer_update(self),
                 Event::Ready(addresses) if !self.stopping => {
                     self.addresses = addresses;
-                    for address in &self.addresses {
-                        // 下拉列表只显示主机地址；完整含口令链接在下方只读框中可选中复制。
-                        let label = address.split('#').next().unwrap_or(address);
-                        SendMessageW(self.combo, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
-                    }
-                    let selected = preferred_link_index(&self.addresses);
-                    SendMessageW(self.combo, CB_SETCURSEL, selected, 0);
-                    self.select_link();
-                    EnableWindow(self.copy, 1);
-                    EnableWindow(self.combo, 1);
+                    self.address.custom_index = None;
+                    address::rebuild(self);
+                    EnableWindow(self.copy, (!self.addresses.is_empty()) as i32);
+                    EnableWindow(self.combo, (!self.addresses.is_empty()) as i32);
                     connection::ready(self);
                     self.update_tray("Codex Remote · 服务已就绪");
                     form::service_ready(self);
@@ -534,7 +534,13 @@ impl Window {
 
     unsafe fn select_link(&mut self) {
         let selected = SendMessageW(self.combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            address::selected(self, selected as usize);
+        }
         if let Some(address) = self.addresses.get(selected as usize) {
+            // 换地址后撤掉上一条链接的复制反馈，防止用户误以为新地址已在剪贴板中。
+            let was_copied = self.visual.copied_until.take().is_some();
+            SetWindowTextW(self.copy, wide("复制连接链接").as_ptr());
             SetWindowTextW(self.link, wide(address).as_ptr());
             // 地址切换时先丢弃旧码，编码失败也不会误显示上一个地址的凭据。
             self.visual.qr = None;
@@ -550,6 +556,9 @@ impl Window {
                 self.visual.qr.is_some() as i32,
             );
             InvalidateRect(GetDlgItem(self.hwnd, QR as i32), null(), 0);
+            if was_copied {
+                self.layout();
+            }
         }
     }
 
@@ -663,6 +672,11 @@ impl Window {
                 form::load(self, false)
             }
             HIDE => self.hide(),
+            address::OPEN => address::open(self),
+            address::SAVE => address::apply(self),
+            address::CANCEL if self.visual.page == visual::Page::CustomAddress => {
+                address::back(self)
+            }
             QR if self.visual.qr.is_some() && !self.stopping => {
                 self.visual.navigate(visual::Page::QrCode);
                 self.layout();
@@ -695,6 +709,10 @@ impl Window {
                 self.layout();
             }
             BACK => {
+                if self.visual.page == visual::Page::CustomAddress {
+                    address::back(self);
+                    return;
+                }
                 if self.visual.page == visual::Page::Connection
                     && self.connection.phase == connection::Phase::ConfirmRestart
                 {
@@ -740,6 +758,15 @@ impl Window {
 unsafe fn translate_navigation(hwnd: HWND, combo: HWND, message: &MSG) -> bool {
     if message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0 {
         return false;
+    }
+    // 单行地址框的回车等同于“保存并使用”，仍走异步命令避免重入窗口状态。
+    let address_input = GetDlgItem(hwnd, address::INPUT as i32);
+    if message.message == WM_KEYDOWN
+        && message.wParam == VK_RETURN as usize
+        && message.hwnd == address_input
+        && IsWindowVisible(address_input) != 0
+    {
+        return PostMessageW(hwnd, WM_COMMAND, address::SAVE, 0) != 0;
     }
     let escape = message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize;
     let alt_left = message.message == WM_SYSKEYDOWN
@@ -862,6 +889,8 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND => {
                 if matches!(wparam & 0xffff, form::HOST | form::PORT | form::PASSWORD) {
                     form::input_changed(&mut *pointer, wparam & 0xffff, wparam >> 16);
+                } else if wparam & 0xffff == address::INPUT {
+                    address::input_changed(&mut *pointer, wparam >> 16);
                 } else if wparam & 0xffff == LINKS && (wparam >> 16) == CBN_SELCHANGE as usize {
                     (*pointer).select_link();
                 } else {
@@ -1281,6 +1310,166 @@ mod tests {
                 ERROR_SUCCESS
             );
         }
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；仅使用临时目录与合成连接，不访问真实 Codex"]
+    fn custom_address_round_trip_refreshes_tokens_and_preserves_local_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let (captured, result) = mpsc::sync_channel(1);
+        run_initialized(Vec::new(), true, |window| unsafe {
+            window.form.directory = root.path().to_owned();
+            let original = vec![
+                "http://127.0.0.1:3210/#token=fixture-one".to_owned(),
+                "http://192.168.1.100:3210/#token=fixture-one".to_owned(),
+            ];
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            window.sender.send(Event::Ready(original.clone())).unwrap();
+            window.poll();
+            let original_link = text(window.link);
+            window.command(address::OPEN);
+            assert!(window.visual.page == visual::Page::CustomAddress);
+            let input = GetDlgItem(window.hwnd, address::INPUT as i32);
+            SetWindowTextW(input, wide("remote.example.com").as_ptr());
+            window.command(address::SAVE);
+            assert!(window.address.error);
+            assert_eq!(text(input), "remote.example.com", "校验失败必须保留草稿");
+            assert_eq!(text(window.link), original_link);
+            assert!(!*stopped.borrow(), "编辑访问地址不能停止服务");
+            SetWindowTextW(
+                input,
+                wide("https://remote.example.com:8443/#token=stale").as_ptr(),
+            );
+            window.command(address::SAVE);
+            assert!(window.visual.page == visual::Page::Connection);
+            assert_eq!(
+                text(window.link),
+                "https://remote.example.com:8443/#token=fixture-one"
+            );
+            assert_eq!(window.addresses.len(), 3, "保留全部本机候选地址");
+            assert!(window.visual.qr.is_some());
+            assert!(!*stopped.borrow());
+
+            // 再次编辑替换已有自定义项，不让旧地址或旧口令在列表中累积。
+            window.command(address::OPEN);
+            SetWindowTextW(input, wide("http://203.0.113.8:18080").as_ptr());
+            window.command(address::SAVE);
+            assert_eq!(window.addresses.len(), 3);
+            assert_eq!(
+                text(window.link),
+                "http://203.0.113.8:18080/#token=fixture-one"
+            );
+            SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
+            window.select_link();
+            assert!(text(window.link).contains("127.0.0.1"));
+            window.request_stop();
+            assert!(*stopped.borrow());
+            assert!(window.visual.qr.is_none() && window.addresses.is_empty());
+            assert_eq!(IsWindowEnabled(window.copy), 0);
+            window.sender.send(Event::Finished(Ok(()))).unwrap();
+            window.poll();
+            let restarted: Vec<_> = original
+                .iter()
+                .map(|link| link.replace("fixture-one", "fixture-two"))
+                .collect();
+            window.sender.send(Event::Ready(restarted.clone())).unwrap();
+            window.poll();
+            assert_eq!(
+                text(window.link),
+                "http://127.0.0.1:3210/#token=fixture-two",
+                "本轮重启保留本机模式"
+            );
+            SendMessageW(
+                window.combo,
+                CB_SETCURSEL,
+                window.address.custom_index.unwrap(),
+                0,
+            );
+            window.select_link();
+            window.clear_links();
+            window.sender.send(Event::Ready(original.clone())).unwrap();
+            window.poll();
+            assert_eq!(
+                text(window.link),
+                "http://203.0.113.8:18080/#token=fixture-one"
+            );
+
+            // 清空内存偏好模拟重新启动 EXE；地址从隔离文件恢复，口令来自新一轮服务。
+            window.clear_links();
+            window.address = address::State::default();
+            window.sender.send(Event::Ready(restarted)).unwrap();
+            window.poll();
+            assert_eq!(
+                text(window.link),
+                "http://203.0.113.8:18080/#token=fixture-two"
+            );
+            let (running_stop, _) = tokio::sync::watch::channel(false);
+            window.stop = Some(running_stop);
+            EnableWindow(window.start, 0);
+            EnableWindow(window.stop_button, 1);
+            window.show();
+            SetWindowTextW(GetDlgItem(window.hwnd, 215), wide("我的工作电脑").as_ptr());
+            let hwnd = window.hwnd as usize;
+            let finishing = window.sender.clone();
+            std::thread::spawn(move || {
+                let checked = std::panic::catch_unwind(|| {
+                    let hwnd = hwnd as HWND;
+                    let output =
+                        Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/custom-address-native");
+                    std::fs::create_dir_all(&output).unwrap();
+                    screenshot(hwnd, &output.join("connection.png"));
+                    SendMessageW(hwnd, WM_COMMAND, address::OPEN, 0);
+                    screenshot(hwnd, &output.join("editor.png"));
+                    let input = GetDlgItem(hwnd, address::INPUT as i32);
+                    SetWindowTextW(input, wide("https://remote.example.com/prefix").as_ptr());
+                    SendMessageW(hwnd, WM_COMMAND, address::SAVE, 0);
+                    assert!(text(GetDlgItem(hwnd, address::MESSAGE)).contains("根地址"));
+                    screenshot(hwnd, &output.join("validation.png"));
+                    let dpi = GetDpiForWindow(hwnd) as i32;
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        800 * dpi / 96,
+                        700 * dpi / 96,
+                        SWP_NOMOVE | SWP_NOZORDER,
+                    );
+                    screenshot(hwnd, &output.join("editor-compact.png"));
+                    // 验证回车走真实消息循环，而非仅直接调用保存函数。
+                    SetWindowTextW(input, wide("https://remote.example.com:8443").as_ptr());
+                    PostMessageW(input, WM_KEYDOWN, VK_RETURN as usize, 0);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while IsWindowVisible(input) != 0 {
+                        assert!(std::time::Instant::now() < deadline, "回车应保存并返回首页");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert_eq!(
+                        text(GetDlgItem(hwnd, 208)),
+                        "https://remote.example.com:8443/#token=fixture-two"
+                    );
+                    screenshot(hwnd, &output.join("connection-compact.png"));
+                    SendMessageW(hwnd, WM_COMMAND, address::OPEN, 0);
+                    PostMessageW(input, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while IsWindowVisible(input) != 0 {
+                        assert!(std::time::Instant::now() < deadline, "Esc 应返回首页");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                });
+                let _ = captured.send(checked.is_ok());
+                let _ = finishing.send(Event::Finished(Ok(())));
+                PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+            });
+        })
+        .unwrap();
+        assert!(
+            result
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            "原生自定义地址交互验收失败"
+        );
     }
 
     #[test]
