@@ -107,6 +107,11 @@ class Workbench extends ChangeNotifier {
       streamConnected = false,
       foreground = true;
   bool loadingThreads = false, loadingDetail = false, loadingOlder = false;
+
+  /// 仅缓存当前打开会话中由用户主动展开的轮次；切换会话时释放，避免工具日志长期占用内存。
+  final Map<String, Json> turnHistory = {};
+  int _historyGeneration = 0;
+  bool _hasOlderHistory = false;
   Json status = {};
   Json sessionOptions = {};
   Json newSettings = {'approvalsReviewer': 'auto_review'};
@@ -153,11 +158,27 @@ class Workbench extends ChangeNotifier {
       object(selected?['settings']).containsKey('mode') &&
       turns.lastOrNull?['id'] == turn['id'] &&
       turn['status'] == 'completed' &&
-      objects(turn['items'])
+      planItems(turn)
               .where((entry) => entry['type'] == 'plan')
               .lastOrNull?['id'] ==
           item['id'] &&
       readable(item['text']).trim().isNotEmpty;
+
+  /// 只有执行过程完整分页结束后，历史计划才能判断“最后一个最终计划”，防止误执行旧草稿。
+  List<Json> planItems(Json turn) {
+    final history = turnHistory[turn['id']];
+    // 面板会传入“当前已加载的一页”构造出的轮次，未读完时必须回到工作台的正文快照，
+    // 不能把该页末尾的中间计划误认成整轮最终计划；完整实时计划仍可正常执行。
+    final canonical =
+        turns.where((value) => value['id'] == turn['id']).firstOrNull ?? turn;
+    return history?['loaded'] == true && history?['nextCursor'] == null
+        ? _merge([
+            ...objects(history?['items']),
+            ...objects(canonical['items']),
+          ])
+        : objects(canonical['items']);
+  }
+
   bool capable(String name) =>
       selected?['managed'] == true &&
       selected?['controlTarget'] == 'shared' &&
@@ -631,6 +652,9 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<void> select(String id) async {
+    _historyGeneration++;
+    _hasOlderHistory = false;
+    turnHistory.clear();
     _preparation++;
     preparingSend = false;
     uploadLabel = '';
@@ -663,32 +687,19 @@ class Workbench extends ChangeNotifier {
     loadingDetail = true;
     emit();
     try {
-      final result = await api!.json('/api/threads/${Uri.encodeComponent(id)}');
+      final result = await api!.json(
+        '/api/threads/${Uri.encodeComponent(id)}?view=summary',
+      );
       if (session != _session || generation != _detail) return;
       // 模式通知或执行回执若晚于详情请求，旧快照不能把普通模式恢复成 Plan。
       final liveSettings = selected?['settings'];
       // HTTP 快照发出后若收到增量，不能用较旧的快照抹掉刚显示的流式文字。
       if (revision == _liveRevision || turns.isEmpty) {
         selected = {...selected!, ...object(result['thread'])};
-        turns = objects(result['turns']);
+        turns = _historySnapshot(objects(result['turns']));
       } else {
         // 首次打开会话时也可能已经收到新文字；补齐历史轮次，同时保留本地较新的项目输出。
-        final snapshot = objects(result['turns']);
-        turns = _merge([
-          ...snapshot,
-          for (final live in turns)
-            {
-              ...live,
-              'items': _merge([
-                ...objects(
-                  snapshot
-                      .where((turn) => turn['id'] == live['id'])
-                      .firstOrNull?['items'],
-                ),
-                ...objects(live['items']),
-              ]),
-            },
-        ]);
+        turns = _historySnapshot(objects(result['turns']), preserveLive: true);
         selected = {
           ...selected!,
           ...object(result['thread']),
@@ -714,7 +725,8 @@ class Workbench extends ChangeNotifier {
         };
         _observeActivity(selected!);
       }
-      turnCursor = result['nextCursor'];
+      // 后台校准只刷新最近轮次，不能撤掉用户已翻出的历史或回退其分页游标。
+      if (!_hasOlderHistory) turnCursor = result['nextCursor'];
       detailError = '';
     } catch (e) {
       if (session == _session && generation == _detail) {
@@ -746,10 +758,11 @@ class Workbench extends ChangeNotifier {
     await guard(() async {
       try {
         final result = await api!.json(
-          '/api/threads/$id/turns?${Uri(queryParameters: {'cursor': turnCursor!}).query}',
+          '/api/threads/$id/turns?${Uri(queryParameters: {'cursor': turnCursor!, 'view': 'summary'}).query}',
         );
         if (generation != _detail || selected?['id'] != id) return;
         turns = _merge([...objects(result['data']), ...turns]);
+        _hasOlderHistory = true;
         turnCursor = result['nextCursor'];
       } finally {
         // 同步快照会使分页结果过期，但不能让“正在读取”标记永远停留在界面上。
@@ -759,6 +772,93 @@ class Workbench extends ChangeNotifier {
         }
       }
     });
+  }
+
+  /// 摘要只包含用于展示的问题和回答；刷新时合并已收到的实时条目，不能抹掉流式输出。
+  List<Json> _historySnapshot(
+    List<Json> snapshot, {
+    bool preserveLive = false,
+  }) {
+    final previous = {for (final turn in turns) turn['id']: turn};
+    final merged = [
+      for (final turn in snapshot)
+        if (previous[turn['id']] case final Json old
+            when turn['itemsView'] == 'summary' || preserveLive)
+          {
+            ...turn,
+            'items': _merge(
+              preserveLive
+                  ? [...objects(turn['items']), ...objects(old['items'])]
+                  : [...objects(old['items']), ...objects(turn['items'])],
+            ),
+          }
+        else
+          turn,
+    ];
+    if (_hasOlderHistory) return _merge([...turns, ...merged]);
+    return preserveLive
+        ? _merge([
+            ...merged,
+            for (final turn in turns)
+              if (!snapshot.any((t) => t['id'] == turn['id'])) turn,
+          ])
+        : merged;
+  }
+
+  /// 单轮内部仍然分页读取，避免用户展开一次就重新拉回整个长会话的日志。
+  /// 请求对象身份与会话世代共同拦截旧响应，覆盖切换主机、A→B→A 及轮次结束后的失效。
+  Future<void> loadTurnHistory(String turnId) async {
+    if (!ready || selected == null || api == null) return;
+    final previous = turnHistory[turnId] ?? <String, dynamic>{};
+    if (previous['loading'] == true ||
+        (previous['loaded'] == true && previous['nextCursor'] == null)) {
+      return;
+    }
+    final id = selected!['id'],
+        session = _session,
+        generation = _historyGeneration;
+    final pending = {...previous, 'loading': true, 'error': ''};
+    turnHistory[turnId] = pending;
+    emit();
+    try {
+      final query = Uri(
+        queryParameters: {
+          if (previous['nextCursor'] != null)
+            'cursor': previous['nextCursor'].toString(),
+        },
+      ).query;
+      final result = await api!.json(
+        '/api/threads/${Uri.encodeComponent(id)}/turns/${Uri.encodeComponent(turnId)}/items${query.isEmpty ? '' : '?$query'}',
+      );
+      if (session != _session ||
+          generation != _historyGeneration ||
+          selected?['id'] != id ||
+          !identical(turnHistory[turnId], pending)) {
+        return;
+      }
+      turnHistory[turnId] = {
+        'items': _merge([
+          ...objects(previous['items']),
+          ...objects(result['data']),
+        ]),
+        'nextCursor': result['nextCursor'],
+        'loaded': true,
+        'loading': false,
+        'error': '',
+      };
+    } catch (_) {
+      if (session != _session ||
+          generation != _historyGeneration ||
+          !identical(turnHistory[turnId], pending)) {
+        return;
+      }
+      turnHistory[turnId] = {
+        ...previous,
+        'loading': false,
+        'error': '读取执行过程失败，请重试。',
+      };
+    }
+    emit();
   }
 
   void setDraft(String value) {
@@ -1371,6 +1471,8 @@ class Workbench extends ChangeNotifier {
       final turn = object(params['turn']);
       final id = turn['id'] ?? params['turnId'];
       if (id == null) return;
+      // 已完成快照与实时执行阶段不能共享旧详情；正在展开的界面会按需重新读取。
+      turnHistory.remove(id);
       final previous =
           turns.where((t) => t['id'] == id).firstOrNull ??
           <String, dynamic>{'id': id, 'items': []};

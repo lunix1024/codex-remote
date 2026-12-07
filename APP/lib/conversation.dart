@@ -800,8 +800,32 @@ class _ConversationState extends State<Conversation> {
     if (images != null && mounted) await w.pickAttachments(images: images);
   }
 
-  List<Widget> _turn(Json turn, Workbench w) {
+  List<Widget> _turn(Json turn, Workbench w, {bool includeHistory = true}) {
     final result = <Widget>[];
+    var historyAdded = false;
+    // 摘要正文始终可读，执行过程放在问题与回答之间；展开后才构建详情子树。
+    void addHistory() {
+      if (!includeHistory || historyAdded || turn['itemsView'] != 'summary') {
+        return;
+      }
+      historyAdded = true;
+      result.add(
+        TurnHistoryPanel(
+          key: ValueKey(('turn-history', threadId, turn['id'])),
+          w: w,
+          turn: turn,
+          builder: (items) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: _turn(
+              {...turn, 'items': items},
+              w,
+              includeHistory: false,
+            ),
+          ),
+        ),
+      );
+    }
+
     var tools = <Json>[];
     void flush() {
       if (tools.isNotEmpty) {
@@ -819,6 +843,7 @@ class _ConversationState extends State<Conversation> {
     for (final item in objects(turn['items'])) {
       final type = item['type'];
       if (['reasoning', 'contextCompaction'].contains(type)) continue;
+      if (type != 'userMessage') addHistory();
       if (type == 'plan') {
         flush();
         result.add(_plan(turn, item, w));
@@ -845,6 +870,7 @@ class _ConversationState extends State<Conversation> {
       }
     }
     flush();
+    addHistory();
     if (turn['error'] != null) {
       result.add(
         Text(
@@ -863,7 +889,8 @@ class _ConversationState extends State<Conversation> {
     final complete = turn['status'] == 'completed';
     final current =
         w.turns.lastOrNull?['id'] == turn['id'] &&
-        objects(turn['items'])
+        w
+                .planItems(turn)
                 .where((entry) => entry['type'] == 'plan')
                 .lastOrNull?['id'] ==
             item['id'];
@@ -1142,16 +1169,129 @@ class Message extends StatelessWidget {
       );
 }
 
-class ToolGroup extends StatelessWidget {
+/// 一轮详情的展开状态留在界面，数据和游标由工作台管理，切换会话后旧请求不能回填。
+class TurnHistoryPanel extends StatefulWidget {
+  const TurnHistoryPanel({
+    super.key,
+    required this.w,
+    required this.turn,
+    required this.builder,
+  });
+  final Workbench w;
+  final Json turn;
+  final Widget Function(List<Json>) builder;
+  @override
+  State<TurnHistoryPanel> createState() => _TurnHistoryPanelState();
+}
+
+class _TurnHistoryPanelState extends State<TurnHistoryPanel> {
+  bool open = false;
+  @override
+  Widget build(BuildContext context) {
+    final id = widget.turn['id'].toString();
+    final history = widget.w.turnHistory[id] ?? {};
+    // 完成事件使旧缓存失效时，仅为仍展开的轮次重新读取，不自动预取其他轮次。
+    if (open && history.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && open) widget.w.loadTurnHistory(id);
+      });
+    }
+    final visibleIds = objects(widget.turn['items'])
+        .map((item) => item['id'])
+        .whereType<String>()
+        .toSet();
+    final extra = objects(history['items'])
+        .where((item) => !visibleIds.contains(item['id']))
+        .toList();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: ExpansionTile(
+        title: const Text('查看执行过程', style: TextStyle(fontSize: 13)),
+        leading: const Icon(Icons.history, size: 18),
+        expansionAnimationStyle: RemoteMotion.style(context),
+        onExpansionChanged: (value) {
+          setState(() => open = value);
+          if (value && history.isEmpty) widget.w.loadTurnHistory(id);
+        },
+        children: [
+          if (open)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  widget.builder(extra),
+                  if (history['loading'] == true)
+                    const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          SizedBox(width: 12),
+                          Text('正在读取执行过程…'),
+                        ],
+                      ),
+                    ),
+                  if (history['error'] is String && history['error'] != '') ...[
+                    Text(
+                      history['error'],
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => widget.w.loadTurnHistory(id),
+                      child: const Text('重试读取执行过程'),
+                    ),
+                  ] else if (history['loading'] != true &&
+                      history['nextCursor'] != null)
+                    TextButton(
+                      onPressed: () => widget.w.loadTurnHistory(id),
+                      child: const Text('加载更多过程'),
+                    )
+                  else if (history['loaded'] == true &&
+                      extra.isEmpty &&
+                      history['loading'] != true)
+                    const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: Text('本轮没有额外的执行过程。'),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class ToolGroup extends StatefulWidget {
   const ToolGroup({super.key, required this.items, required this.w});
   final List<Json> items;
   final Workbench w;
+  @override
+  State<ToolGroup> createState() => _ToolGroupState();
+}
+
+class _ToolGroupState extends State<ToolGroup> {
+  bool opened = false;
+  List<Json> get items => widget.items;
+  Workbench get w => widget.w;
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.only(bottom: 12),
     child: Material(
       type: MaterialType.transparency,
       child: ExpansionTile(
+        // 收起的工具组不创建单项控件，也不序列化大型输出；首次展开后保留内部阅读状态。
+        maintainState: true,
+        onExpansionChanged: (value) {
+          if (value && !opened) setState(() => opened = true);
+        },
         tilePadding: const EdgeInsets.symmetric(horizontal: 4),
         dense: true,
         visualDensity: VisualDensity.compact,
@@ -1179,7 +1319,10 @@ class ToolGroup extends StatelessWidget {
               : Icons.terminal,
           size: 18,
         ),
-        children: [for (final item in items) _tool(context, item)],
+        children: [
+          if (opened)
+            for (final item in items) _tool(context, item),
+        ],
       ),
     ),
   );

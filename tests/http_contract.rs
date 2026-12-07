@@ -26,6 +26,85 @@ use tokio_tungstenite::{
 const TOKEN: &str = "http-contract-fixture-private-token-123456789";
 const PASSWORD: &str = "only-for-rust-http-contract-2026";
 
+/// 重放长会话的数据形状：首屏只读五轮摘要，完整工具历史必须通过显式展开分页获取。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_history_summary_is_small_and_items_are_loaded_on_demand() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let rows = (0..22).map(|index| json!({"id":format!("turn-{index}"),"status":"completed","items":[
+        {"id":format!("user-{index}"),"type":"userMessage","content":[{"type":"text","text":"测试请求"}]},
+        {"id":format!("tool-{index}"),"type":"commandExecution","status":"completed","aggregatedOutput":"x".repeat(256*1024)},
+        {"id":format!("answer-{index}"),"type":"agentMessage","text":"测试回复"}
+    ]})).collect();
+    app.backend
+        .state
+        .lock()
+        .unwrap()
+        .turns
+        .insert("history-00".into(), rows);
+    let page = ok_json(
+        app.get("/api/threads/history-00?view=summary", &cookie)
+            .await,
+    )
+    .await;
+    assert_eq!(page["turns"].as_array().unwrap().len(), 5);
+    assert!(
+        serde_json::to_vec(&page).unwrap().len() < 32 * 1024,
+        "首屏不得混入完整工具日志"
+    );
+    assert_eq!(page["turns"][0]["id"], "turn-4");
+    assert_eq!(app.backend.count("thread/items/list"), 0);
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let older = ok_json(
+        app.get(
+            &format!("/api/threads/history-00/turns?view=summary&cursor={cursor}"),
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(older["data"].as_array().unwrap().len(), 10);
+    assert_eq!(older["data"][0]["id"], "turn-14");
+    let items = ok_json(
+        app.get("/api/threads/history-00/turns/turn-0/items", &cookie)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        items["data"][1]["aggregatedOutput"].as_str().unwrap().len(),
+        256 * 1024
+    );
+    let call = app
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .find(|call| call["method"] == "thread/items/list")
+        .unwrap()
+        .clone();
+    assert_eq!(call["params"]["turnId"], "turn-0");
+    assert_eq!(call["params"]["limit"], 20);
+    // 空 Cookie 仍受统一鉴权保护；无效轮次不能被拼接为其他 RPC 目标。
+    assert_eq!(
+        app.get("/api/threads/history-00/turns/turn-0/items", "")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.get("/api/threads/history-00/turns/invalid.turn/items", &cookie)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // 不识别摘要能力的旧客户端仍可通过原接口读取完整轮次。
+    let legacy = ok_json(app.get("/api/threads/history-00", &cookie).await).await;
+    assert_eq!(legacy["turns"].as_array().unwrap().len(), 20);
+    app.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn window_ready_links_authenticate_and_shutdown_releases_listener() {
     // 穿过真实鉴权与监听器，保证窗口拿到当前口令，停止后能立即重新绑定同一端口。
@@ -1204,7 +1283,59 @@ fn handle_rpc(
                 if thread_id.starts_with("history-") { vec![json!({"id":"historic-turn","status":"completed","items":[{"type":"agentMessage","id":"old-message","text":"已有历史可读"}]})] }
                 else { Vec::new() }
             });
-            json!({"data":turns,"nextCursor":null})
+            // 模拟真实上游的轮次分页和摘要投影，防止网关在手机首屏误取完整工具输出。
+            let offset = params["cursor"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("turn-offset-"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let limit = params["limit"].as_u64().unwrap_or(20) as usize;
+            let next =
+                (offset + limit < turns.len()).then(|| format!("turn-offset-{}", offset + limit));
+            let rows = turns
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|mut turn| {
+                    if params["itemsView"] == "summary" {
+                        turn["items"] = json!(turn["items"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|item| matches!(
+                                item["type"].as_str(),
+                                Some("userMessage" | "agentMessage")
+                            ))
+                            .cloned()
+                            .collect::<Vec<_>>());
+                        turn["itemsView"] = json!("summary");
+                    } else if params["itemsView"] == "notLoaded" {
+                        turn["items"] = json!([]);
+                    }
+                    turn
+                })
+                .collect::<Vec<_>>();
+            json!({"data":rows,"nextCursor":next})
+        }
+        "thread/items/list" => {
+            // 工具详情严格绑定会话和轮次；同一轮内部继续使用上游游标分段读取。
+            let turn = state
+                .turns
+                .get(params["threadId"].as_str().unwrap())
+                .and_then(|rows| rows.iter().find(|row| row["id"] == params["turnId"]));
+            let items = turn
+                .and_then(|t| t["items"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            let offset = params["cursor"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("item-offset-"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let limit = params["limit"].as_u64().unwrap_or(20) as usize;
+            let next =
+                (offset + limit < items.len()).then(|| format!("item-offset-{}", offset + limit));
+            json!({"data":items.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"nextCursor":next})
         }
         "thread/start" => {
             state.creates += 1;

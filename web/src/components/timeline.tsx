@@ -12,7 +12,7 @@ import { userMessageParts } from '@/lib/user-message';
 import { actions, isThreadActive, threadCapabilities } from '@/lib/controller';
 import { completedTurnId } from '@/lib/thread-activity';
 import { copyText } from '@/lib/clipboard';
-import type { RecordData, WorkbenchState } from '@/lib/types';
+import type { RecordData, Turn, WorkbenchState } from '@/lib/types';
 
 /** 协议内容始终作为数据渲染：未知工具仅展示文本，禁止把后端返回值拼入 HTML。 */
 function readable(value: unknown): string {
@@ -214,6 +214,49 @@ function ActivityGroup({ entries, cwd }: { entries: ActivityEntry[]; cwd?: strin
   </Collapsible>;
 }
 
+/** 摘要与执行过程分别读取；折叠时不请求网络、不挂载完整历史或解析工具输出。 */
+function TurnHistoryPanel({ turn, state }: { turn: Turn; state: WorkbenchState }) {
+  const [open, setOpen] = useState(false);
+  const history = state.turnHistory?.[turn.id];
+  useEffect(() => {
+    if (open && !history) void actions.loadTurnHistory(turn.id);
+  }, [open, history, turn.id]);
+  const visibleIds = new Set((turn.items || []).map(item => item.id));
+  const extra = (history?.items || []).filter(item => !visibleIds.has(item.id));
+  return <Collapsible open={open} onOpenChange={setOpen} className="min-w-0 rounded-xl border border-border/75 bg-muted/20">
+    <CollapsibleTrigger className="flex min-h-12 w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <History className="size-4 shrink-0" aria-hidden="true" /><span className="flex-1">查看执行过程</span><ChevronDown className={'size-4 transition-transform ' + (open ? 'rotate-180' : '')} aria-hidden="true" />
+    </CollapsibleTrigger>
+    <CollapsibleContent>
+      {open && <div className="min-w-0 space-y-3 border-t p-3">
+        {timelineBlocks(extra).map(block => renderTimelineBlock(block, state.selected?.cwd, turn.id + ':history'))}
+        {history?.loading && <p role="status" className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />正在读取执行过程…</p>}
+        {history?.error && <div role="alert" className="text-sm text-destructive"><p>{history.error}</p><Button variant="ghost" className="min-h-12" onClick={() => void actions.loadTurnHistory(turn.id)}>重试读取执行过程</Button></div>}
+        {!history?.loading && !history?.error && history?.nextCursor && <Button variant="ghost" className="min-h-12" onClick={() => void actions.loadTurnHistory(turn.id)}>加载更多过程</Button>}
+        {history?.loaded && !history.loading && !history.error && !history.nextCursor && !extra.length && <p className="text-sm text-muted-foreground">本轮没有额外的执行过程。</p>}
+      </div>}
+    </CollapsibleContent>
+  </Collapsible>;
+}
+
+/** 主正文和分页详情复用相同的安全渲染器；原始工具顺序与稳定实例身份均保留。 */
+function renderTimelineBlock(block: TimelineBlock, cwd: string | undefined, prefix: string) {
+  return <div key={block.key} data-timeline-item={prefix + ':' + block.key} className="min-w-0">
+    {block.kind === 'message' ? <TimelineItem item={block.item} cwd={cwd} /> : <ActivityGroup entries={block.entries} cwd={cwd} />}
+  </div>;
+}
+function TurnContent({ turn, state }: { turn: Turn; state: WorkbenchState }) {
+  const blocks = timelineBlocks(turn.items || []);
+  const insertion = blocks.findIndex(block => block.kind !== 'message' || block.item.type !== 'userMessage');
+  const children: ReactNode[] = [];
+  blocks.forEach((block, index) => {
+    if (turn.itemsView === 'summary' && index === insertion) children.push(<TurnHistoryPanel key="history" turn={turn} state={state} />);
+    children.push(renderTimelineBlock(block, state.selected?.cwd, turn.id));
+  });
+  if (turn.itemsView === 'summary' && insertion === -1) children.push(<TurnHistoryPanel key="history" turn={turn} state={state} />);
+  return children;
+}
+
 function TimelineItem({ item, cwd }: { item: RecordData; cwd?: string }) {
   const user = item.type === 'userMessage';
   const parts = user && Array.isArray(item.content) ? userMessageParts(item.content, cwd) : null;
@@ -392,9 +435,7 @@ export function Timeline({ state }: { state: WorkbenchState }) {
           {state.loadingOlder ? <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" /> : <History className="size-4" />}{state.loadingOlder ? '正在读取较早记录' : '加载更早的记录'}
         </Button></div>}
         {state.selected && state.turns.map(turn => <div key={threadId + ':' + turn.id} data-turn-id={turn.id} className="min-w-0 space-y-4">
-          {timelineBlocks(turn.items || []).map(block => <div key={block.key} data-timeline-item={turn.id + ':' + block.key} className="min-w-0">
-            {block.kind === 'message' ? <TimelineItem item={block.item} cwd={state.selected?.cwd} /> : <ActivityGroup entries={block.entries} cwd={state.selected?.cwd} />}
-          </div>)}
+          <TurnContent turn={turn} state={state} />
           {['interrupted', 'failed'].includes(turn.status || '') && <div className={'flex items-start gap-2 text-xs ' + (turn.status === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>
             {turn.status === 'failed' ? <TriangleAlert className="mt-0.5 size-3.5 shrink-0" /> : <StopCircle className="size-3.5 shrink-0" />}<span className="[overflow-wrap:anywhere]">{turn.status === 'failed' ? '本轮执行失败' + (turn.error?.message ? '：' + turn.error.message : '') : '本轮已停止'}</span>
           </div>}

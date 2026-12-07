@@ -86,6 +86,62 @@ afterEach(async () => {
 });
 
 describe('React 控制层迁移后的网络与恢复合同', () => {
+  it('摘要首屏不读取工具详情，主动展开按轮分页并发去重，失败保留游标可重试', async () => {
+    await start();
+    routes.set('/api/threads/thread-one', url => {
+      expect(url.searchParams.get('view')).toBe('summary');
+      return json({ thread: writable, turns: [{ id: 'turn', itemsView: 'summary', items: [{ id: 'answer', type: 'agentMessage', text: '最终回复' }] }], requests: [] });
+    });
+    await controller.actions.selectThread(writable.id);
+    expect(calls.some(call => call.path.endsWith('/items'))).toBe(false);
+    const pending = deferred<Response>();
+    const path = '/api/threads/thread-one/turns/turn/items';
+    routes.set(path, () => pending.promise);
+    const reading = controller.actions.loadTurnHistory('turn');
+    await controller.actions.loadTurnHistory('turn');
+    pending.resolve(json({ data: [{ id: 'tool', type: 'commandExecution', aggregatedOutput: 'x'.repeat(100000) }], nextCursor: 'second' }));
+    await reading;
+    expect(calls.filter(call => call.path === path)).toHaveLength(1);
+    routes.set(path, () => json({ error: '暂时不可用' }, 503));
+    await controller.actions.loadTurnHistory('turn');
+    expect(controller.useWorkbench().turnHistory?.turn.nextCursor).toBe('second');
+    routes.set(path, url => { expect(url.searchParams.get('cursor')).toBe('second'); return json({ data: [{ id: 'next', type: 'agentMessage', text: '中间说明' }], nextCursor: null }); });
+    await controller.actions.loadTurnHistory('turn');
+    expect(controller.useWorkbench().turnHistory?.turn.items).toHaveLength(2);
+    expect(controller.useWorkbench().turnHistory?.turn.items[0].aggregatedOutput).toHaveLength(100000);
+    expect(controller.useWorkbench().turns[0].items?.[0].text).toBe('最终回复');
+  });
+
+  it('切换会话 A→B→A 后丢弃旧详情，摘要刷新不会覆盖在途流式文字', async () => {
+    await start(); await select();
+    const pending = deferred<Response>();
+    routes.set('/api/threads/thread-one/turns/turn/items', () => pending.promise);
+    const reading = controller.actions.loadTurnHistory('turn');
+    await select({ ...writable, id: 'other' }); await select();
+    pending.resolve(json({ data: [{ id: 'old-tool' }] })); await reading;
+    expect(controller.useWorkbench().turnHistory).toEqual({});
+    const detail = deferred<Response>();
+    routes.set('/api/threads/thread-one', () => detail.promise);
+    const refreshing = controller.actions.retryDetail();
+    streams.at(-1)!.message({ kind: 'protocol', method: 'item/agentMessage/delta', params: { threadId: writable.id, turnId: 'turn', itemId: 'answer', delta: '较新的文字' } });
+    detail.resolve(json({ thread: writable, turns: [{ id: 'turn', itemsView: 'summary', items: [{ id: 'answer', type: 'agentMessage', text: '较旧的文字' }] }] }));
+    await refreshing;
+    expect(controller.useWorkbench().turns[0].items?.[0].text).toBe('较新的文字');
+  });
+
+  it('加载旧摘要后后台校准保留旧页与分页位置', async () => {
+    await start();
+    routes.set('/api/threads/thread-one', () => json({ thread: writable, turns: [{ id: 'recent', itemsView: 'summary', items: [] }], nextCursor: 'older' }));
+    routes.set('/api/threads/thread-one/turns', url => {
+      expect(url.searchParams.get('view')).toBe('summary');
+      return json({ data: [{ id: 'old', itemsView: 'summary', items: [] }], nextCursor: null });
+    });
+    await controller.actions.selectThread(writable.id);
+    await controller.actions.loadOlderTurns();
+    await controller.actions.retryDetail();
+    expect(controller.useWorkbench().turns.map(turn => turn.id)).toEqual(['old', 'recent']);
+    expect(controller.useWorkbench().turnCursor).toBeNull();
+  });
   it('仅附件消息先上传再发送，重复点击不会多传，成功后清除本次附件', async () => {
     await start(); await select();
     controller.actions.addAttachments([new File(['中文正文'], '说明.txt', { type: 'text/plain' })]);

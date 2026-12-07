@@ -945,6 +945,44 @@ void main() {
     w.setForeground(false);
     expect(w.connected, isFalse);
   });
+  test('摘要校准保留已收到的正文和工具流式条目', () async {
+    planTurns = [
+      {
+        'id': 'live',
+        'status': 'inProgress',
+        'itemsView': 'summary',
+        'items': <Json>[],
+      },
+    ];
+    await w.select('thread-a');
+    await event({
+      'kind': 'protocol',
+      'method': 'item/agentMessage/delta',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'live',
+        'itemId': 'message',
+        'delta': '实时正文',
+      },
+    });
+    await event({
+      'kind': 'protocol',
+      'method': 'item/commandExecution/outputDelta',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'live',
+        'itemId': 'tool',
+        'delta': '实时日志',
+      },
+    });
+    await waitFor(() => objects(w.turns.last['items']).length == 2);
+    await w.refreshDetail();
+    expect(
+      objects(w.turns.last['items']).map((item) => item['id']),
+      containsAll(['message', 'tool']),
+    );
+    expect(objects(w.turns.last['items']).first['text'], '实时正文');
+  });
   test('不同主机和不同会话的草稿分开保存', () async {
     await w.select('thread-a');
     w.setDraft('A 草稿');

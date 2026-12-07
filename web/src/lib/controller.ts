@@ -26,6 +26,9 @@ let sessionGeneration = 0;
 let detailGeneration = 0;
 let listGeneration = 0;
 let olderGeneration = 0;
+let historyGeneration = 0;
+let liveRevision = 0;
+let hasOlderHistory = false;
 let detailController: AbortController | null = null;
 let detailRefreshQueued = false;
 let detailTimer: ReturnType<typeof setTimeout> | undefined;
@@ -195,9 +198,11 @@ async function api(path: string, options: ApiOptions = {}): Promise<RecordData> 
   }
 }
 function cancelDetail(): void {
+  historyGeneration++;
+  hasOlderHistory = false;
   clearTimeout(detailTimer); detailGeneration++; olderGeneration++;
   detailController?.abort(); detailController = null; detailRefreshQueued = false;
-  update({ loadingDetail: false, loadingOlder: false });
+  update({ loadingDetail: false, loadingOlder: false, turnHistory: {} });
 }
 function showLogin(): void {
   uploadController?.abort(); uploadController = null;
@@ -339,10 +344,11 @@ async function refreshDetail(): Promise<void> {
   if (state.loadingDetail) { detailRefreshQueued = true; return; }
   const threadId = state.selected.id;
   const generation = ++detailGeneration;
+  const revision = liveRevision;
   const controller = new AbortController(); detailController = controller;
   update({ loadingDetail: true });
   try {
-    const result = await api(`/api/threads/${encodeURIComponent(threadId)}`, { signal: controller.signal });
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}?view=summary`, { signal: controller.signal });
     if (generation !== detailGeneration || state.selected?.id !== threadId) return;
     const requests: RequestItem[] = (result.requests || []).map((request: RequestItem) => ({ ...request, id: String(request.id) }));
     const previousError = state.detailError;
@@ -354,7 +360,7 @@ async function refreshDetail(): Promise<void> {
     update({
       selected,
       threads: state.threads.map(thread => thread.id === threadId ? { ...thread, ...selected } : thread),
-      turns: result.turns || [], turnCursor: result.nextCursor || null, detailError: '',
+      turns: mergeHistorySnapshot(result.turns || [], revision !== liveRevision), turnCursor: hasOlderHistory ? state.turnCursor : result.nextCursor || null, detailError: '',
       requests: [...state.requests.filter(request => request.threadId !== threadId), ...requests],
       notice: previousError && state.notice?.message === previousError ? null : state.notice,
     });
@@ -383,13 +389,47 @@ async function loadOlderTurns(): Promise<void> {
   const generation = ++olderGeneration; const detail = detailGeneration;
   update({ loadingOlder: true });
   try {
-    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/turns?cursor=${encodeURIComponent(cursor)}`);
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/turns?view=summary&cursor=${encodeURIComponent(cursor)}`);
     if (state.selected?.id !== threadId || generation !== olderGeneration || detail !== detailGeneration) return;
+    hasOlderHistory = true;
     update({ turns: mergeById<Turn>([...(result.data || []), ...state.turns]), turnCursor: result.nextCursor || null });
   } catch (error) {
     if (generation === olderGeneration && state.selected?.id === threadId) throw error;
   } finally {
     if (generation === olderGeneration && state.selected?.id === threadId) update({ loadingOlder: false });
+  }
+}
+
+/** 摘要刷新不能覆盖请求期间或此前已显示的流式工具与正文；旧主机的完整快照仍可直接显示。 */
+function mergeHistorySnapshot(snapshot: Turn[], preserveLive: boolean): Turn[] {
+  const merged = snapshot.map(turn => {
+    const previous = state.turns.find(value => value.id === turn.id);
+    if (!previous || (turn.itemsView !== 'summary' && !preserveLive)) return turn;
+    return { ...turn, items: mergeById((preserveLive ? [...(turn.items || []), ...(previous.items || [])]
+      : [...(previous.items || []), ...(turn.items || [])]) as (RecordData & { id: string })[]) };
+  });
+  // 摘要后台刷新不撤掉已翻出的历史；分页游标仍指向用户读到的最早一页。
+  if (hasOlderHistory) return mergeById([...state.turns, ...merged]);
+  return preserveLive ? [...merged, ...state.turns.filter(turn => !snapshot.some(value => value.id === turn.id))] : merged;
+}
+
+/** 用户展开才请求该轮；分页、重试和在途去重共用状态，世代与对象身份阻止旧会话响应回填。 */
+async function loadTurnHistory(turnId: string): Promise<void> {
+  if (!state.selected || state.phase !== 'ready') return;
+  const previous = state.turnHistory?.[turnId] || { items: [], loaded: false, loading: false, nextCursor: null, error: '' };
+  if (previous.loading || (previous.loaded && !previous.nextCursor)) return;
+  const threadId = state.selected.id; const session = sessionGeneration; const generation = historyGeneration;
+  const pending = { ...previous, loading: true, error: '' };
+  update({ turnHistory: { ...state.turnHistory, [turnId]: pending } });
+  const current = () => session === sessionGeneration && generation === historyGeneration
+    && state.selected?.id === threadId && state.turnHistory?.[turnId] === pending;
+  try {
+    const query = previous.nextCursor ? `?cursor=${encodeURIComponent(previous.nextCursor)}` : '';
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/items${query}`);
+    if (!current()) return;
+    update({ turnHistory: { ...state.turnHistory, [turnId]: { items: mergeById([...(previous.items || []), ...(result.data || [])]), loaded: true, loading: false, nextCursor: result.nextCursor || null, error: '' } } });
+  } catch {
+    if (current()) update({ turnHistory: { ...state.turnHistory, [turnId]: { ...previous, loading: false, error: '读取执行过程失败，请重试。' } } });
   }
 }
 
@@ -588,6 +628,7 @@ function mergeTurn(turns: Turn[], id: string, incoming: Partial<Turn> = {}): Tur
   return turns.some(turn => turn.id === id) ? turns.map(turn => turn.id === id ? merged : turn) : [...turns, merged];
 }
 function processProtocol(method: string, params: RecordData): void {
+  liveRevision++;
   const threadId = params.threadId || params.thread?.id;
   if (['turn/started', 'turn/completed'].includes(method)) {
     const turn = params.turn || { id: params.turnId, status: method === 'turn/started' ? 'inProgress' : undefined };
@@ -620,6 +661,9 @@ function processProtocol(method: string, params: RecordData): void {
   else if (method === 'turn/started' || method === 'turn/completed') {
     const turn: Turn = params.turn || { id: params.turnId };
     if (!turn.id) return;
+    // 轮次阶段切换使已读取的详情失效；仍展开的面板会重新读取，其余保持按需。
+    const history = { ...state.turnHistory }; delete history[turn.id];
+    update({ turnHistory: history });
     turns = mergeTurn(turns, turn.id, turn);
     if (method === 'turn/started') { selected.activeTurnId = turn.id; selected.status = 'active'; }
     else {
@@ -780,6 +824,7 @@ export const actions = {
   loadMoreThreads: () => safe(() => loadThreads(true)),
   selectThread: (id: string) => safe(() => selectThread(id)),
   loadOlderTurns: () => safe(loadOlderTurns),
+  loadTurnHistory,
   setDraft(draft: string): void { update({ draft }); saveDraft(); },
   addAttachments(files: File[]): void {
     const thread = state.selected;

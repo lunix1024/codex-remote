@@ -3,6 +3,8 @@ export type RecordData = Record<string, any>;
 export interface Project extends RecordData { id: string; name: string; path?: string }
 export interface Thread extends RecordData { id: string; title?: string; preview?: string; status?: any; capabilities?: Record<string, boolean> }
 export interface Turn extends RecordData { id: string; items?: RecordData[]; status?: string }
+/** 单轮详情的独立读取状态，避免将摘要和已分页的完整历史混成同一个数组。 */
+export interface TurnHistory { items: RecordData[]; loaded: boolean; loading: boolean; nextCursor: string | null; error: string }
 export interface RequestItem extends RecordData { id: string; threadId: string; method: string; params: RecordData; status?: string }
 export interface Operation extends RecordData { id: string; kind: string; threadId?: string; text?: string }
 export interface Notice { message: string; kind: 'info' | 'error'; operationId?: string; canRelease?: boolean }
@@ -16,5 +18,6 @@ export interface WorkbenchState {
   newDialogOpen: boolean; newProjectId: string; newError: string; creating: boolean; sidebarOpen: boolean;
   sessionOptions: RecordData; newSettings: RecordData; loadingOptions: boolean;
   attachments?: import('./outgoing-attachments').OutgoingAttachment[];
+  turnHistory?: Record<string, TurnHistory>;
   upload?: { threadId: string; label: string } | null;
 }

@@ -4,10 +4,10 @@ import { Timeline } from './timeline';
 import { Requests } from './requests';
 import type { RequestItem, WorkbenchState } from '@/lib/types';
 
-const calls = vi.hoisted(() => ({ respond: vi.fn(), older: vi.fn(), retry: vi.fn() }));
+const calls = vi.hoisted(() => ({ respond: vi.fn(), older: vi.fn(), retry: vi.fn(), history: vi.fn() }));
 vi.mock('@/lib/controller', async importOriginal => {
   const original = await importOriginal<typeof import('@/lib/controller')>();
-  return { ...original, actions: { ...original.actions, respondToRequest: calls.respond, loadOlderTurns: calls.older, retryDetail: calls.retry } };
+  return { ...original, actions: { ...original.actions, respondToRequest: calls.respond, loadOlderTurns: calls.older, retryDetail: calls.retry, loadTurnHistory: calls.history } };
 });
 
 /** 使用真实 shadcn/Radix 与控制层的纯能力判断，只替换网络动作，不接触桌面或模型。 */
@@ -29,11 +29,27 @@ beforeEach(() => {
   calls.respond.mockReset().mockResolvedValue(undefined);
   calls.older.mockReset().mockResolvedValue(undefined);
   calls.retry.mockReset().mockResolvedValue(undefined);
+  calls.history.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('会话内容与本机输出的安全展示', () => {
+  it('摘要只有主动展开才读取详情，已显示的回答不重复，分页和重试都有可触达入口', async () => {
+    const value = snapshot({ turns: [{ id: 'turn', itemsView: 'summary', items: [{ id: 'answer', type: 'agentMessage', text: '最终回复' }] }] });
+    const { rerender } = render(<Timeline state={value} />);
+    expect(calls.history).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '查看执行过程' }));
+    await waitFor(() => expect(calls.history).toHaveBeenCalledWith('turn'));
+    const history = { items: [{ id: 'answer', type: 'agentMessage', text: '最终回复' }, { id: 'tool', type: 'commandExecution', status: 'completed', aggregatedOutput: '工具结果' }], loaded: true, loading: false, nextCursor: 'second', error: '' };
+    rerender(<Timeline state={{ ...value, turnHistory: { turn: history } }} />);
+    expect(screen.getAllByText('最终回复')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '加载更多过程' }));
+    expect(calls.history).toHaveBeenCalledTimes(2);
+    rerender(<Timeline state={{ ...value, turnHistory: { turn: { ...history, error: '读取执行过程失败，请重试。' } } }} />);
+    fireEvent.click(screen.getByRole('button', { name: '重试读取执行过程' }));
+    expect(calls.history).toHaveBeenCalledTimes(3);
+  });
   it('渲染 Markdown 但不执行 HTML、不加载外部图片，也不创建危险协议链接', () => {
     const text = '**重点** [网页](https://example.com/help) [危险](javascript:alert(1)) ![远程图](https://example.com/track.png)\n<script>alert(1)</script>\n```js\nconst value = 1;\n```';
     const { container } = render(<Timeline state={snapshot({ turns: [{ id: 'turn', items: [{ id: 'answer', type: 'agentMessage', text }, { id: 'hidden', type: 'reasoning', text: '不应该展示的推理' }] }] })} />);

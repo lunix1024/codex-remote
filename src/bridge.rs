@@ -630,7 +630,8 @@ impl Bridge {
             .rpc
             .call(
                 "thread/turns/list",
-                json!({"threadId":id,"limit":1,"itemsView":"full"}),
+                // 列表只需要轮次编号与状态，不为未打开的会话读取工具日志和正文。
+                json!({"threadId":id,"limit":1,"itemsView":"notLoaded"}),
             )
             .await
         else {
@@ -764,6 +765,13 @@ impl Bridge {
         Ok(())
     }
     pub async fn turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+        self.history_page(id, cursor, false).await
+    }
+    /// 新客户端显式选择轻量历史；旧客户端继续使用原来的完整轮次接口。
+    pub async fn summary_turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+        self.history_page(id, cursor, true).await
+    }
+    async fn history_page(&self, id: &str, cursor: Option<&str>, summary: bool) -> Result<Value> {
         self.require_connected()?;
         let epoch = self.rpc.epoch();
         let (generation, activity_revision) = {
@@ -773,7 +781,18 @@ impl Bridge {
                 state.activity.get(id).map_or(0, |value| value.revision),
             )
         };
-        let mut params = json!({"threadId":id,"limit":20,"itemsView":"full"});
+        // 首屏五轮足够建立阅读上下文，上翻再取十轮；摘要投影由上游完成，
+        // 不能先拉完整日志再在网关裁剪，否则上游解析和传输成本仍然存在。
+        let limit = if summary {
+            if cursor.is_none() {
+                5
+            } else {
+                10
+            }
+        } else {
+            20
+        };
+        let mut params = json!({"threadId":id,"limit":limit,"itemsView":if summary { "summary" } else { "full" }});
         if let Some(cursor) = cursor {
             params["cursor"] = json!(cursor);
         }
@@ -823,6 +842,28 @@ impl Bridge {
         )
     }
     pub async fn detail(&self, id: &str) -> Result<Value> {
+        self.read_detail(id, false).await
+    }
+    pub async fn summary_detail(&self, id: &str) -> Result<Value> {
+        self.read_detail(id, true).await
+    }
+    /// 执行过程按轮分页，透传上游不透明游标，不缓存或截断用户的原始内容。
+    pub async fn turn_items(&self, id: &str, turn: &str, cursor: Option<&str>) -> Result<Value> {
+        self.require_connected()?;
+        let epoch = self.rpc.epoch();
+        let generation = self.state.lock().await.generation;
+        let mut params = json!({"threadId":id,"turnId":turn,"limit":20,"sortDirection":"asc"});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let page = self.rpc.call("thread/items/list", params).await?;
+        self.verify_generation(epoch, generation).await?;
+        let rows = page["data"]
+            .as_array()
+            .ok_or_else(|| AppError::new(502, "Codex 返回的执行过程格式无效"))?;
+        Ok(json!({"data":rows,"nextCursor":page["nextCursor"]}))
+    }
+    async fn read_detail(&self, id: &str, summary: bool) -> Result<Value> {
         self.require_connected()?;
         self.sync_loaded().await?;
         let read = self
@@ -830,7 +871,7 @@ impl Bridge {
             .call("thread/read", json!({"threadId":id,"includeTurns":false}))
             .await?;
         self.watch(id).await?;
-        let page = match self.turns(id, None).await {
+        let page = match self.history_page(id, None, summary).await {
             Ok(page) => page,
             Err(error)
                 if self.state.lock().await.subscribed.contains(id)
@@ -855,6 +896,7 @@ impl Bridge {
         if thread["name"]
             .as_str()
             .is_none_or(|name| name.trim().is_empty())
+            && !summary
             && page["nextCursor"].is_null()
             && self.require_managed(id).await.is_ok()
         {

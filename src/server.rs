@@ -464,7 +464,11 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             return Err(AppError::new(404, "接口不存在"));
         }
         if method == "GET" && segments.len() == 3 {
-            return Ok(json_response(state.bridge.detail(&id).await?));
+            return Ok(json_response(if query["view"] == "summary" {
+                state.bridge.summary_detail(&id).await?
+            } else {
+                state.bridge.detail(&id).await?
+            }));
         }
         if method == "POST" && segments.len() == 5 && segments[3] == "attachments" {
             state.bridge.require_attachment_target(&id).await?;
@@ -531,8 +535,35 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             ));
         }
         if method == "GET" && segments.len() == 4 && segments[3] == "turns" {
+            return Ok(json_response(if query["view"] == "summary" {
+                state
+                    .bridge
+                    .summary_turns(&id, query["cursor"].as_str())
+                    .await?
+            } else {
+                state.bridge.turns(&id, query["cursor"].as_str()).await?
+            }));
+        }
+        // 与所有历史读取共用现有登录鉴权；轮次标识只作为结构化 RPC 参数传递。
+        if method == "GET"
+            && segments.len() == 6
+            && segments[3] == "turns"
+            && segments[5] == "items"
+        {
+            let turn = segments[4];
+            if turn.is_empty()
+                || turn.len() > 128
+                || !turn
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(AppError::new(400, "轮次编号格式无效"));
+            }
             return Ok(json_response(
-                state.bridge.turns(&id, query["cursor"].as_str()).await?,
+                state
+                    .bridge
+                    .turn_items(&id, turn, query["cursor"].as_str())
+                    .await?,
             ));
         }
         if method == "POST" && segments.len() == 4 && ["send", "interrupt"].contains(&segments[3]) {
