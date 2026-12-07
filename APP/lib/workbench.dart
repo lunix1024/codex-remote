@@ -110,6 +110,9 @@ class Workbench extends ChangeNotifier {
 
   /// 仅缓存当前打开会话中由用户主动展开的轮次；切换会话时释放，避免工具日志长期占用内存。
   final Map<String, Json> turnHistory = {};
+
+  /// 单条工具正文只在用户点击后进入内存；与当前会话同生命周期，绝不写入偏好或磁盘。
+  final Map<String, Json> itemDetails = {};
   int _historyGeneration = 0;
   bool _hasOlderHistory = false;
   Json status = {};
@@ -253,6 +256,7 @@ class Workbench extends ChangeNotifier {
     notice = '';
     emit();
     final generation = ++_session;
+    itemDetails.clear();
     try {
       // 所有登录入口统一拆分链接；链接中明确携带的 Token 优先于已记住或手填的旧口令。
       final connection = connectionInput(input);
@@ -341,6 +345,7 @@ class Workbench extends ChangeNotifier {
     loadingOptions = false;
     _olderRequest++;
     _session++;
+    itemDetails.clear();
     _list++;
     _detail++;
     _stopEvents();
@@ -655,6 +660,7 @@ class Workbench extends ChangeNotifier {
     _historyGeneration++;
     _hasOlderHistory = false;
     turnHistory.clear();
+    itemDetails.clear();
     _preparation++;
     preparingSend = false;
     uploadLabel = '';
@@ -688,7 +694,7 @@ class Workbench extends ChangeNotifier {
     emit();
     try {
       final result = await api!.json(
-        '/api/threads/${Uri.encodeComponent(id)}?view=summary',
+        '/api/threads/${Uri.encodeComponent(id)}?view=timeline',
       );
       if (session != _session || generation != _detail) return;
       // 模式通知或执行回执若晚于详情请求，旧快照不能把普通模式恢复成 Plan。
@@ -758,7 +764,7 @@ class Workbench extends ChangeNotifier {
     await guard(() async {
       try {
         final result = await api!.json(
-          '/api/threads/$id/turns?${Uri(queryParameters: {'cursor': turnCursor!, 'view': 'summary'}).query}',
+          '/api/threads/$id/turns?${Uri(queryParameters: {'cursor': turnCursor!, 'view': 'timeline'}).query}',
         );
         if (generation != _detail || selected?['id'] != id) return;
         turns = _merge([...objects(result['data']), ...turns]);
@@ -783,7 +789,8 @@ class Workbench extends ChangeNotifier {
     final merged = [
       for (final turn in snapshot)
         if (previous[turn['id']] case final Json old
-            when turn['itemsView'] == 'summary' || preserveLive)
+            when ['summary', 'timeline'].contains(turn['itemsView']) ||
+                preserveLive)
           {
             ...turn,
             'items': _merge(
@@ -856,6 +863,62 @@ class Workbench extends ChangeNotifier {
         ...previous,
         'loading': false,
         'error': '读取执行过程失败，请重试。',
+      };
+    }
+    emit();
+  }
+
+  /// 只读取点击的条目；同一请求去重，身份与世代校验拦截跨会话和过期事件的响应。
+  Future<void> loadItemDetail(String turnId, String itemId) async {
+    if (!ready || selected == null || api == null) return;
+    final key = '$turnId/$itemId', previous = itemDetails['$turnId/$itemId'];
+    if (previous?['loading'] == true || previous?['loaded'] == true) return;
+    final id = selected!['id'],
+        session = _session,
+        generation = _historyGeneration;
+    final pending = <String, dynamic>{
+      'loading': true,
+      'loaded': false,
+      'error': '',
+    };
+    itemDetails[key] = pending;
+    emit();
+    try {
+      final record = objects(
+        turns.where((turn) => turn['id'] == turnId).firstOrNull?['items'],
+      ).where((item) => item['id'] == itemId).firstOrNull;
+      final query = record?.containsKey('detailBeforeId') == true
+          ? '?before=${Uri.encodeQueryComponent(record?['detailBeforeId']?.toString() ?? '')}'
+          : '';
+      final result = await api!.json(
+        '/api/threads/${Uri.encodeComponent(id)}/turns/${Uri.encodeComponent(turnId)}/items/${Uri.encodeComponent(itemId)}$query',
+      );
+      if (session != _session ||
+          generation != _historyGeneration ||
+          selected?['id'] != id ||
+          !identical(itemDetails[key], pending)) {
+        return;
+      }
+      final item = object(result['item']);
+      if (item['id'] != itemId) {
+        throw ApiException('执行记录不匹配，请重试。');
+      }
+      itemDetails[key] = {
+        'loading': false,
+        'loaded': true,
+        'item': item,
+        'error': '',
+      };
+    } catch (_) {
+      if (session != _session ||
+          generation != _historyGeneration ||
+          !identical(itemDetails[key], pending)) {
+        return;
+      }
+      itemDetails[key] = {
+        'loading': false,
+        'loaded': false,
+        'error': '读取工具详情失败，请重试。',
       };
     }
     emit();
@@ -1331,7 +1394,7 @@ class Workbench extends ChangeNotifier {
     final generation = _stream, client = api!;
     unawaited(() async {
       try {
-        await for (final event in client.events()) {
+        await for (final event in client.events(timeline: true)) {
           if (generation != _stream || !ready) return;
           streamConnected = true;
           final kind = event['kind'];
@@ -1473,6 +1536,7 @@ class Workbench extends ChangeNotifier {
       if (id == null) return;
       // 已完成快照与实时执行阶段不能共享旧详情；正在展开的界面会按需重新读取。
       turnHistory.remove(id);
+      itemDetails.removeWhere((key, _) => key.startsWith('$id/'));
       final previous =
           turns.where((t) => t['id'] == id).firstOrNull ??
           <String, dynamic>{'id': id, 'items': []};
@@ -1513,6 +1577,7 @@ class Workbench extends ChangeNotifier {
     Json? incoming;
     if (method == 'item/started' || method == 'item/completed') {
       incoming = object(params['item']);
+      itemDetails.remove('$turnId/${incoming['id']}');
       if (incoming['type'] == 'plan' && method == 'item/completed') {
         incoming = {...incoming, 'status': 'completed'};
       }
@@ -1527,6 +1592,7 @@ class Workbench extends ChangeNotifier {
           items.where((i) => i['id'] == id).firstOrNull ??
           {
             'id': id,
+            if (agent) 'phase': 'commentary',
             'type': plan
                 ? 'plan'
                 : agent
@@ -1569,6 +1635,7 @@ class Workbench extends ChangeNotifier {
     _disposed = true;
     codexInfo.dispose();
     _session++;
+    itemDetails.clear();
     _stopEvents();
     _searchTimer?.cancel();
     _detailTimer?.cancel();

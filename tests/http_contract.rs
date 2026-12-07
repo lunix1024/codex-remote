@@ -26,6 +26,71 @@ use tokio_tungstenite::{
 const TOKEN: &str = "http-contract-fixture-private-token-123456789";
 const PASSWORD: &str = "only-for-rust-http-contract-2026";
 
+/// 两层展开合同：首屏保留说明和标题，单条点击才返回完整正文；原生 entry 包装也要规范化。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_keeps_public_progress_and_loads_only_the_clicked_item() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    app.backend.state.lock().unwrap().turns.insert("history-00".into(),vec![json!({"id":"turn","status":"completed","durationMs":67000,"items":[
+        {"id":"user","type":"userMessage","content":[{"type":"text","text":"请求"}]},
+        {"id":"progress","type":"agentMessage","phase":"commentary","text":"过程说明必须完整保留"},
+        {"id":"tool","type":"commandExecution","status":"completed","command":"单条命令","aggregatedOutput":"x".repeat(1024*1024)},
+        {"id":"file","type":"fileChange","changes":[{"path":"only-on-click.txt","diff":"y".repeat(1024*1024)}]},
+        {"id":"final","type":"agentMessage","phase":"final_answer","text":"最终结果"}
+    ]})]);
+    let first = ok_json(
+        app.get("/api/threads/history-00?view=timeline", &cookie)
+            .await,
+    )
+    .await;
+    assert!(
+        serde_json::to_vec(&first).unwrap().len() < 8192,
+        "首屏不能携带工具正文"
+    );
+    assert_eq!(first["turns"][0]["itemsView"], "timeline");
+    assert_eq!(
+        first["turns"][0]["items"][1]["text"],
+        "过程说明必须完整保留"
+    );
+    assert!(first["turns"][0]["items"][2]
+        .get("aggregatedOutput")
+        .is_none());
+    assert_eq!(app.backend.count("thread/items/list"), 0);
+    assert_eq!(first["turns"][0]["items"][2]["detailBeforeId"], "progress");
+    let detail = ok_json(
+        app.get(
+            "/api/threads/history-00/turns/turn/items/tool?before=progress",
+            &cookie,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(detail["item"]["id"], "tool");
+    assert_eq!(
+        app.backend.count("thread/items/list"),
+        1,
+        "有锚点的工具点击只能读取目标一条"
+    );
+    assert_eq!(
+        detail["item"]["aggregatedOutput"].as_str().unwrap().len(),
+        1024 * 1024
+    );
+    assert!(!detail.to_string().contains("only-on-click.txt"));
+    let first_item = ok_json(
+        app.get("/api/threads/history-00/turns/turn/items/user", &cookie)
+            .await,
+    )
+    .await;
+    assert_eq!(first_item["item"]["id"], "user");
+    assert_eq!(
+        app.get("/api/threads/history-00/turns/turn/items/missing", &cookie)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    app.shutdown().await;
+}
+
 /// 重放长会话的数据形状：首屏只读五轮摘要，完整工具历史必须通过显式展开分页获取。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_history_summary_is_small_and_items_are_loaded_on_demand() {
@@ -1327,15 +1392,33 @@ fn handle_rpc(
                 .and_then(|t| t["items"].as_array())
                 .cloned()
                 .unwrap_or_default();
-            let offset = params["cursor"]
+            let anchor = params["cursor"]["itemId"]
                 .as_str()
-                .and_then(|s| s.strip_prefix("item-offset-"))
-                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|id| items.iter().position(|item| item["id"] == id));
+            if params["cursor"].is_object() && anchor.is_none() {
+                return Some(json!({"id":id,"error":{"code":-32600,"message":"item not found"}}));
+            }
+            if params["sortDirection"] == "desc" {
+                let previous = anchor
+                    .and_then(|position| position.checked_sub(1))
+                    .map(|position| json!({"turnId":params["turnId"],"item":items[position]}));
+                return Some(
+                    json!({"id":id,"result":{"data":previous.into_iter().collect::<Vec<_>>(),"nextCursor":null}}),
+                );
+            }
+            let offset = anchor
+                .map(|position| position + 1)
+                .or_else(|| {
+                    params["cursor"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("item-offset-"))
+                        .and_then(|s| s.parse::<usize>().ok())
+                })
                 .unwrap_or(0);
             let limit = params["limit"].as_u64().unwrap_or(20) as usize;
             let next =
                 (offset + limit < items.len()).then(|| format!("item-offset-{}", offset + limit));
-            json!({"data":items.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"nextCursor":next})
+            json!({"data":items.into_iter().skip(offset).take(limit).map(|item|json!({"turnId":params["turnId"],"item":item})).collect::<Vec<_>>(),"nextCursor":next})
         }
         "thread/start" => {
             state.creates += 1;

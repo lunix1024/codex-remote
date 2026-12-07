@@ -63,6 +63,15 @@ struct Activity {
     live: bool,
 }
 
+/// 条目失效只影响当前展开操作，不能把只读失败误报为发送结果未知。
+fn item_read_error(error: AppError) -> AppError {
+    if error.message.to_lowercase().contains("not found") {
+        AppError::new(404, "该条执行记录不存在，请刷新会话。")
+    } else {
+        error
+    }
+}
+
 fn activity_fingerprint(thread: &Value) -> String {
     json!([thread["updatedAt"], thread["status"]]).to_string()
 }
@@ -765,13 +774,16 @@ impl Bridge {
         Ok(())
     }
     pub async fn turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
-        self.history_page(id, cursor, false).await
+        self.history_page(id, cursor, "full").await
     }
     /// 新客户端显式选择轻量历史；旧客户端继续使用原来的完整轮次接口。
     pub async fn summary_turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
-        self.history_page(id, cursor, true).await
+        self.history_page(id, cursor, "summary").await
     }
-    async fn history_page(&self, id: &str, cursor: Option<&str>, summary: bool) -> Result<Value> {
+    pub async fn timeline_turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+        self.history_page(id, cursor, "timeline").await
+    }
+    async fn history_page(&self, id: &str, cursor: Option<&str>, view: &str) -> Result<Value> {
         self.require_connected()?;
         let epoch = self.rpc.epoch();
         let (generation, activity_revision) = {
@@ -781,9 +793,9 @@ impl Bridge {
                 state.activity.get(id).map_or(0, |value| value.revision),
             )
         };
-        // 首屏五轮足够建立阅读上下文，上翻再取十轮；摘要投影由上游完成，
-        // 不能先拉完整日志再在网关裁剪，否则上游解析和传输成本仍然存在。
-        let limit = if summary {
+        // 当前上游尚不能仅返回“全部公开文字+工具标题”，timeline 在主机投影后丢弃工具正文，
+        // 不缓存私密输出；五轮首屏限制上游读取范围，手机收到的始终只有轻量时间线。
+        let limit = if view != "full" {
             if cursor.is_none() {
                 5
             } else {
@@ -792,7 +804,7 @@ impl Bridge {
         } else {
             20
         };
-        let mut params = json!({"threadId":id,"limit":limit,"itemsView":if summary { "summary" } else { "full" }});
+        let mut params = json!({"threadId":id,"limit":limit,"itemsView":if view == "summary" { "summary" } else { "full" }});
         if let Some(cursor) = cursor {
             params["cursor"] = json!(cursor);
         }
@@ -838,14 +850,17 @@ impl Bridge {
             }
         }
         Ok(
-            json!({"data":rows.iter().rev().cloned().collect::<Vec<_>>(),"nextCursor":page["nextCursor"]}),
+            json!({"data":rows.iter().rev().map(|turn| if view=="timeline" {crate::timeline::turn(turn)} else {turn.clone()}).collect::<Vec<_>>(),"nextCursor":page["nextCursor"]}),
         )
     }
     pub async fn detail(&self, id: &str) -> Result<Value> {
-        self.read_detail(id, false).await
+        self.read_detail(id, "full").await
     }
     pub async fn summary_detail(&self, id: &str) -> Result<Value> {
-        self.read_detail(id, true).await
+        self.read_detail(id, "summary").await
+    }
+    pub async fn timeline_detail(&self, id: &str) -> Result<Value> {
+        self.read_detail(id, "timeline").await
     }
     /// 执行过程按轮分页，透传上游不透明游标，不缓存或截断用户的原始内容。
     pub async fn turn_items(&self, id: &str, turn: &str, cursor: Option<&str>) -> Result<Value> {
@@ -861,9 +876,52 @@ impl Bridge {
         let rows = page["data"]
             .as_array()
             .ok_or_else(|| AppError::new(502, "Codex 返回的执行过程格式无效"))?;
-        Ok(json!({"data":rows,"nextCursor":page["nextCursor"]}))
+        Ok(
+            json!({"data":rows.iter().map(|row|crate::timeline::stored_item(row).clone()).collect::<Vec<_>>(),"nextCursor":page["nextCursor"]}),
+        )
     }
-    async fn read_detail(&self, id: &str, summary: bool) -> Result<Value> {
+    /// 首屏记录携带前一条的排他锚点，点击后仅请求目标一条；实时新记录没有锚点时再做定位。
+    pub async fn item_detail(
+        &self,
+        id: &str,
+        turn: &str,
+        item: &str,
+        before: Option<&str>,
+    ) -> Result<Value> {
+        self.require_connected()?;
+        let epoch = self.rpc.epoch();
+        let generation = self.state.lock().await.generation;
+        let mut params = json!({"threadId":id,"turnId":turn,"limit":1,"sortDirection":"asc"});
+        if let Some(before) = before {
+            if !before.is_empty() {
+                params["cursor"] = json!({"type":"item","itemId":before});
+            }
+        } else {
+            // 实时流到达的新工具尚无前驱标识，兼容通过目标的前一条定位，仍不读取整轮。
+            let previous = self.rpc.call("thread/items/list",json!({"threadId":id,"turnId":turn,"limit":1,"sortDirection":"desc","cursor":{"type":"item","itemId":item}})).await.map_err(item_read_error)?;
+            let rows = previous["data"]
+                .as_array()
+                .ok_or_else(|| AppError::new(502, "Codex 返回的执行记录格式无效"))?;
+            if let Some(previous) = rows.last() {
+                params["cursor"] =
+                    json!({"type":"item","itemId":crate::timeline::stored_item(previous)["id"]});
+            }
+        }
+        let page = self
+            .rpc
+            .call("thread/items/list", params)
+            .await
+            .map_err(item_read_error)?;
+        self.verify_generation(epoch, generation).await?;
+        let result = page["data"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .map(crate::timeline::stored_item)
+            .filter(|row| row["id"] == item)
+            .ok_or_else(|| AppError::new(404, "该条执行记录不存在，请刷新会话。"))?;
+        Ok(json!({"item":result}))
+    }
+    async fn read_detail(&self, id: &str, view: &str) -> Result<Value> {
         self.require_connected()?;
         self.sync_loaded().await?;
         let read = self
@@ -871,7 +929,7 @@ impl Bridge {
             .call("thread/read", json!({"threadId":id,"includeTurns":false}))
             .await?;
         self.watch(id).await?;
-        let page = match self.history_page(id, None, summary).await {
+        let page = match self.history_page(id, None, view).await {
             Ok(page) => page,
             Err(error)
                 if self.state.lock().await.subscribed.contains(id)
@@ -896,7 +954,7 @@ impl Bridge {
         if thread["name"]
             .as_str()
             .is_none_or(|name| name.trim().is_empty())
-            && !summary
+            && view == "full"
             && page["nextCursor"].is_null()
             && self.require_managed(id).await.is_ok()
         {

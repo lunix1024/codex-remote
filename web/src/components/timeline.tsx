@@ -1,4 +1,4 @@
-import { Children, isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Children, createContext, isValidElement, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowDown, Check, ChevronDown, Clipboard, FileCode2, History, LoaderCircle, MessageSquare, RotateCcw, SquareTerminal, StopCircle, TriangleAlert, Wrench } from 'lucide-react';
@@ -13,6 +13,9 @@ import { actions, isThreadActive, threadCapabilities } from '@/lib/controller';
 import { completedTurnId } from '@/lib/thread-activity';
 import { copyText } from '@/lib/clipboard';
 import type { RecordData, Turn, WorkbenchState } from '@/lib/types';
+
+/** 披露操作由视口统一保存按钮坐标，子组件不用感知滚动容器或网络加载的时序。 */
+const DisclosureContext = createContext<(element: HTMLElement | null) => void>(() => {});
 
 /** 协议内容始终作为数据渲染：未知工具仅展示文本，禁止把后端返回值拼入 HTML。 */
 function readable(value: unknown): string {
@@ -104,9 +107,32 @@ function activityFailed(item: RecordData): boolean {
   return item.status === 'failed' || (item.type === 'commandExecution' && item.status !== 'inProgress' && typeof item.exitCode === 'number' && item.exitCode !== 0);
 }
 
-function ToolItem({ item, cwd }: { item: RecordData; cwd?: string }) {
-  // 打开状态属于稳定的 React 实例；流式更新只替换内容，不重建或折叠用户正在看的工具。
+/** 只有单条展开才读取工具正文，收起和用时展开均不产生详情请求。 */
+function ToolItem({ item, cwd, turnId, state }: { item: RecordData; cwd?: string; turnId?: string; state?: WorkbenchState }) {
+  const root = useRef<HTMLDivElement>(null);
+  const beginDisclosure = useContext(DisclosureContext);
   const [open, setOpen] = useState(false);
+  const deferred = Boolean(item.detailsDeferred && turnId && state);
+  const detail = state?.itemDetails?.[`${turnId}/${item.id}`];
+  useEffect(() => { if (open && deferred && !detail) void actions.loadItemDetail(turnId!, item.id); }, [open, deferred, detail, turnId, item.id]);
+  const active = item.status === 'inProgress';
+  return <Collapsible ref={root} open={open} onOpenChange={next => { beginDisclosure(root.current); setOpen(next); }} className={deferred ? 'min-w-0' : 'min-w-0 rounded-xl border bg-card/60'}>
+    <CollapsibleTrigger className="flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-4">
+      {active ? <LoaderCircle className="size-4 shrink-0 animate-spin text-primary motion-reduce:animate-none" /> : item.type === 'fileChange' ? <FileCode2 className="size-4 shrink-0 text-muted-foreground" /> : <Wrench className="size-4 shrink-0 text-muted-foreground" />}
+      <span className="min-w-0 flex-1 truncate">{item.title || item.tool || item.name || toolNames[item.type] || '工具活动'}</span>
+      <ChevronDown className={'size-4 shrink-0 text-muted-foreground transition-transform ' + (open ? 'rotate-180' : '')} />
+    </CollapsibleTrigger>
+    <CollapsibleContent>
+      {open && (!deferred || detail?.loaded ? <ToolBody item={deferred ? detail!.item! : item} cwd={cwd} />
+        : detail?.error ? <div role="alert" className="space-y-2 p-3 text-sm text-destructive"><p>{detail.error}</p><Button variant="ghost" className="min-h-12" onClick={() => void actions.loadItemDetail(turnId!, item.id)}>重试读取工具详情</Button></div>
+        : <p role="status" className="flex items-center gap-2 p-3 text-sm"><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />正在读取工具详情…</p>)}
+    </CollapsibleContent>
+  </Collapsible>;
+}
+
+/** 延迟挂载正文渲染器，避免工具收起时拼接大型输出或解析附件。 */
+function ToolBody({ item, cwd }: { item: RecordData; cwd?: string }) {
+  const active = item.status === 'inProgress';
   const command = Array.isArray(item.command) ? item.command.join(' ') : readable(item.command);
   const directory = typeof item.cwd === 'string' ? item.cwd : cwd;
   const attachments = toolAttachments(item, directory);
@@ -120,17 +146,9 @@ function ToolItem({ item, cwd }: { item: RecordData; cwd?: string }) {
   if (item.type === 'fileChange') output = (item.changes || []).map((change: RecordData) => readable(change.path) + '\n' + (change.diff || readable(change.kind))).join('\n\n');
   if (item.type === 'webSearch') output = item.query || item.action?.query || output;
   const text = readable(output);
-  const active = item.status === 'inProgress';
-  const failed = activityFailed(item);
-  return <Collapsible open={open} onOpenChange={setOpen} className="min-w-0 rounded-xl border bg-card/60">
-    <CollapsibleTrigger className="flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-4">
-      {active ? <LoaderCircle className="size-4 shrink-0 animate-spin text-primary motion-reduce:animate-none" /> : item.type === 'fileChange' ? <FileCode2 className="size-4 shrink-0 text-muted-foreground" /> : <Wrench className="size-4 shrink-0 text-muted-foreground" />}
-      <span className="min-w-0 flex-1 truncate">{toolNames[item.type] || item.tool || item.name || '工具活动'}</span>
-      {(failed || toolStates[item.status]) && <span className={'shrink-0 text-xs ' + (failed ? 'text-destructive' : 'text-muted-foreground')}>{failed ? '失败' : toolStates[item.status]}</span>}
-      <ChevronDown className={'size-4 shrink-0 text-muted-foreground transition-transform ' + (open ? 'rotate-180' : '')} />
-    </CollapsibleTrigger>
-    <CollapsibleContent>
+  return (
       <div className="min-w-0 space-y-3 border-t p-3 sm:p-4">
+        {(toolStates[item.status] || item.exitCode !== undefined && item.exitCode !== null) && <p className="text-xs text-muted-foreground">{toolStates[item.status]}{item.exitCode !== undefined && item.exitCode !== null ? ` · 退出码 ${item.exitCode}` : ''}</p>}
         {command && <pre className="max-w-full overflow-x-auto rounded-lg bg-muted/60 p-3 font-mono text-xs leading-6">{command}</pre>}
         {item.cwd && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">目录：{readable(item.cwd)}</p>}
         {text.length > 80000 && <p className="text-xs text-muted-foreground">输出较长，仅显示最后 80,000 字符。</p>}
@@ -139,8 +157,7 @@ function ToolItem({ item, cwd }: { item: RecordData; cwd?: string }) {
         {item.type === 'fileChange' && Array.isArray(item.changes) && item.changes.map((change: RecordData, index: number) => typeof change.path === 'string' ? <Attachment key={change.path + ':' + index} source={fileSource(change.path, directory, undefined, true)} /> : null)}
         {!command && !item.cwd && !text && !attachments.length && <p className="text-xs text-muted-foreground">{active ? '正在执行，等待结果。' : '该活动没有可显示的额外输出。'}</p>}
       </div>
-    </CollapsibleContent>
-  </Collapsible>;
+  );
 }
 
 function contentText(item: RecordData) {
@@ -246,6 +263,7 @@ function renderTimelineBlock(block: TimelineBlock, cwd: string | undefined, pref
   </div>;
 }
 function TurnContent({ turn, state }: { turn: Turn; state: WorkbenchState }) {
+  if (turn.itemsView === 'timeline') return <TimelineTurn turn={turn} state={state} />;
   const blocks = timelineBlocks(turn.items || []);
   const insertion = blocks.findIndex(block => block.kind !== 'message' || block.item.type !== 'userMessage');
   const children: ReactNode[] = [];
@@ -255,6 +273,47 @@ function TurnContent({ turn, state }: { turn: Turn; state: WorkbenchState }) {
   });
   if (turn.itemsView === 'summary' && insertion === -1) children.push(<TurnHistoryPanel key="history" turn={turn} state={state} />);
   return children;
+}
+
+/** 完成的轮次默认只显示问题、用时和结果；过程文字与工具标题均已包含在首屏数据中。 */
+function TimelineTurn({ turn, state }: { turn: Turn; state: WorkbenchState }) {
+  const items = turn.items || [];
+  let count = 0; while (count < items.length && items[count].type === 'userMessage') count++;
+  const leading = items.slice(0, count); const rest = items.slice(count);
+  const results = rest.filter(item => item.type === 'plan' || (item.type === 'agentMessage' && item.phase === 'final_answer'));
+  const process = rest.filter(item => !results.includes(item) && !['reasoning', 'contextCompaction'].includes(item.type));
+  return <>
+    {leading.map(item => <TimelineItem key={item.id} item={item} cwd={state.selected?.cwd} />)}
+    <TimelineProcess turn={turn} state={state} items={process} />
+    {results.map(item => <TimelineItem key={item.id} item={item} cwd={state.selected?.cwd} />)}
+  </>;
+}
+
+/** 用时按钮只切换已加载数据的可见性，内部不触发任何历史或工具请求。 */
+function TimelineProcess({ turn, state, items }: { turn: Turn; state: WorkbenchState; items: RecordData[] }) {
+  const [open, setOpen] = useState(turn.status === 'inProgress');
+  const root = useRef<HTMLDivElement>(null);
+  const beginDisclosure = useContext(DisclosureContext);
+  return <Collapsible ref={root} open={open} onOpenChange={next => { beginDisclosure(root.current); setOpen(next); }} className="min-w-0">
+    <CollapsibleTrigger className="flex min-h-12 items-center gap-2 rounded-md px-1 text-left text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <span>{turnDurationLabel(turn)}</span><ChevronDown className={'size-3.5 transition-transform ' + (open ? 'rotate-180' : '')} aria-hidden="true" />
+    </CollapsibleTrigger>
+    <CollapsibleContent>
+      {open && <div className="min-w-0 space-y-4 py-2">{items.map(item => ['userMessage', 'agentMessage', 'plan'].includes(item.type)
+        ? <TimelineItem key={item.id} item={item} cwd={state.selected?.cwd} />
+        : <ToolItem key={item.id} item={item} cwd={state.selected?.cwd} turnId={turn.id} state={state} />)}</div>}
+    </CollapsibleContent>
+  </Collapsible>;
+}
+
+/** 优先使用协议时长，兼容只提供秒级轮次时间戳的后端。 */
+function turnDurationLabel(turn: Turn): string {
+  if (turn.status === 'inProgress') return '执行中';
+  const ms = typeof turn.durationMs === 'number' ? turn.durationMs
+    : typeof turn.startedAt === 'number' && typeof turn.completedAt === 'number' ? (turn.completedAt - turn.startedAt) * 1000 : null;
+  if (ms === null) return '用时';
+  const total = Math.max(0, Math.floor(ms / 1000)); const hours = Math.floor(total / 3600); const minutes = Math.floor(total % 3600 / 60);
+  return `用时 ${hours ? `${hours}小时 ` : ''}${minutes ? `${minutes}分钟 ` : ''}${total % 60}秒`;
 }
 
 function TimelineItem({ item, cwd }: { item: RecordData; cwd?: string }) {
@@ -278,6 +337,7 @@ function TimelineItem({ item, cwd }: { item: RecordData; cwd?: string }) {
 type ScrollAnchor = { threadId: string; key?: string; offset: number; height: number; top: number };
 
 export function Timeline({ state }: { state: WorkbenchState }) {
+  const disclosureAnchor = useRef<{ element: HTMLElement; top: number } | null>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const followBottom = useRef(true);
@@ -297,6 +357,7 @@ export function Timeline({ state }: { state: WorkbenchState }) {
   const latestState = useRef(state);
   latestState.current = state;
   function pauseFollowing() {
+    disclosureAnchor.current = null;
     gesture.current = true; followBottom.current = false; initialPending.current = false;
     programmaticTop.current = null; clearTimeout(gestureTimer.current);
   }
@@ -345,6 +406,20 @@ export function Timeline({ state }: { state: WorkbenchState }) {
     if (element.scrollTop !== previous) programmaticTop.current = element.scrollTop;
   }
 
+  /** 用户点击展开即进入阅读状态，取消尚未结束的点击手势计时，避免其再次开启跟底。
+   * 锚点持续到真实滚动、切换会话或回到最新，因此异步正文到达也不会改变按钮位置。 */
+  function beginDisclosure(element: HTMLElement | null) {
+    clearTimeout(gestureTimer.current);
+    gesture.current = false; followBottom.current = false; initialPending.current = false;
+    disclosureAnchor.current = element ? { element, top: element.getBoundingClientRect().top } : null;
+  }
+  function restoreDisclosure(element: HTMLDivElement) {
+    const anchor = disclosureAnchor.current;
+    if (!anchor?.element.isConnected) return false;
+    setViewportTop(element, element.scrollTop + anchor.element.getBoundingClientRect().top - anchor.top);
+    return true;
+  }
+
   // React 更新 DOM 之后、浏览器绘制之前校正滚动；只有初次读取和本来在底部时跟随。
   // 翻页时保存可见消息的相对位置，比仅累加 scrollHeight 更能抵抗同时到达的流式输出。
   useLayoutEffect(() => {
@@ -357,6 +432,7 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       initialPending.current = true;
       followBottom.current = true;
       prependAnchor.current = null;
+      disclosureAnchor.current = null;
       setShowJump(false);
     }
     const anchor = prependAnchor.current;
@@ -364,6 +440,8 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       const node = Array.from(element.querySelectorAll<HTMLElement>('[data-timeline-item]')).find(item => item.dataset.timelineItem === anchor.key);
       setViewportTop(element, node ? element.scrollTop + node.getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset : anchor.top + element.scrollHeight - anchor.height);
       prependAnchor.current = null;
+    } else if (!state.loadingOlder && restoreDisclosure(element)) {
+      // 披露锚点优先于自动跟底；高度变化只修正按钮的视觉位置。
     } else if (!state.loadingOlder && (followBottom.current || initialPending.current)) {
       setViewportTop(element, element.scrollHeight);
       if (!state.loadingDetail) initialPending.current = false;
@@ -386,7 +464,7 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       if (current.loadingOlder || prependAnchor.current) return;
       // 图片解码、异步预览和工具展开只重绘子组件，不会触发上面的父级 layout effect。
       // 只延续用户原本的跟底意图；已经上滚阅读时，内容长高也不抢走当前位置。
-      if (followBottom.current) setViewportTop(element, element.scrollHeight);
+      if (!restoreDisclosure(element) && followBottom.current) setViewportTop(element, element.scrollHeight);
       const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
       if (!nearBottom) followBottom.current = false;
       setShowJump(!followBottom.current && current.hasContent);
@@ -402,10 +480,11 @@ export function Timeline({ state }: { state: WorkbenchState }) {
     const node = Array.from(element.querySelectorAll<HTMLElement>('[data-timeline-item]')).find(item => item.getBoundingClientRect().bottom > top);
     prependAnchor.current = { threadId, key: node?.dataset.timelineItem, offset: node ? node.getBoundingClientRect().top - top : 0, height: element.scrollHeight, top: element.scrollTop };
     followBottom.current = false;
+    disclosureAnchor.current = null;
     await actions.loadOlderTurns();
   }
 
-  return <section className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="会话内容">
+  return <DisclosureContext.Provider value={beginDisclosure}><section className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="会话内容">
     <div ref={viewport} tabIndex={0} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-4 [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-8" onPointerDown={pauseFollowing} onPointerUp={finishGesture} onPointerCancel={finishGesture} onWheel={() => { pauseFollowing(); finishGesture(); }} onKeyDown={event => { if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) { pauseFollowing(); finishGesture(); } }} onScroll={() => {
       const element = viewport.current;
       if (!element) return;
@@ -414,6 +493,8 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       // 只忽略仍位于程序目标的事件；用户在事件送达前真正移动了位置时必须立即响应。
       // 这里保留原意图，既不把自动跟底改成上滚，也不把历史分页补偿改成跟底。
       if (expected !== null && Math.abs(element.scrollTop - expected) < 1) return;
+      // 非程序滚动表示用户换了阅读位置，旧的披露锚点不能再把视口拉回。
+      disclosureAnchor.current = null;
       followBottom.current = !gesture.current && element.scrollHeight - element.scrollTop - element.clientHeight < 4;
       if (!followBottom.current) initialPending.current = false;
       setShowJump(!followBottom.current && hasContent);
@@ -449,8 +530,9 @@ export function Timeline({ state }: { state: WorkbenchState }) {
       </div>
     </div>
     {showJump && <Button variant="secondary" size="sm" className="absolute bottom-4 left-1/2 h-10 -translate-x-1/2 rounded-full border shadow-sm" onClick={() => {
+      disclosureAnchor.current = null;
       const element = viewport.current; if (element) setViewportTop(element, element.scrollHeight);
       followBottom.current = true; setShowJump(false);
     }}><ArrowDown className="size-4" />回到最新</Button>}
-  </section>;
+  </section></DisclosureContext.Provider>;
 }

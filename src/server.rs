@@ -163,7 +163,7 @@ fn download_response(body: Body, size: u64, path: &str) -> Result<Response> {
 }
 
 /// SSE 每个连接使用独立有界队列；失去事件时要求重新读取快照，不补发写操作。
-async fn events(state: WebState, session_cookie: String) -> Response {
+async fn events(state: WebState, session_cookie: String, timeline: bool) -> Response {
     let mut incoming = state.bridge.subscribe();
     let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     tokio::spawn(async move {
@@ -205,6 +205,14 @@ async fn events(state: WebState, session_cookie: String) -> Response {
                     Err(broadcast::error::RecvError::Lagged(_)) => json!({"kind":"resync"}),
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
+            };
+            let value = if timeline {
+                let Some(value) = crate::timeline::event(value) else {
+                    continue;
+                };
+                value
+            } else {
+                value
             };
             // 等待协议事件期间也可能发生登出；进入发送队列前再核对授权。
             if *stopping.borrow() || !state.auth.authenticated(&session_cookie).await {
@@ -315,7 +323,8 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
         return Ok(json_response(state.bridge.codex_info().await?));
     }
     if path == "/api/events" && method == "GET" {
-        return Ok(events(state, session_cookie).await);
+        let timeline = query["view"] == "timeline";
+        return Ok(events(state, session_cookie, timeline).await);
     }
     if path == "/api/projects" && method == "GET" {
         return Ok(json_response(state.bridge.projects().await?));
@@ -464,7 +473,9 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             return Err(AppError::new(404, "接口不存在"));
         }
         if method == "GET" && segments.len() == 3 {
-            return Ok(json_response(if query["view"] == "summary" {
+            return Ok(json_response(if query["view"] == "timeline" {
+                state.bridge.timeline_detail(&id).await?
+            } else if query["view"] == "summary" {
                 state.bridge.summary_detail(&id).await?
             } else {
                 state.bridge.detail(&id).await?
@@ -535,7 +546,12 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             ));
         }
         if method == "GET" && segments.len() == 4 && segments[3] == "turns" {
-            return Ok(json_response(if query["view"] == "summary" {
+            return Ok(json_response(if query["view"] == "timeline" {
+                state
+                    .bridge
+                    .timeline_turns(&id, query["cursor"].as_str())
+                    .await?
+            } else if query["view"] == "summary" {
                 state
                     .bridge
                     .summary_turns(&id, query["cursor"].as_str())
@@ -545,6 +561,37 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             }));
         }
         // 与所有历史读取共用现有登录鉴权；轮次标识只作为结构化 RPC 参数传递。
+        if method == "GET"
+            && segments.len() == 7
+            && segments[3] == "turns"
+            && segments[5] == "items"
+        {
+            for value in [segments[4], segments[6]] {
+                if value.is_empty()
+                    || value.len() > 256
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(AppError::new(400, "执行记录编号格式无效"));
+                }
+            }
+            if let Some(before) = query["before"].as_str() {
+                if before.len() > 256
+                    || !before
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(AppError::new(400, "执行记录锚点格式无效"));
+                }
+            }
+            return Ok(json_response(
+                state
+                    .bridge
+                    .item_detail(&id, segments[4], segments[6], query["before"].as_str())
+                    .await?,
+            ));
+        }
         if method == "GET"
             && segments.len() == 6
             && segments[3] == "turns"

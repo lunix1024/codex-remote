@@ -5,6 +5,8 @@ export interface Thread extends RecordData { id: string; title?: string; preview
 export interface Turn extends RecordData { id: string; items?: RecordData[]; status?: string }
 /** 单轮详情的独立读取状态，避免将摘要和已分页的完整历史混成同一个数组。 */
 export interface TurnHistory { items: RecordData[]; loaded: boolean; loading: boolean; nextCursor: string | null; error: string }
+/** 缓存范围仅限当前选中会话；工具正文不混入首屏时间线或持久化草稿。 */
+export interface ItemDetail { item?: RecordData; loaded: boolean; loading: boolean; error: string }
 export interface RequestItem extends RecordData { id: string; threadId: string; method: string; params: RecordData; status?: string }
 export interface Operation extends RecordData { id: string; kind: string; threadId?: string; text?: string }
 export interface Notice { message: string; kind: 'info' | 'error'; operationId?: string; canRelease?: boolean }
@@ -19,5 +21,6 @@ export interface WorkbenchState {
   sessionOptions: RecordData; newSettings: RecordData; loadingOptions: boolean;
   attachments?: import('./outgoing-attachments').OutgoingAttachment[];
   turnHistory?: Record<string, TurnHistory>;
+  itemDetails?: Record<string, ItemDetail>;
   upload?: { threadId: string; label: string } | null;
 }

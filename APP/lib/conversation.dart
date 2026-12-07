@@ -42,6 +42,7 @@ class _ConversationState extends State<Conversation> {
   bool _baselineReady = false;
   bool follow = true;
   bool _userScrolling = false;
+  ({RenderBox box, double dy})? _disclosureAnchor;
   int _threadGeneration = 0;
   bool _scrollSyncPending = false;
   bool _readCheckPending = false;
@@ -77,8 +78,23 @@ class _ConversationState extends State<Conversation> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollSyncPending = false;
       if (!mounted || !scroll.hasClients) return;
-      // 正在拖动、惯性滚动或执行回到底部动画时，绝不抢占当前滚动活动。
-      if (follow &&
+      // 用户主动展开内容时暂停跟底，并逐帧保留按钮坐标；同一锚点也覆盖详情异步返回。
+      // 只保存已挂载的 RenderBox，不为长会话的全部工具分配 GlobalKey。
+      final anchor = _disclosureAnchor;
+      if (anchor != null &&
+          anchor.box.attached &&
+          anchor.box.hasSize &&
+          !_userScrolling) {
+        final delta = anchor.box.localToGlobal(Offset.zero).dy - anchor.dy;
+        if (delta.abs() > .5) {
+          scroll.jumpTo(
+            (scroll.offset + delta).clamp(
+              scroll.position.minScrollExtent,
+              scroll.position.maxScrollExtent,
+            ),
+          );
+        }
+      } else if (follow &&
           !scroll.position.isScrollingNotifier.value &&
           scroll.position.extentAfter > .5) {
         scroll.jumpTo(scroll.position.maxScrollExtent);
@@ -88,6 +104,16 @@ class _ConversationState extends State<Conversation> {
     });
     // 尺寸通知本身也可能在帧末送达，显式安排下一帧以保证回调不会悬空。
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// 点击披露按钮代表开始阅读历史；实际拖动、切换会话或回到最新后释放锚点。
+  void _beginDisclosure(BuildContext source) {
+    follow = false;
+    final box = source.findRenderObject();
+    _disclosureAnchor = box is RenderBox && box.attached && box.hasSize
+        ? (box: box, dy: box.localToGlobal(Offset.zero).dy)
+        : null;
+    _scheduleScrollSync();
   }
 
   /// 仅在真实视口到达末尾、内容读取成功、且没有抽屉或弹层遮挡时确认已读。
@@ -133,6 +159,7 @@ class _ConversationState extends State<Conversation> {
         (notification is UserScrollNotification &&
             notification.direction != ScrollDirection.idle)) {
       _userScrolling = true;
+      _disclosureAnchor = null;
       follow = false;
     }
     if (notification is ScrollEndNotification && _userScrolling) {
@@ -232,6 +259,7 @@ class _ConversationState extends State<Conversation> {
       _baselineReady = false;
       _threadGeneration++;
       _userScrolling = false;
+      _disclosureAnchor = null;
       follow = true;
     }
     _trackMessageEntrances(w);
@@ -241,7 +269,7 @@ class _ConversationState extends State<Conversation> {
         selection: TextSelection.collapsed(offset: w.draft.length),
       );
     }
-    if (follow) {
+    if (follow || _disclosureAnchor != null) {
       _scheduleScrollSync();
     } else {
       _scheduleReadCheck();
@@ -254,6 +282,7 @@ class _ConversationState extends State<Conversation> {
                 ? null
                 : () async {
                     if (!scroll.hasClients) return;
+                    _disclosureAnchor = null;
                     follow = false;
                     final generation = _threadGeneration;
                     final position = scroll.position;
@@ -402,6 +431,7 @@ class _ConversationState extends State<Conversation> {
                     child: IconButton(
                       tooltip: '回到最新消息',
                       onPressed: () {
+                        _disclosureAnchor = null;
                         follow = true;
                         // 系统要求减少动态效果时直接定位；animateTo 不接受零时长。
                         if (MediaQuery.disableAnimationsOf(context)) {
@@ -701,6 +731,8 @@ class _ConversationState extends State<Conversation> {
                                                 ),
                                                 onPressed: w.canSend
                                                     ? () {
+                                                        _disclosureAnchor =
+                                                            null;
                                                         follow = true;
                                                         w.send();
                                                       }
@@ -801,6 +833,7 @@ class _ConversationState extends State<Conversation> {
   }
 
   List<Widget> _turn(Json turn, Workbench w, {bool includeHistory = true}) {
+    if (turn['itemsView'] == 'timeline') return _timelineTurn(turn, w);
     final result = <Widget>[];
     var historyAdded = false;
     // 摘要正文始终可读，执行过程放在问题与回答之间；展开后才构建详情子树。
@@ -880,6 +913,75 @@ class _ConversationState extends State<Conversation> {
       );
     }
     return result;
+  }
+
+  /// 用时折叠区仅控制可见性，内容已在首次会话响应中准备好；工具行自身负责单条详情请求。
+  List<Widget> _timelineTurn(Json turn, Workbench w) {
+    final items = objects(turn['items']);
+    final leading = items
+        .takeWhile((item) => item['type'] == 'userMessage')
+        .toList();
+    final rest = items.skip(leading.length).toList();
+    final results = rest
+        .where(
+          (item) =>
+              item['type'] == 'plan' ||
+              (item['type'] == 'agentMessage' &&
+                  item['phase'] == 'final_answer'),
+        )
+        .toList();
+    final process = rest
+        .where(
+          (item) =>
+              !results.contains(item) &&
+              !['reasoning', 'contextCompaction'].contains(item['type']),
+        )
+        .toList();
+    return [
+      ..._turn(
+        {...turn, 'itemsView': 'full', 'items': leading},
+        w,
+        includeHistory: false,
+      ),
+      TurnProcessPanel(
+        key: ValueKey(('process', threadId, turn['id'])),
+        turn: turn,
+        onDisclosure: _beginDisclosure,
+        builder: () => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final item in process)
+              if ([
+                'userMessage',
+                'agentMessage',
+                'plan',
+              ].contains(item['type']))
+                ..._turn(
+                  {
+                    ...turn,
+                    'itemsView': 'full',
+                    'items': [item],
+                  },
+                  w,
+                  includeHistory: false,
+                )
+              else
+                ToolRecord(
+                  key: ValueKey(('tool', threadId, turn['id'], item['id'])),
+                  item: item,
+                  w: w,
+                  turnId: turn['id'].toString(),
+                  onDisclosure: _beginDisclosure,
+                ),
+          ],
+        ),
+      ),
+      ..._turn(
+        {...turn, 'itemsView': 'full', 'items': results},
+        w,
+        includeHistory: false,
+      ),
+    ];
   }
 
   /// 结构化最终计划单独呈现，避免混入可折叠的工具日志而导致手机看不到方案。
@@ -1170,6 +1272,63 @@ class Message extends StatelessWidget {
 }
 
 /// 一轮详情的展开状态留在界面，数据和游标由工作台管理，切换会话后旧请求不能回填。
+/// 已完成轮次默认收起，执行中的轮次默认展示公开进展；用户的展开选择不随刷新重置。
+class TurnProcessPanel extends StatefulWidget {
+  const TurnProcessPanel({
+    super.key,
+    required this.turn,
+    required this.builder,
+    this.onDisclosure,
+  });
+  final Json turn;
+  final Widget Function() builder;
+  final ValueChanged<BuildContext>? onDisclosure;
+  @override
+  State<TurnProcessPanel> createState() => _TurnProcessPanelState();
+}
+
+class _TurnProcessPanelState extends State<TurnProcessPanel> {
+  late bool open = widget.turn['status'] == 'inProgress';
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: ExpansionTile(
+      initiallyExpanded: open,
+      tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+      title: Text(
+        turnDurationLabel(widget.turn),
+        style: TextStyle(
+          fontSize: 13,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+      expansionAnimationStyle: RemoteMotion.style(context),
+      onExpansionChanged: (value) {
+        widget.onDisclosure?.call(context);
+        setState(() => open = value);
+      },
+      children: [if (open) widget.builder()],
+    ),
+  );
+}
+
+/// 上游优先提供毫秒时长；旧协议缺少时长时从轮次时间戳计算，不从消息文字猜测用时。
+String turnDurationLabel(Json turn) {
+  if (turn['status'] == 'inProgress') return '执行中';
+  num? milliseconds = turn['durationMs'] is num ? turn['durationMs'] : null;
+  if (milliseconds == null &&
+      turn['startedAt'] is num &&
+      turn['completedAt'] is num) {
+    milliseconds = (turn['completedAt'] - turn['startedAt']) * 1000;
+  }
+  if (milliseconds == null) return '用时';
+  final seconds = (milliseconds / 1000).floor().clamp(0, 1000000000);
+  final hours = seconds ~/ 3600,
+      minutes = (seconds % 3600) ~/ 60,
+      remainder = seconds % 60;
+  return '用时 ${hours > 0 ? '$hours小时 ' : ''}${minutes > 0 ? '$minutes分钟 ' : ''}$remainder秒';
+}
+
 class TurnHistoryPanel extends StatefulWidget {
   const TurnHistoryPanel({
     super.key,
@@ -1326,19 +1485,114 @@ class _ToolGroupState extends State<ToolGroup> {
       ),
     ),
   );
-  Widget _tool(BuildContext context, Json item) {
-    const names = {
-      'commandExecution': '运行命令',
-      'fileChange': '修改文件',
-      'webSearch': '检索网页',
-      'imageView': '查看图片',
-      'imageGeneration': '生成图片',
-      'mcpToolCall': '调用工具',
-      'dynamicToolCall': '调用工具',
-      'functionCallOutput': '工具结果',
-      'autoApprovalReview': '自动审核',
-      'collabAgentToolCall': '协作任务',
-    };
+  Widget _tool(BuildContext context, Json item) =>
+      ToolRecord(key: ValueKey(item['id']), item: item, w: w);
+}
+
+const _toolNames = {
+  'commandExecution': '运行命令',
+  'fileChange': '修改文件',
+  'webSearch': '检索网页',
+  'imageView': '查看图片',
+  'imageGeneration': '生成图片',
+  'mcpToolCall': '调用工具',
+  'dynamicToolCall': '调用工具',
+  'functionCallOutput': '工具结果',
+  'autoApprovalReview': '自动审核',
+  'collabAgentToolCall': '协作任务',
+};
+
+/// 收起时仅展示活动名称；状态、退出码和正文都在点击单条后展示。
+class ToolRecord extends StatefulWidget {
+  const ToolRecord({
+    super.key,
+    required this.item,
+    required this.w,
+    this.turnId,
+    this.onDisclosure,
+  });
+  final Json item;
+  final Workbench w;
+  final String? turnId;
+  final ValueChanged<BuildContext>? onDisclosure;
+  @override
+  State<ToolRecord> createState() => _ToolRecordState();
+}
+
+class _ToolRecordState extends State<ToolRecord> {
+  bool open = false;
+  Workbench get w => widget.w;
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    final deferred = item['detailsDeferred'] == true && widget.turnId != null;
+    final detail = w.itemDetails['${widget.turnId}/${item['id']}'];
+    if (open && deferred && detail == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && open) {
+          w.loadItemDetail(widget.turnId!, item['id'].toString());
+        }
+      });
+    }
+    return ExpansionTile(
+      title: Text(
+        item['title'] ??
+            item['tool'] ??
+            item['name'] ??
+            _toolNames[item['type']] ??
+            item['type'] ??
+            '工具活动',
+        style: const TextStyle(fontSize: 13),
+      ),
+      expansionAnimationStyle: RemoteMotion.style(context),
+      onExpansionChanged: (value) {
+        widget.onDisclosure?.call(context);
+        setState(() => open = value);
+        if (value && deferred && detail == null) {
+          w.loadItemDetail(widget.turnId!, item['id'].toString());
+        }
+      },
+      childrenPadding: const EdgeInsets.all(12),
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (open)
+          if (!deferred || detail?['loaded'] == true)
+            _body(context, deferred ? object(detail?['item']) : item)
+          else if (detail?['error'] is String && detail?['error'] != '')
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  detail!['error'],
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+                TextButton(
+                  onPressed: () =>
+                      w.loadItemDetail(widget.turnId!, item['id'].toString()),
+                  child: const Text('重试读取工具详情'),
+                ),
+              ],
+            )
+          else
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 12),
+                  Text('正在读取工具详情…'),
+                ],
+              ),
+            ),
+      ],
+    );
+  }
+
+  Widget _body(BuildContext context, Json item) {
     var output =
         item['aggregatedOutput'] ??
         item['output'] ??
@@ -1367,18 +1621,17 @@ class _ToolGroupState extends State<ToolGroup> {
           .join('\n\n');
     }
     final text = readable(output);
-    return ExpansionTile(
-      key: ValueKey(item['id']),
-      title: Text(
-        names[item['type']] ?? item['tool'] ?? item['type'] ?? '工具活动',
-        style: const TextStyle(fontSize: 13),
-      ),
-      subtitle: Text(
-        '${statusLabel(item['status'])}${item['exitCode'] != null ? ' · 退出码 ${item['exitCode']}' : ''}',
-      ),
-      childrenPadding: const EdgeInsets.all(12),
-      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (item['status'] != null || item['exitCode'] != null)
+          Text(
+            '${statusLabel(item['status'])}${item['exitCode'] != null ? ' · 退出码 ${item['exitCode']}' : ''}',
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
         if (item['command'] != null)
           SelectableText(
             readable(item['command']),

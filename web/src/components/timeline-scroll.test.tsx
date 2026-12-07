@@ -64,6 +64,22 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('附件延迟加载时的会话滚动', () => {
+  it('点击用时展开长过程后保持按钮位置，不被高度通知拉回底部', () => {
+    const state = snapshot({ turns: [{ id: 'turn-one', status: 'completed', itemsView: 'timeline', durationMs: 67000, items: [
+      { id: 'progress', type: 'agentMessage', phase: 'commentary', text: '过程说明'.repeat(500) },
+      { id: 'final', type: 'agentMessage', phase: 'final_answer', text: '最终结果' },
+    ] }] });
+    const { container } = render(<Timeline state={state} />);
+    const layout = geometry(container); act(() => layout.observer.deliver());
+    expect(layout.viewport.scrollTop).toBe(400);
+    fireEvent.click(screen.getByRole('button', { name: '用时 1分钟 7秒' }));
+    // 高度由真实子组件展开改变，Timeline 本身没有收到新的 state。
+    layout.resize(1600);
+    expect(layout.viewport.scrollTop).toBe(400);
+    fireEvent.click(screen.getByRole('button', { name: '用时 1分钟 7秒' }));
+    layout.resize(600);
+    expect(layout.viewport.scrollTop).toBe(400);
+  });
   it('手势开始即暂停跟随，小步上滑时流式更新和图片增高都不拉回底部', () => {
     const initial = snapshot(); const { container, rerender } = render(<Timeline state={initial} />);
     const layout = geometry(container, 1200); act(() => layout.observer.deliver());

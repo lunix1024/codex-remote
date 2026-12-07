@@ -4,10 +4,10 @@ import { Timeline } from './timeline';
 import { Requests } from './requests';
 import type { RequestItem, WorkbenchState } from '@/lib/types';
 
-const calls = vi.hoisted(() => ({ respond: vi.fn(), older: vi.fn(), retry: vi.fn(), history: vi.fn() }));
+const calls = vi.hoisted(() => ({ respond: vi.fn(), older: vi.fn(), retry: vi.fn(), history: vi.fn(), item: vi.fn() }));
 vi.mock('@/lib/controller', async importOriginal => {
   const original = await importOriginal<typeof import('@/lib/controller')>();
-  return { ...original, actions: { ...original.actions, respondToRequest: calls.respond, loadOlderTurns: calls.older, retryDetail: calls.retry, loadTurnHistory: calls.history } };
+  return { ...original, actions: { ...original.actions, respondToRequest: calls.respond, loadOlderTurns: calls.older, retryDetail: calls.retry, loadTurnHistory: calls.history, loadItemDetail: calls.item } };
 });
 
 /** 使用真实 shadcn/Radix 与控制层的纯能力判断，只替换网络动作，不接触桌面或模型。 */
@@ -30,11 +30,36 @@ beforeEach(() => {
   calls.older.mockReset().mockResolvedValue(undefined);
   calls.retry.mockReset().mockResolvedValue(undefined);
   calls.history.mockReset().mockResolvedValue(undefined);
+  calls.item.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('会话内容与本机输出的安全展示', () => {
+  it('默认收起用时且结果可见，用时展开不发请求，单条点击才请求正文并展示重试', async () => {
+    const value=snapshot({turns:[{id:'turn',status:'completed',itemsView:'timeline',durationMs:67000,items:[
+      {id:'progress',type:'agentMessage',phase:'commentary',text:'过程说明完整可读'},
+      {id:'tool',type:'commandExecution',title:'验证 Android 构建',status:'completed',exitCode:0,detailsDeferred:true},
+      {id:'answer',type:'agentMessage',phase:'final_answer',text:'最终回复'},
+    ]}]});
+    const {rerender}=render(<Timeline state={value}/>);
+    expect(screen.getByText('最终回复')).toBeTruthy();
+    expect(screen.queryByText('过程说明完整可读')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'用时 1分钟 7秒'}));
+    expect(screen.getByText('过程说明完整可读')).toBeTruthy();
+    expect(calls.history).not.toHaveBeenCalled();expect(calls.item).not.toHaveBeenCalled();
+    expect(screen.queryByText('完成')).toBeNull();
+    expect(screen.queryByText(/退出码/)).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'验证 Android 构建'}));
+    await waitFor(()=>expect(calls.item).toHaveBeenCalledWith('turn','tool'));
+    rerender(<Timeline state={{...value,itemDetails:{'turn/tool':{loaded:false,loading:false,error:'读取工具详情失败，请重试。'}}}}/>);
+    fireEvent.click(screen.getByRole('button',{name:'重试读取工具详情'}));
+    expect(calls.item).toHaveBeenCalledTimes(2);
+    rerender(<Timeline state={{...value,itemDetails:{'turn/tool':{loaded:true,loading:false,error:'',item:{id:'tool',command:'点击才读取的命令',aggregatedOutput:'完整正文'}}}}}/>);
+    expect(screen.getByText('点击才读取的命令')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'验证 Android 构建'}));fireEvent.click(screen.getByRole('button',{name:'验证 Android 构建'}));
+    expect(calls.item).toHaveBeenCalledTimes(2);
+  });
   it('摘要只有主动展开才读取详情，已显示的回答不重复，分页和重试都有可触达入口', async () => {
     const value = snapshot({ turns: [{ id: 'turn', itemsView: 'summary', items: [{ id: 'answer', type: 'agentMessage', text: '最终回复' }] }] });
     const { rerender } = render(<Timeline state={value} />);
@@ -275,8 +300,12 @@ describe('会话内容与本机输出的安全展示', () => {
     expect(screen.queryByText('命令错误详情')).toBeNull();
     expect(screen.queryByText('调用错误详情')).toBeNull();
     fireEvent.click(group);
-    expect(screen.getByRole('button', { name: /运行命令.*失败/ })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /调用工具.*失败/ })).toBeTruthy();
+    // 单项入口只显示名称；失败信息和退出码在单项详情中仍然可查。
+    fireEvent.click(screen.getByRole('button', { name: '运行命令' }));
+    expect(screen.getByText('完成 · 退出码 2')).toBeTruthy();
+    expect(screen.getByText('命令错误详情')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '调用工具' }));
+    expect(screen.getByText('调用错误详情')).toBeTruthy();
   });
 
   it('缺少工具状态时不虚报完成，轮次失败结论保持在收起容器外', () => {

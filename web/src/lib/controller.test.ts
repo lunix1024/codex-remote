@@ -86,10 +86,28 @@ afterEach(async () => {
 });
 
 describe('React 控制层迁移后的网络与恢复合同', () => {
+  it('工具详情按条去重、缓存和重试，切换会话拒绝旧响应',async()=>{
+    await start();await select();
+    const path='/api/threads/thread-one/turns/turn/items/tool';
+    routes.set(path,()=>json({error:'暂时不可用'},503));
+    await controller.actions.loadItemDetail('turn','tool');
+    expect(controller.useWorkbench().itemDetails?.['turn/tool'].error).toContain('重试');
+    const pending=deferred<Response>();routes.set(path,()=>pending.promise);
+    const reading=controller.actions.loadItemDetail('turn','tool');await controller.actions.loadItemDetail('turn','tool');
+    pending.resolve(json({item:{id:'tool',aggregatedOutput:'完整正文'}}));await reading;
+    await controller.actions.loadItemDetail('turn','tool');
+    expect(calls.filter(call=>call.path===path)).toHaveLength(2);
+    expect(controller.useWorkbench().itemDetails?.['turn/tool'].item?.aggregatedOutput).toBe('完整正文');
+    await select();const old=deferred<Response>();routes.set(path,()=>old.promise);
+    const previous=controller.actions.loadItemDetail('turn','tool');
+    await select({...writable,id:'other'});await select();
+    old.resolve(json({item:{id:'tool',aggregatedOutput:'旧响应'}}));await previous;
+    expect(controller.useWorkbench().itemDetails).toEqual({});
+  });
   it('摘要首屏不读取工具详情，主动展开按轮分页并发去重，失败保留游标可重试', async () => {
     await start();
     routes.set('/api/threads/thread-one', url => {
-      expect(url.searchParams.get('view')).toBe('summary');
+      expect(url.searchParams.get('view')).toBe('timeline');
       return json({ thread: writable, turns: [{ id: 'turn', itemsView: 'summary', items: [{ id: 'answer', type: 'agentMessage', text: '最终回复' }] }], requests: [] });
     });
     await controller.actions.selectThread(writable.id);
@@ -133,7 +151,7 @@ describe('React 控制层迁移后的网络与恢复合同', () => {
     await start();
     routes.set('/api/threads/thread-one', () => json({ thread: writable, turns: [{ id: 'recent', itemsView: 'summary', items: [] }], nextCursor: 'older' }));
     routes.set('/api/threads/thread-one/turns', url => {
-      expect(url.searchParams.get('view')).toBe('summary');
+      expect(url.searchParams.get('view')).toBe('timeline');
       return json({ data: [{ id: 'old', itemsView: 'summary', items: [] }], nextCursor: null });
     });
     await controller.actions.selectThread(writable.id);

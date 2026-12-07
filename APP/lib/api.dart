@@ -157,7 +157,7 @@ class RemoteApi {
   }
 
   /// 按 SSE 空行边界组装事件，支持分块、多行 data、注释心跳与 UTF-8 跨块字符。
-  Stream<Json> events() async* {
+  Stream<Json> events({bool timeline = false}) async* {
     closeEvents();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
@@ -165,7 +165,7 @@ class RemoteApi {
     try {
       final response = await _open(
         client,
-        '/api/events',
+        timeline ? '/api/events?view=timeline' : '/api/events',
       ).timeout(const Duration(seconds: 25));
       _check(response.statusCode, {}, '/api/events');
       final data = <String>[];

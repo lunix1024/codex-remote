@@ -202,7 +202,7 @@ function cancelDetail(): void {
   hasOlderHistory = false;
   clearTimeout(detailTimer); detailGeneration++; olderGeneration++;
   detailController?.abort(); detailController = null; detailRefreshQueued = false;
-  update({ loadingDetail: false, loadingOlder: false, turnHistory: {} });
+  update({ loadingDetail: false, loadingOlder: false, turnHistory: {}, itemDetails: {} });
 }
 function showLogin(): void {
   uploadController?.abort(); uploadController = null;
@@ -348,7 +348,7 @@ async function refreshDetail(): Promise<void> {
   const controller = new AbortController(); detailController = controller;
   update({ loadingDetail: true });
   try {
-    const result = await api(`/api/threads/${encodeURIComponent(threadId)}?view=summary`, { signal: controller.signal });
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}?view=timeline`, { signal: controller.signal });
     if (generation !== detailGeneration || state.selected?.id !== threadId) return;
     const requests: RequestItem[] = (result.requests || []).map((request: RequestItem) => ({ ...request, id: String(request.id) }));
     const previousError = state.detailError;
@@ -389,7 +389,7 @@ async function loadOlderTurns(): Promise<void> {
   const generation = ++olderGeneration; const detail = detailGeneration;
   update({ loadingOlder: true });
   try {
-    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/turns?view=summary&cursor=${encodeURIComponent(cursor)}`);
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/turns?view=timeline&cursor=${encodeURIComponent(cursor)}`);
     if (state.selected?.id !== threadId || generation !== olderGeneration || detail !== detailGeneration) return;
     hasOlderHistory = true;
     update({ turns: mergeById<Turn>([...(result.data || []), ...state.turns]), turnCursor: result.nextCursor || null });
@@ -404,7 +404,7 @@ async function loadOlderTurns(): Promise<void> {
 function mergeHistorySnapshot(snapshot: Turn[], preserveLive: boolean): Turn[] {
   const merged = snapshot.map(turn => {
     const previous = state.turns.find(value => value.id === turn.id);
-    if (!previous || (turn.itemsView !== 'summary' && !preserveLive)) return turn;
+    if (!previous || (!['summary', 'timeline'].includes(turn.itemsView) && !preserveLive)) return turn;
     return { ...turn, items: mergeById((preserveLive ? [...(turn.items || []), ...(previous.items || [])]
       : [...(previous.items || []), ...(turn.items || [])]) as (RecordData & { id: string })[]) };
   });
@@ -430,6 +430,28 @@ async function loadTurnHistory(turnId: string): Promise<void> {
     update({ turnHistory: { ...state.turnHistory, [turnId]: { items: mergeById([...(previous.items || []), ...(result.data || [])]), loaded: true, loading: false, nextCursor: result.nextCursor || null, error: '' } } });
   } catch {
     if (current()) update({ turnHistory: { ...state.turnHistory, [turnId]: { ...previous, loading: false, error: '读取执行过程失败，请重试。' } } });
+  }
+}
+
+/** 单条点击触发读取；在途去重和对象身份校验覆盖 A→B→A、退出登录与条目状态变化。 */
+async function loadItemDetail(turnId: string, itemId: string): Promise<void> {
+  if (!state.selected || state.phase !== 'ready') return;
+  const key = `${turnId}/${itemId}`; const previous = state.itemDetails?.[key];
+  if (previous?.loading || previous?.loaded) return;
+  const threadId = state.selected.id; const session = sessionGeneration; const generation = historyGeneration;
+  const pending = { loading: true, loaded: false, error: '' };
+  update({ itemDetails: { ...state.itemDetails, [key]: pending } });
+  const current = () => session === sessionGeneration && generation === historyGeneration
+    && state.selected?.id === threadId && state.itemDetails?.[key] === pending;
+  try {
+    const record = state.turns.find(turn => turn.id === turnId)?.items?.find(item => item.id === itemId);
+    const query = record && Object.hasOwn(record, 'detailBeforeId') ? `?before=${encodeURIComponent(record.detailBeforeId || '')}` : '';
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/items/${encodeURIComponent(itemId)}${query}`);
+    if (!current()) return;
+    if (result.item?.id !== itemId) throw new Error('执行记录不匹配');
+    update({ itemDetails: { ...state.itemDetails, [key]: { loading: false, loaded: true, item: result.item, error: '' } } });
+  } catch {
+    if (current()) update({ itemDetails: { ...state.itemDetails, [key]: { loading: false, loaded: false, error: '读取工具详情失败，请重试。' } } });
   }
 }
 
@@ -587,7 +609,7 @@ async function queryOperation(id?: string): Promise<void> {
 /** SSE 只更新状态；重连后的快照负责校准，任何事件都不会自动补发 POST。 */
 function openEvents(): void {
   source?.close();
-  const stream = new EventSource('/api/events'); source = stream;
+  const stream = new EventSource('/api/events?view=timeline'); source = stream;
   stream.onopen = () => {
     if (source !== stream || state.phase !== 'ready') return;
     update({ streamConnected: true, notice: state.notice?.message === disconnectNotice ? null : state.notice });
@@ -623,7 +645,7 @@ function openEvents(): void {
   };
 }
 function mergeTurn(turns: Turn[], id: string, incoming: Partial<Turn> = {}): Turn[] {
-  const previous = turns.find(turn => turn.id === id) || { id, status: 'inProgress', items: [] };
+  const previous = turns.find(turn => turn.id === id) || { id, status: 'inProgress', itemsView: 'timeline', items: [] };
   const merged: Turn = { ...previous, ...incoming, id, items: mergeById([...(previous.items || []), ...(incoming.items || [])] as (RecordData & { id: string })[]) };
   return turns.some(turn => turn.id === id) ? turns.map(turn => turn.id === id ? merged : turn) : [...turns, merged];
 }
@@ -663,7 +685,8 @@ function processProtocol(method: string, params: RecordData): void {
     if (!turn.id) return;
     // 轮次阶段切换使已读取的详情失效；仍展开的面板会重新读取，其余保持按需。
     const history = { ...state.turnHistory }; delete history[turn.id];
-    update({ turnHistory: history });
+    const details = Object.fromEntries(Object.entries(state.itemDetails || {}).filter(([key]) => !key.startsWith(turn.id + '/')));
+    update({ turnHistory: history, itemDetails: details });
     turns = mergeTurn(turns, turn.id, turn);
     if (method === 'turn/started') { selected.activeTurnId = turn.id; selected.status = 'active'; }
     else {
@@ -672,6 +695,8 @@ function processProtocol(method: string, params: RecordData): void {
     }
   } else if (method === 'item/started' || method === 'item/completed') {
     const id = params.turnId || selected.activeTurnId || 'live';
+    const details = { ...state.itemDetails }; delete details[`${id}/${params.item?.id}`];
+    update({ itemDetails: details });
     const previous = turns.find(turn => turn.id === id)?.items || [];
     const exists = previous.some(item => item.id === params.item?.id);
     const items = exists ? previous.map(item => item.id === params.item?.id ? { ...item, ...params.item } : item)
@@ -681,7 +706,7 @@ function processProtocol(method: string, params: RecordData): void {
     const id = params.turnId || selected.activeTurnId || 'live';
     const previous = turns.find(turn => turn.id === id)?.items || [];
     const existing = previous.find(item => item.id === params.itemId);
-    const item = { ...(existing || { id: params.itemId, type: method.includes('agentMessage') ? 'agentMessage' : 'commandExecution', status: 'inProgress' }) };
+    const item = { ...(existing || { id: params.itemId, type: method.includes('agentMessage') ? 'agentMessage' : 'commandExecution', phase: 'commentary', status: 'inProgress' }) };
     const field = item.type === 'agentMessage' ? 'text' : 'aggregatedOutput';
     item[field] = (String(item[field] || '') + String(params.delta || '')).slice(-1_000_000);
     turns = mergeTurn(turns, id, { items: existing ? previous.map(value => value.id === item.id ? item : value) : [...previous, item] });
@@ -825,6 +850,7 @@ export const actions = {
   selectThread: (id: string) => safe(() => selectThread(id)),
   loadOlderTurns: () => safe(loadOlderTurns),
   loadTurnHistory,
+  loadItemDetail,
   setDraft(draft: string): void { update({ draft }); saveDraft(); },
   addAttachments(files: File[]): void {
     const thread = state.selected;

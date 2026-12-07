@@ -18,4 +18,5 @@ pub mod rpc;
 pub mod server;
 pub mod session_settings;
 pub mod storage;
+pub mod timeline;
 pub mod uploads;
