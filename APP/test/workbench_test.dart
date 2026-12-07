@@ -9,6 +9,7 @@ import 'package:codex_remote/api.dart';
 import 'package:codex_remote/connection_store.dart';
 import 'package:codex_remote/thread_activity.dart';
 import 'package:codex_remote/conversation.dart';
+import 'package:codex_remote/outgoing_attachment.dart';
 import 'package:codex_remote/workbench.dart';
 
 /// 使用真实本地 HTTP 和 SSE 验证移动端协议，不依赖个人 Codex 会话和真实任务。
@@ -22,6 +23,7 @@ void main() {
   final writes = <Json>[];
   final streams = <HttpResponse>[];
   var sendUnknown = false;
+  Completer<void>? sendGate;
   Json? planSettings;
   List<Json>? planTurns;
   var detailDelay = false;
@@ -69,6 +71,7 @@ void main() {
     writes.clear();
     streams.clear();
     sendUnknown = false;
+    sendGate = null;
     planSettings = null;
     planTurns = null;
     detailDelay = false;
@@ -195,11 +198,15 @@ void main() {
       } else if (path.endsWith('/send')) {
         writes.add(body);
         operationId = body['operationId'];
+        await sendGate?.future;
         if (sendUnknown) {
           request.response.statusCode = 502;
           result = {'error': '上游超时'};
         } else {
-          result = {'turnId': 'turn'};
+          result = {
+            'turnId': 'turn',
+            'userMessageId': 'native-${writes.length}',
+          };
         }
       } else if (path.startsWith('/api/operations/')) {
         result = {'status': 'accepted'};
@@ -811,6 +818,161 @@ void main() {
     expect(writes.length, 2);
     expect(writes.first['expectedTurnId'], isNull);
     expect(writes.last['expectedTurnId'], 'turn');
+  });
+
+  test('追加回答在历史快照尚未回传时立即显示且不会被旧快照清掉', () async {
+    await w.select('thread-a');
+    w.selected = {...w.selected!, 'activeTurnId': 'turn', 'status': 'active'};
+    w.turns = [
+      {
+        'id': 'turn',
+        'status': 'inProgress',
+        'itemsView': 'timeline',
+        'items': [
+          {
+            'id': 'question',
+            'type': 'agentMessage',
+            'phase': 'commentary',
+            'text': '请选择连接协议。',
+          },
+        ],
+      },
+    ];
+    w.setDraft('http://，默认端口 3210');
+    await w.send();
+    // 模型可能很久才回显 steer 消息；手机必须展示已接受的本地消息，不能只清空输入框。
+    final messages = w.turns
+        .expand((turn) => objects(turn['items']))
+        .where((item) => item['type'] == 'userMessage');
+    expect(
+      messages.any((item) => readable(item['content']).contains('默认端口 3210')),
+      isTrue,
+    );
+    await w.refreshDetail();
+    expect(
+      w.turns
+          .expand((turn) => objects(turn['items']))
+          .any(
+            (item) =>
+                item['type'] == 'userMessage' &&
+                readable(item['content']).contains('默认端口 3210'),
+          ),
+      isTrue,
+    );
+  });
+
+  test('追加立即回显发送中，原生事件先于HTTP返回也只显示一份', () async {
+    await w.select('thread-a');
+    w.selected = {...w.selected!, 'activeTurnId': 'turn', 'status': 'active'};
+    sendGate = Completer<void>();
+    w.setDraft('立即追加');
+    final sending = w.send();
+    await waitFor(() => writes.isNotEmpty);
+    expect(objects(w.turns.single['items']).single['localDelivery'], 'sending');
+    await event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'turn',
+        'item': {
+          'id': 'native-1',
+          'type': 'userMessage',
+          'content': [
+            {'type': 'text', 'text': '立即追加'},
+          ],
+        },
+      },
+    });
+    await waitFor(
+      () =>
+          objects(w.turns.single['items'])
+              .any((item) => item['id'] == 'native-1'),
+    );
+    sendGate!.complete();
+    await sending;
+    expect(objects(w.turns.single['items']), hasLength(1));
+    expect(objects(w.turns.single['items']).single['localDelivery'], isNull);
+  });
+
+  test('追加回执晚于助手回复仍按发送顺序合并，不移动到答案后面', () async {
+    await w.select('thread-a');
+    w.selected = {...w.selected!, 'activeTurnId': 'turn', 'status': 'active'};
+    w.setDraft('确认');
+    await w.send();
+    await event({
+      'kind': 'protocol',
+      'method': 'item/agentMessage/delta',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'turn',
+        'itemId': 'response',
+        'delta': '继续处理',
+      },
+    });
+    await waitFor(
+      () =>
+          objects(w.turns.single['items'])
+              .any((item) => item['id'] == 'response'),
+    );
+    expect(objects(w.turns.single['items']).map((item) => item['id']), [
+      'native-1',
+      'response',
+    ]);
+    await event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'turn',
+        'item': {
+          'id': 'native-1',
+          'type': 'userMessage',
+          'content': [
+            {'type': 'text', 'text': '确认'},
+          ],
+        },
+      },
+    });
+    await waitFor(
+      () => objects(w.turns.single['items']).first['localDelivery'] == null,
+    );
+    expect(objects(w.turns.single['items']).map((item) => item['id']), [
+      'native-1',
+      'response',
+    ]);
+  });
+
+  test('快捷回答发送独立文字，不消耗输入草稿和未发送附件', () async {
+    await w.select('thread-a');
+    w.setDraft('保留的草稿');
+    w.draftAttachments = [
+      const OutgoingAttachment(
+        id: 'draft-file',
+        path: 'not-uploaded.txt',
+        name: '草稿文件.txt',
+        size: 10,
+        image: false,
+        mime: 'text/plain',
+      ),
+    ];
+    await w.send(message: 'http://，默认 3210');
+    expect(writes.single['text'], 'http://，默认 3210');
+    expect(writes.single.containsKey('attachments'), isFalse);
+    expect(w.draft, '保留的草稿');
+    expect(w.draftAttachments.single.id, 'draft-file');
+  });
+
+  test('追加结果未知显示待确认，重复点击不会再发', () async {
+    await w.select('thread-a');
+    w.selected = {...w.selected!, 'activeTurnId': 'turn', 'status': 'active'};
+    sendUnknown = true;
+    w.setDraft('未知的追加');
+    await w.send();
+    expect(objects(w.turns.single['items']).single['localDelivery'], 'unknown');
+    await w.send();
+    expect(writes, hasLength(1));
+    expect(w.draft, '未知的追加');
   });
 
   test('审批确认前重复点击不会再次提交，私密答案不落盘', () async {

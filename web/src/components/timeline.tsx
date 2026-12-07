@@ -277,6 +277,17 @@ function TurnContent({ turn, state }: { turn: Turn; state: WorkbenchState }) {
 
 /** 完成的轮次默认只显示问题、用时和结果；过程文字与工具标题均已包含在首屏数据中。 */
 function TimelineTurn({ turn, state }: { turn: Turn; state: WorkbenchState }) {
+  // 同一轮里的追加也是用户发言边界，必须保持在折叠区外并保留与问题、答案的顺序。
+  const segments: RecordData[][] = []; let response = false;
+  for (const item of turn.items || []) {
+    if (!segments.length || item.type === 'userMessage' && response) { segments.push([]); response = false; }
+    segments[segments.length - 1].push(item);
+    if (item.type !== 'userMessage') response = true;
+  }
+  return <>{segments.map((items,index) => <TimelineSegment key={items[0]?.id || index} turn={{...turn,items,...(index ? {processLabel:'执行过程'} : {})}} state={state} />)}</>;
+}
+
+function TimelineSegment({ turn, state }: { turn: Turn; state: WorkbenchState }) {
   const items = turn.items || [];
   let count = 0; while (count < items.length && items[count].type === 'userMessage') count++;
   const leading = items.slice(0, count); const rest = items.slice(count);
@@ -284,7 +295,7 @@ function TimelineTurn({ turn, state }: { turn: Turn; state: WorkbenchState }) {
   const process = rest.filter(item => !results.includes(item) && !['reasoning', 'contextCompaction'].includes(item.type));
   return <>
     {leading.map(item => <TimelineItem key={item.id} item={item} cwd={state.selected?.cwd} />)}
-    <TimelineProcess turn={turn} state={state} items={process} />
+    {process.length > 0 && <TimelineProcess turn={turn} state={state} items={process} />}
     {results.map(item => <TimelineItem key={item.id} item={item} cwd={state.selected?.cwd} />)}
   </>;
 }
@@ -296,7 +307,7 @@ function TimelineProcess({ turn, state, items }: { turn: Turn; state: WorkbenchS
   const beginDisclosure = useContext(DisclosureContext);
   return <Collapsible ref={root} open={open} onOpenChange={next => { beginDisclosure(root.current); setOpen(next); }} className="min-w-0">
     <CollapsibleTrigger className="flex min-h-12 items-center gap-2 rounded-md px-1 text-left text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      <span>{turnDurationLabel(turn)}</span><ChevronDown className={'size-3.5 transition-transform ' + (open ? 'rotate-180' : '')} aria-hidden="true" />
+      <span>{turn.processLabel || turnDurationLabel(turn)}</span><ChevronDown className={'size-3.5 transition-transform ' + (open ? 'rotate-180' : '')} aria-hidden="true" />
     </CollapsibleTrigger>
     <CollapsibleContent>
       {open && <div className="min-w-0 space-y-4 py-2">{items.map(item => ['userMessage', 'agentMessage', 'plan'].includes(item.type)

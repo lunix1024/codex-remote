@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'api.dart';
 import 'workbench.dart';
 import 'requests.dart';
+import 'chat_questions.dart';
 import 'attachments.dart';
 import 'user_message.dart';
 import 'image_preview.dart';
@@ -895,6 +896,10 @@ class _ConversationState extends State<Conversation> {
               key: ValueKey('${threadId}_${item['id']}'),
               item: item,
               w: w,
+              onSendReply: () {
+                _disclosureAnchor = null;
+                follow = true;
+              },
             ),
           ),
         );
@@ -917,6 +922,32 @@ class _ConversationState extends State<Conversation> {
 
   /// 用时折叠区仅控制可见性，内容已在首次会话响应中准备好；工具行自身负责单条详情请求。
   List<Widget> _timelineTurn(Json turn, Workbench w) {
+    // 追加属于用户新的发言边界。每段分别折叠过程，不能把后续问题、回复重新排列到旧答案前。
+    final segments = <List<Json>>[];
+    var hasResponse = false;
+    for (final item in objects(turn['items'])) {
+      if (segments.isEmpty || item['type'] == 'userMessage' && hasResponse) {
+        segments.add([]);
+        hasResponse = false;
+      }
+      segments.last.add(item);
+      if (item['type'] != 'userMessage') hasResponse = true;
+    }
+    return [
+      for (var index = 0; index < segments.length; index++)
+        ..._timelineSegment(
+          {
+            ...turn,
+            'items': segments[index],
+            if (index > 0) 'processLabel': '执行过程',
+          },
+          w,
+          index,
+        ),
+    ];
+  }
+
+  List<Widget> _timelineSegment(Json turn, Workbench w, int segment) {
     final items = objects(turn['items']);
     final leading = items
         .takeWhile((item) => item['type'] == 'userMessage')
@@ -943,39 +974,40 @@ class _ConversationState extends State<Conversation> {
         w,
         includeHistory: false,
       ),
-      TurnProcessPanel(
-        key: ValueKey(('process', threadId, turn['id'])),
-        turn: turn,
-        onDisclosure: _beginDisclosure,
-        builder: () => Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (final item in process)
-              if ([
-                'userMessage',
-                'agentMessage',
-                'plan',
-              ].contains(item['type']))
-                ..._turn(
-                  {
-                    ...turn,
-                    'itemsView': 'full',
-                    'items': [item],
-                  },
-                  w,
-                  includeHistory: false,
-                )
-              else
-                ToolRecord(
-                  key: ValueKey(('tool', threadId, turn['id'], item['id'])),
-                  item: item,
-                  w: w,
-                  turnId: turn['id'].toString(),
-                  onDisclosure: _beginDisclosure,
-                ),
-          ],
+      if (process.isNotEmpty)
+        TurnProcessPanel(
+          key: ValueKey(('process', threadId, turn['id'], segment)),
+          turn: turn,
+          onDisclosure: _beginDisclosure,
+          builder: () => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final item in process)
+                if ([
+                  'userMessage',
+                  'agentMessage',
+                  'plan',
+                ].contains(item['type']))
+                  ..._turn(
+                    {
+                      ...turn,
+                      'itemsView': 'full',
+                      'items': [item],
+                    },
+                    w,
+                    includeHistory: false,
+                  )
+                else
+                  ToolRecord(
+                    key: ValueKey(('tool', threadId, turn['id'], item['id'])),
+                    item: item,
+                    w: w,
+                    turnId: turn['id'].toString(),
+                    onDisclosure: _beginDisclosure,
+                  ),
+            ],
+          ),
         ),
-      ),
       ..._turn(
         {...turn, 'itemsView': 'full', 'items': results},
         w,
@@ -1132,9 +1164,15 @@ class _ConversationState extends State<Conversation> {
 }
 
 class Message extends StatelessWidget {
-  const Message({super.key, required this.item, required this.w});
+  const Message({
+    super.key,
+    required this.item,
+    required this.w,
+    this.onSendReply,
+  });
   final Json item;
   final Workbench w;
+  final VoidCallback? onSendReply;
   @override
   Widget build(BuildContext context) {
     final user = item['type'] == 'userMessage';
@@ -1142,7 +1180,31 @@ class Message extends StatelessWidget {
     final parts = user
         ? userMessageParts(objects(item['content']), cwd)
         : <Json>[];
-    if (user) return _userContent(context, parts, cwd);
+    if (user) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          _userContent(context, parts, cwd),
+          if (item['localDelivery'] != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(
+                const {
+                      'sending': '正在追加…',
+                      'sent': '已追加，等待响应',
+                      'unknown': '追加结果待确认',
+                      'delivered': '已追加',
+                    }[item['localDelivery']] ??
+                    '',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+        ],
+      );
+    }
     final text = readable(item['text']);
     if (!user && text.isEmpty) return const SizedBox.shrink();
     return Padding(
@@ -1169,6 +1231,7 @@ class Message extends StatelessWidget {
                 ),
               if (!user) const SizedBox(height: 6),
               if (text.isNotEmpty) _markdown(context, text, cwd),
+              ChatQuestionReply(w: w, item: item, onSubmitted: onSendReply),
               for (final part in parts) ...[
                 if (part['type'] == 'text' && readable(part['text']).isNotEmpty)
                   _markdown(context, readable(part['text']), cwd),
@@ -1296,7 +1359,7 @@ class _TurnProcessPanelState extends State<TurnProcessPanel> {
       initiallyExpanded: open,
       tilePadding: const EdgeInsets.symmetric(horizontal: 4),
       title: Text(
-        turnDurationLabel(widget.turn),
+        widget.turn['processLabel'] ?? turnDurationLabel(widget.turn),
         style: TextStyle(
           fontSize: 13,
           color: Theme.of(context).colorScheme.onSurfaceVariant,

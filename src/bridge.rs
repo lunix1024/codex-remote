@@ -1229,8 +1229,10 @@ impl Bridge {
             });
         }
         let input = json!(input);
+        // 手机用此标识将 HTTP 回执与原生用户消息事件合并，避免追加回显出现两份。
+        let user_message_id = Uuid::new_v4().to_string();
         let turn_id = if let Some(expected) = expected_turn.filter(|id| !id.is_empty()) {
-            self.rpc.call("turn/steer",json!({"threadId":id,"expectedTurnId":expected,"input":input,"clientUserMessageId":Uuid::new_v4().to_string()})).await?["turnId"].clone()
+            self.rpc.call("turn/steer",json!({"threadId":id,"expectedTurnId":expected,"input":input,"clientUserMessageId":user_message_id})).await?["turnId"].clone()
         } else {
             if let Err(error) = self.turns(id, None).await {
                 if !empty_history(&error.message) {
@@ -1240,7 +1242,13 @@ impl Bridge {
             if self.state.lock().await.active.contains_key(id) {
                 return Err(AppError::new(409, "任务正在执行，请刷新状态后使用追加指令"));
             }
-            self.rpc.call("turn/start",json!({"threadId":id,"input":input,"clientUserMessageId":Uuid::new_v4().to_string()})).await?["turn"]["id"].clone()
+            self.rpc
+                .call(
+                    "turn/start",
+                    json!({"threadId":id,"input":input,"clientUserMessageId":user_message_id}),
+                )
+                .await?["turn"]["id"]
+                .clone()
         };
         let turn = turn_id
             .as_str()
@@ -1252,7 +1260,7 @@ impl Bridge {
             .insert(id.into(), turn.into());
         // 标题是共享会话元数据，不能仅靠 normalize 的 preview 回退让手机看起来有名称。
         // 命名失败不能把已被接受的模型发送报成失败，否则用户可能误重发同一条消息。
-        let mut result = json!({"turnId":turn_id});
+        let mut result = json!({"turnId":turn_id,"userMessageId":user_message_id});
         if let Some(name) = self.name_unnamed_thread(id, text, attachments).await {
             result["threadName"] = json!(name);
         }
@@ -2097,13 +2105,23 @@ mod tests {
         let detail = bridge.detail("thread").await.unwrap();
         assert_eq!(detail["thread"]["activeTurnId"], "running");
         assert_eq!(detail["thread"]["capabilities"]["approvals"], true);
+        let sent = bridge
+            .send("thread", "追加", Some("running"), "shared")
+            .await
+            .unwrap();
+        assert_eq!(sent["turnId"], "running");
+        // 回执标识必须与实际派发的一致，手机才能稳定去重，不能只断言多了一个字段。
+        let sent_calls = calls.lock().unwrap();
+        let steer = sent_calls
+            .iter()
+            .find(|call| call["method"] == "turn/steer")
+            .unwrap();
         assert_eq!(
-            bridge
-                .send("thread", "追加", Some("running"), "shared")
-                .await
-                .unwrap(),
-            json!({"turnId":"running"})
+            sent["userMessageId"],
+            steer["params"]["clientUserMessageId"]
         );
+        assert!(Uuid::parse_str(sent["userMessageId"].as_str().unwrap()).is_ok());
+        drop(sent_calls);
         bridge.interrupt("thread", "running").await.unwrap();
         *turns.lock().unwrap() = vec![json!({"id":"running","status":"completed","items":[]})];
         bridge.turns("thread", None).await.unwrap();

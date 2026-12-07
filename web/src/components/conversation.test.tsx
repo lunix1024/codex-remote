@@ -36,6 +36,18 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('会话内容与本机输出的安全展示', () => {
+  it('收起执行过程时仍显示同轮追加回复，问题和答案保持原始顺序', () => {
+    const {container} = render(<Timeline state={snapshot({turns:[{id:'turn',status:'completed',itemsView:'timeline',items:[
+      {id:'question',type:'agentMessage',phase:'final_answer',text:'请确认参数。'},
+      {id:'reply',type:'userMessage',content:[{type:'text',text:'我的追加回复'}]},
+      {id:'progress',type:'agentMessage',phase:'commentary',text:'隐含过程'},
+      {id:'answer',type:'agentMessage',phase:'final_answer',text:'处理完成。'},
+    ]}]})}/>);
+    expect(screen.getByText('我的追加回复')).toBeTruthy();
+    expect(screen.queryByText('隐含过程')).toBeNull();
+    expect(container.textContent!.indexOf('请确认参数。')).toBeLessThan(container.textContent!.indexOf('我的追加回复'));
+    expect(container.textContent!.indexOf('我的追加回复')).toBeLessThan(container.textContent!.indexOf('处理完成。'));
+  });
   it('默认收起用时且结果可见，用时展开不发请求，单条点击才请求正文并展示重试', async () => {
     const value=snapshot({turns:[{id:'turn',status:'completed',itemsView:'timeline',durationMs:67000,items:[
       {id:'progress',type:'agentMessage',phase:'commentary',text:'过程说明完整可读'},

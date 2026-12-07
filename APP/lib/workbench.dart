@@ -113,6 +113,9 @@ class Workbench extends ChangeNotifier {
 
   /// 单条工具正文只在用户点击后进入内存；与当前会话同生命周期，绝不写入偏好或磁盘。
   final Map<String, Json> itemDetails = {};
+
+  /// 仅在内存保留追加消息的即时回显；持久台账仍负责未知结果，绝不据此自动重发。
+  final Map<String, Json> _steerEchoes = {};
   int _historyGeneration = 0;
   bool _hasOlderHistory = false;
   Json status = {};
@@ -194,13 +197,14 @@ class Workbench extends ChangeNotifier {
       detailError.isEmpty &&
       selected != null &&
       pending(selected!['id']) == null;
-  bool get canSend =>
+  bool get canCompose =>
       canWrite &&
       capable('send') &&
       (!active || capable('steer')) &&
       !pickingAttachments &&
-      !preparingSend &&
-      (draft.trim().isNotEmpty || draftAttachments.isNotEmpty);
+      !preparingSend;
+  bool get canSend =>
+      canCompose && (draft.trim().isNotEmpty || draftAttachments.isNotEmpty);
   void emit() {
     if (!_disposed) notifyListeners();
   }
@@ -257,6 +261,7 @@ class Workbench extends ChangeNotifier {
     emit();
     final generation = ++_session;
     itemDetails.clear();
+    _steerEchoes.clear();
     try {
       // 所有登录入口统一拆分链接；链接中明确携带的 Token 优先于已记住或手填的旧口令。
       final connection = connectionInput(input);
@@ -346,6 +351,7 @@ class Workbench extends ChangeNotifier {
     _olderRequest++;
     _session++;
     itemDetails.clear();
+    _steerEchoes.clear();
     _list++;
     _detail++;
     _stopEvents();
@@ -785,6 +791,15 @@ class Workbench extends ChangeNotifier {
     List<Json> snapshot, {
     bool preserveLive = false,
   }) {
+    return _overlaySteerEchoes(
+      _historySnapshotRaw(snapshot, preserveLive: preserveLive),
+    );
+  }
+
+  List<Json> _historySnapshotRaw(
+    List<Json> snapshot, {
+    bool preserveLive = false,
+  }) {
     final previous = {for (final turn in turns) turn['id']: turn};
     final merged = [
       for (final turn in snapshot)
@@ -1016,6 +1031,85 @@ class Workbench extends ChangeNotifier {
     emit();
   }
 
+  /// 新主机按消息 ID 精确合并；旧主机只匹配发送后新增的同文消息，避免误吞重复“确认”。
+  bool _matchesSteerEcho(Json echo, Json item) {
+    if (item['type'] != 'userMessage' || item['localOperationId'] != null) {
+      return false;
+    }
+    if (item['id'] == object(echo['item'])['id']) return true;
+    if ((echo['baseline'] as List).contains(item['id'])) return false;
+    String text(Json row) =>
+        objects(row['content'])
+            .map((part) => part['text'] ?? '')
+            .join('\n')
+            .trim();
+    return text(item) == text(object(echo['item']));
+  }
+
+  List<Json> _overlaySteerEchoes(List<Json> snapshot) {
+    final thread = selected?['id'];
+    final result = [
+      for (final turn in snapshot)
+        {
+          ...turn,
+          'items': objects(turn['items'])
+              .where((item) => item['localOperationId'] == null)
+              .toList(),
+        },
+    ];
+    for (final entry in Map<String, Json>.from(_steerEchoes).entries) {
+      final echo = entry.value;
+      if (echo['threadId'] != thread) continue;
+      final index = result.indexWhere((turn) => turn['id'] == echo['turnId']);
+      if (index < 0) {
+        result.add({
+          'id': echo['turnId'],
+          'status': 'inProgress',
+          'itemsView': 'timeline',
+          'items': [echo['item']],
+        });
+      } else {
+        final items = objects(result[index]['items']);
+        final native = items.indexWhere(
+          (item) => _matchesSteerEcho(echo, item),
+        );
+        final item = native < 0 ? object(echo['item']) : items.removeAt(native);
+        if (native >= 0) _steerEchoes.remove(entry.key);
+        // 回显属于发送时的位置，不能因为助手或原生回执晚到而移动到新答案后面。
+        final insertion = items.indexWhere(
+          (item) =>
+              item['localOperationId'] == null &&
+              !(echo['baseline'] as List).contains(item['id']),
+        );
+        items.insert(insertion < 0 ? items.length : insertion, item);
+        result[index] = {...result[index], 'items': items};
+      }
+    }
+    return result;
+  }
+
+  void _updateSteerEcho(
+    String operation,
+    String? delivery, {
+    String? nativeId,
+  }) {
+    final echo = _steerEchoes[operation];
+    if (echo == null) return;
+    if (delivery == null) {
+      _steerEchoes.remove(operation);
+    } else {
+      echo['item'] = {
+        ...object(echo['item']),
+        'id': ?nativeId,
+        'localDelivery': delivery == 'sent' && echo['responseSeen'] == true
+            ? 'delivered'
+            : delivery,
+      };
+    }
+    turns = _overlaySteerEchoes(turns);
+    emit();
+  }
+
   Future<void> _saveOperations() async {
     await prefs.setString('${_scope}operations', jsonEncode(operations));
     emit();
@@ -1097,11 +1191,16 @@ class Workbench extends ChangeNotifier {
     }
   }
 
-  Future<void> send() async {
-    if (!canSend) return;
+  Future<void> send({String? message}) async {
+    // 文字问题的快捷回复直接发送选项答案，不能覆盖草稿或夹带尚未提交的附件。
+    if (message == null ? !canSend : !canCompose || message.trim().isEmpty) {
+      return;
+    }
     final thread = selected!, generation = _session;
-    final text = draft.trim();
-    var files = [...draftAttachments];
+    final text = (message ?? draft).trim();
+    var files = message == null
+        ? [...draftAttachments]
+        : <OutgoingAttachment>[];
     final attachmentKey = _draftAttachmentKey;
     final preparation = ++_preparation;
     // 上传不进入模型操作台账；每个文件编号固定，可安全重试，正式发送仍只通过 _write。
@@ -1167,6 +1266,27 @@ class Workbench extends ChangeNotifier {
       if (files.isNotEmpty)
         'attachmentIds': files.map((file) => file.id).toList(),
     };
+    if (thread['activeTurnId'] is String && files.isEmpty) {
+      final turnId = thread['activeTurnId'];
+      _steerEchoes[op['id'] as String] = {
+        'threadId': thread['id'],
+        'turnId': turnId,
+        'baseline': objects(
+          turns.where((row) => row['id'] == turnId).firstOrNull?['items'],
+        ).map((row) => row['id']).toList(),
+        'item': {
+          'id': 'local-${op['id']}',
+          'type': 'userMessage',
+          'content': [
+            {'type': 'text', 'text': text},
+          ],
+          'localOperationId': op['id'],
+          'localDelivery': 'sending',
+        },
+      };
+      turns = _overlaySteerEchoes(turns);
+      emit();
+    }
     final result = await _write('/api/threads/${thread['id']}/send', {
       'text': op['text'],
       'expectedControlTarget': thread['controlTarget'],
@@ -1174,7 +1294,17 @@ class Workbench extends ChangeNotifier {
       if (files.isNotEmpty)
         'attachments': files.map((file) => file.id).toList(),
     }, op);
-    if (result == null || generation != _session) return;
+    if (generation != _session) return;
+    _updateSteerEcho(
+      op['id'] as String,
+      result != null
+          ? 'sent'
+          : pending(thread['id']) != null
+          ? 'unknown'
+          : null,
+      nativeId: result?['userMessageId'] as String?,
+    );
+    if (result == null) return;
     _finishDraft(op);
     // POST 回执可能先于 turn/started 到达；立即带入轮次，下一条指令才能正确追加。
     if (selected?['id'] == thread['id'] && result['turnId'] != null) {
@@ -1314,6 +1444,13 @@ class Workbench extends ChangeNotifier {
           operations.removeWhere((item) => item['id'] == op['id']);
           await _saveOperations();
           final success = !['failed', 'rejected'].contains(result['status']);
+          if (op['kind'] == 'send') {
+            _updateSteerEcho(
+              op['id'],
+              success ? 'sent' : null,
+              nativeId: object(result['result'])['userMessageId'] as String?,
+            );
+          }
           notice = success
               ? '已确认：操作已被接受。'
               : '操作未成功：${readable(result['error'])}';
@@ -1615,6 +1752,22 @@ class Workbench extends ChangeNotifier {
       };
     }
     if (incoming == null || incoming['id'] == null) return;
+    if (incoming['type'] == 'userMessage') {
+      // 同 ID 合并时显式清除本地标记，再由统一覆盖层按 ID/发送边界消除副本。
+      incoming = {...incoming, 'localOperationId': null, 'localDelivery': null};
+    } else if (incoming['type'] == 'agentMessage') {
+      for (final echo in _steerEchoes.values.where(
+        (echo) => echo['threadId'] == threadId && echo['turnId'] == turnId,
+      )) {
+        echo['responseSeen'] = true;
+        if (object(echo['item'])['localDelivery'] == 'sent') {
+          echo['item'] = {
+            ...object(echo['item']),
+            'localDelivery': 'delivered',
+          };
+        }
+      }
+    }
     final previous =
         items.where((i) => i['id'] == incoming!['id']).firstOrNull ?? {};
     turns = _merge([
@@ -1627,6 +1780,7 @@ class Workbench extends ChangeNotifier {
         ]),
       },
     ]);
+    turns = _overlaySteerEchoes(turns);
     _liveRevision++;
   }
 
@@ -1636,6 +1790,7 @@ class Workbench extends ChangeNotifier {
     codexInfo.dispose();
     _session++;
     itemDetails.clear();
+    _steerEchoes.clear();
     _stopEvents();
     _searchTimer?.cancel();
     _detailTimer?.cancel();

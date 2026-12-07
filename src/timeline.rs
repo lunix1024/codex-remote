@@ -104,6 +104,8 @@ fn command_action_title(action: &Value) -> Option<String> {
                 .map(|query| format!("搜索 {}", short_title(query)))
                 .unwrap_or_else(|| "搜索代码".into()),
         ),
+        // unknown 仍附带未经过显示层引号转义的原始脚本，优先用它识别实际活动。
+        "unknown" => action["command"].as_str().and_then(script_activity),
         _ => None,
     }
 }
@@ -128,7 +130,7 @@ fn command_name(command: &str) -> String {
     let name = file_name(program).trim_end_matches(".exe");
     let lower = name.to_ascii_lowercase();
     if ["powershell", "pwsh"].contains(&lower.as_str()) {
-        return "PowerShell".into();
+        return powershell_activity(rest);
     }
     let sub = rest.split_whitespace().next().unwrap_or("");
     let allowed = match lower.as_str() {
@@ -147,6 +149,98 @@ fn command_name(command: &str) -> String {
     } else {
         short_title(name)
     }
+}
+
+/// Windows 上游通常只标记 unknown，外层解释器名称不代表活动。
+/// 这里只做词法摘要，不运行脚本；引号内的内容不作为新命令，输出、凭据和完整参数不进入标题。
+fn powershell_activity(arguments: &str) -> String {
+    let lower = arguments.to_ascii_lowercase();
+    let Some(start) = lower.find("-command") else {
+        return "执行脚本".into();
+    };
+    let script = arguments[start + 8..].trim().trim_matches(['\"', '\'']);
+    script_activity(script).unwrap_or_else(|| "执行脚本".into())
+}
+
+fn script_activity(script: &str) -> Option<String> {
+    let mut tokens = Vec::<String>::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in script.chars().take(16384) {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '`' {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+        } else if ch == '\'' || ch == '\"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() || [';', '|', '&'].contains(&ch) {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            if [';', '|', '&', '\n', '\r'].contains(&ch) {
+                tokens.push(";".into());
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        tokens.push(word);
+    }
+    for statement in tokens.split(|token| token == ";") {
+        let Some(program) = statement.first() else {
+            continue;
+        };
+        let name = file_name(program)
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase();
+        let title = match name.as_str() {
+            "get-content" | "cat" | "gc" => {
+                let path = statement.iter().skip(1).find(|token| {
+                    !token.starts_with('-')
+                        && (token.contains('/') || token.contains('\\') || token.contains('.'))
+                        && token.len() <= 240
+                        && !token.contains(['|', ';', '{', '}', '$', '\n', '\r', '\"', '\''])
+                });
+                path.map(|path| format!("读取 {}", file_name(path)))
+                    .unwrap_or_else(|| "读取文件".into())
+            }
+            "rg" | "select-string" | "findstr" => "搜索代码".into(),
+            "get-childitem" | "ls" | "dir" => "查找文件".into(),
+            "get-nettcpconnection" | "test-netconnection" => "检查网络连接".into(),
+            "get-process" | "get-ciminstance" => "检查运行环境".into(),
+            "git" => match statement.get(1).map(String::as_str) {
+                Some("diff") => "查看代码差异",
+                Some("status") => "检查代码改动",
+                _ => "执行 Git 操作",
+            }
+            .into(),
+            "cargo" => match statement.get(1).map(String::as_str) {
+                Some("test") => "运行 Rust 测试",
+                Some("build") => "构建主机程序",
+                _ => "检查 Rust 项目",
+            }
+            .into(),
+            "npm" | "pnpm" | "yarn" => "检查网页项目".into(),
+            "python" | "python3" | "py" => "运行 Python 脚本".into(),
+            "copy-item" | "move-item" | "set-content" | "add-content" => "更新文件".into(),
+            _ => continue,
+        };
+        return Some(short_title(&title));
+    }
+    None
 }
 
 /// 文字消息与结构化计划属于用户可见内容；推理和上下文压缩不进入公开过程。
@@ -263,6 +357,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_shell_wrapper_displays_the_activity_instead_of_interpreter_name() {
+        let raw = json!({"type":"commandExecution", "command":"\"C:\\Program Files\\PowerShell\\pwsh.exe\" -Command \"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content -Encoding UTF8 'APP/lib/api.dart'\""});
+        assert_eq!(item(&raw).unwrap()["title"], "读取 api.dart");
+    }
+
+    #[test]
+    fn unknown_action_uses_the_original_multiline_script_without_wrapper_escaping() {
+        let raw = json!({"type":"commandExecution", "command":"pwsh.exe -Command '显示层转义包装'", "commandActions":[{"type":"unknown","command":"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding\nrg --files -g '*.rs'\nGet-Content -LiteralPath 'src/server.rs' -Encoding UTF8 | ForEach-Object { $_ }"}]});
+        assert_eq!(item(&raw).unwrap()["title"], "搜索代码");
+        let raw = json!({"type":"commandExecution", "command":"pwsh.exe -Command '显示层转义包装'", "commandActions":[{"type":"unknown","command":"$i=1\nGet-Content -LiteralPath 'src/server.rs' -Encoding UTF8 | ForEach-Object { $_ }"}]});
+        assert_eq!(item(&raw).unwrap()["title"], "读取 server.rs");
+    }
+
+    #[test]
     fn tool_names_describe_the_activity_without_sending_bodies() {
         for (raw, title) in [
             (
@@ -275,7 +383,7 @@ mod tests {
             ),
             (
                 json!({"type":"commandExecution","command":"\"C:\\Program Files\\PowerShell\\pwsh.exe\" -Command '私有脚本'"}),
-                "PowerShell",
+                "执行脚本",
             ),
             (
                 json!({"type":"mcpToolCall","tool":"exec_command","arguments":{"title":"验证 Android 构建","cmd":"完整命令"}}),
