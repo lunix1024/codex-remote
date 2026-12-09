@@ -195,7 +195,7 @@ void main() {
     expect(w.canSend, isTrue);
     tester.view.viewInsets = const FakeViewPadding(bottom: 250);
     await tester.pumpAndSettle();
-    expect(tester.getBottomRight(find.text('发送')).dy, lessThan(390));
+    expect(tester.getBottomRight(find.byTooltip('发送消息')).dy, lessThan(390));
     await tester.tap(find.byTooltip('移除说明.pdf'));
     await tester.pumpAndSettle();
     expect(w.draftAttachments, isEmpty);

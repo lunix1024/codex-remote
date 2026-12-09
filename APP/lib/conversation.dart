@@ -18,6 +18,7 @@ import 'session_settings.dart';
 import 'ui/theme/remote_theme.dart';
 import 'ui/components/measure_size.dart';
 import 'ui/components/press_feedback.dart';
+import 'ui/components/composer_send_button.dart';
 import 'ui/components/attachment_tile.dart';
 import 'ui/motion/remote_motion.dart';
 export 'attachments.dart' show hostPath;
@@ -721,37 +722,23 @@ class _ConversationState extends State<Conversation> {
                                                 ),
                                               ),
                                             const SizedBox(width: 4),
-                                            PressFeedback(
+                                            ComposerSendButton(
+                                              // 切换主机／会话时销毁旧反馈，旧请求回执不会污染新按钮。
+                                              key: ValueKey((
+                                                'composer-send',
+                                                w.address,
+                                                threadId,
+                                                _threadGeneration,
+                                              )),
                                               enabled: w.canSend,
-                                              child: FilledButton(
-                                                style: FilledButton.styleFrom(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 14,
-                                                      ),
-                                                ),
-                                                onPressed: w.canSend
-                                                    ? () {
-                                                        _disclosureAnchor =
-                                                            null;
-                                                        follow = true;
-                                                        w.send();
-                                                      }
-                                                    : null,
-                                                child: RemoteSwap(
-                                                  child: Text(
-                                                    w.preparingSend
-                                                        ? '上传中…'
-                                                        : w.active
-                                                        ? '追加'
-                                                        : '发送',
-                                                    key: ValueKey((
-                                                      w.preparingSend,
-                                                      w.active,
-                                                    )),
-                                                  ),
-                                                ),
-                                              ),
+                                              appending: w.active,
+                                              uploading:
+                                                  w.uploadLabel.isNotEmpty,
+                                              onSend: () async {
+                                                _disclosureAnchor = null;
+                                                follow = true;
+                                                await w.send();
+                                              },
                                             ),
                                           ],
                                         ),

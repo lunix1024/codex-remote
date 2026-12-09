@@ -310,6 +310,136 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final appending in [false, true]) {
+    testWidgets('${appending ? '追加' : '发送'}点击后明确显示处理中，等待期间禁止重复提交', (
+      tester,
+    ) async {
+      final w = await mount(
+        tester,
+        create: _SendingWorkbench.new,
+      ) as _SendingWorkbench;
+      if (appending) {
+        w.selected = {
+          ...w.selected!,
+          'activeTurnId': 'active',
+          'capabilities': {'send': true, 'steer': true, 'interrupt': true},
+        };
+      }
+      w.setDraft('测试按钮反馈');
+      // 追加状态条本身持续律动，本测试只等待按钮的有限入场动画结束。
+      await tester.pump(const Duration(milliseconds: 400));
+      final label = appending ? '追加' : '发送';
+      final arrow = find.byKey(const ValueKey('composer-send-arrow'));
+      final before = tester.getCenter(arrow);
+      await tester.tap(find.byTooltip(appending ? '追加指令' : '发送消息'));
+      await tester.pump();
+      expect(w.sendCalls, 1);
+      expect(find.byTooltip('$label中'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(tester.getCenter(arrow).dy, lessThan(before.dy - 2));
+      expect(tester.getSize(find.byTooltip('$label中')), const Size(48, 48));
+      // 起飞完成后才展示进度环；请求未完成时应持续可见，不能只闪过一帧。
+      await tester.pump(const Duration(milliseconds: 150));
+      final button = find.descendant(
+        of: find.byTooltip('$label中'),
+        matching: find.byType(FilledButton),
+      );
+      expect(
+        find.descendant(
+          of: button,
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.widget<FilledButton>(button).onPressed, isNull);
+      await tester.tapAt(tester.getCenter(button));
+      await tester.pump(const Duration(seconds: 1));
+      expect(w.sendCalls, 1);
+      expect(find.byTooltip('$label中'), findsOneWidget);
+      w.finishSend.complete();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byTooltip('$label中'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('快速回执也保留可感知的点击反馈，不延迟实际发送', (tester) async {
+    final w =
+        await mount(tester, create: _SendingWorkbench.new) as _SendingWorkbench;
+    w.finishSend.complete();
+    w.setDraft('立即返回的请求');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送消息'));
+    await tester.pump();
+    expect(w.sendCalls, 1);
+    expect(w.draft, isEmpty);
+    expect(find.byTooltip('发送中'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byTooltip('发送中'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送中'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('减少动画时静态提示提交状态，保留读屏语义和原生禁用状态', (tester) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    final semantics = tester.ensureSemantics();
+    // 句柄必须在测试体返回前释放；addTearDown 晚于框架对读屏句柄的泄漏检查。
+    final w =
+        await mount(tester, create: _SendingWorkbench.new) as _SendingWorkbench;
+    w.setDraft('减少动画仍可发送');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送消息'));
+    await tester.pump();
+    final progress = tester.widget<CircularProgressIndicator>(
+      find.byKey(const ValueKey('composer-send-progress')),
+    );
+    expect(progress.value, isNotNull);
+    expect(find.byKey(const ValueKey('composer-send-arrow')), findsNothing);
+    expect(
+      tester.getSemantics(find.byType(Scaffold)).toStringDeep(),
+      contains('发送中'),
+    );
+    // 静态反馈不会持续请求动画帧，主机慢回执时依然能稳定读取界面。
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(w.sendCalls, 1);
+    w.finishSend.complete();
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送消息'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    semantics.dispose();
+  });
+
+  testWidgets('切换会话立即移除旧发送反馈，旧回执不会改动新会话按钮和草稿', (tester) async {
+    final w =
+        await mount(tester, create: _SendingWorkbench.new) as _SendingWorkbench;
+    w.setDraft('旧会话消息');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送消息'));
+    await tester.pump();
+    w.selected = {...w.selected!, 'id': 'other'};
+    w.setDraft('新会话草稿');
+    await tester.pumpAndSettle();
+    final button = find.descendant(
+      of: find.byTooltip('发送消息'),
+      matching: find.byType(FilledButton),
+    );
+    expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+    expect(find.byTooltip('发送中'), findsNothing);
+    w.finishSend.complete();
+    await tester.pumpAndSettle();
+    expect(w.draft, '新会话草稿');
+    expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('顶部刷新仅读取会话，加载时禁用重复点击，底部设置入口保留', (tester) async {
     final w = await mount(
       tester,
@@ -498,6 +628,28 @@ class _RefreshingWorkbench extends Workbench {
     emit();
     await finishRefresh.future;
     loadingDetail = false;
+    emit();
+  }
+}
+
+/// 只控制主机回执时机，沿用真实操作台账的禁用条件，避免把按钮反馈误测成网络行为。
+class _SendingWorkbench extends Workbench {
+  _SendingWorkbench(super.prefs);
+  final finishSend = Completer<void>();
+  int sendCalls = 0;
+
+  @override
+  Future<void> send({String? message}) async {
+    if (!canSend) return;
+    final id = selected!['id'];
+    sendCalls++;
+    operations = [
+      {'id': 'send-$sendCalls', 'threadId': id, 'kind': 'send'},
+    ];
+    emit();
+    await finishSend.future;
+    operations = [];
+    if (selected?['id'] == id) draft = '';
     emit();
   }
 }
