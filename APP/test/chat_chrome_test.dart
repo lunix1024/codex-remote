@@ -292,13 +292,16 @@ void main() {
   });
 
   testWidgets('执行中不支持追加时不作错误承诺，短屏键盘下停止仍可达', (tester) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     final w = await mount(tester);
     w.selected = {...w.selected!, 'activeTurnId': 'active'};
     w.setDraft('保留的草稿');
     w.emit();
     await tester.pumpAndSettle();
-    expect(find.text('正在执行 · 请等待任务完成'), findsOneWidget);
-    expect(find.text('正在执行 · 可以继续追加指令'), findsNothing);
+    expect(find.text('请等待任务完成'), findsOneWidget);
+    expect(find.text('可以继续追加指令'), findsNothing);
     expect(w.canSend, isFalse);
     tester.view.physicalSize = const Size(360, 640);
     tester.view.viewInsets = const FakeViewPadding(bottom: 320);

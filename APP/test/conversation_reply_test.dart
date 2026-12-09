@@ -87,6 +87,10 @@ void main() {
       ];
     tester.view.physicalSize = const Size(375, 812);
     tester.view.devicePixelRatio = 1;
+    // 本组验证回复流程，连续律动由 execution_status_bar_test 单独按帧验证。
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
@@ -185,9 +189,47 @@ void main() {
         ],
       },
     ]);
-    expect(find.text('已追加，等待响应'), findsOneWidget);
+    expect(find.text('已追加，等待响应'), findsWidgets);
     expect(find.text('http://，默认端口 3210'), findsOneWidget);
     await capture(tester, 'chat-steer-sent');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('执行状态条在真实聊天布局展示活动和用时', (tester) async {
+    final w = await mount(tester, [
+      {
+        'id': 'user',
+        'type': 'userMessage',
+        'content': [
+          {'type': 'text', 'text': '检查接口并运行测试'},
+        ],
+      },
+      {
+        'id': 'progress',
+        'type': 'agentMessage',
+        'phase': 'commentary',
+        'text': '正在核对接口和测试用例。',
+      },
+      {
+        'id': 'tool',
+        'type': 'commandExecution',
+        'title': '搜索代码',
+        'status': 'inProgress',
+        'detailsDeferred': true,
+      },
+    ]);
+    w.turns.single['startedAtMs'] =
+        DateTime.now().millisecondsSinceEpoch - 130000;
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(find.text('正在搜索代码'), findsOneWidget);
+    await capture(tester, 'chat-execution-active');
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(find.text('正在搜索代码').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

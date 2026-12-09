@@ -20,6 +20,7 @@ import 'ui/components/measure_size.dart';
 import 'ui/components/press_feedback.dart';
 import 'ui/components/composer_send_button.dart';
 import 'ui/components/attachment_tile.dart';
+import 'ui/components/execution_status_bar.dart';
 import 'ui/motion/remote_motion.dart';
 export 'attachments.dart' show hostPath;
 
@@ -505,42 +506,12 @@ class _ConversationState extends State<Conversation> {
                           ),
                         ),
                       ),
-                      // 活动条仅显示真实任务状态，停止动作仍由原工作台判断能力。
-                      RemoteVisibility(
+                      ExecutionStatusBar(
                         key: ValueKey(('activity', w.address, threadId)),
-                        visible: w.active && constraints.maxHeight >= 400,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 4,
-                          ),
-                          child: GlassPanel(
-                            blur: false,
-                            radius: 20,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  Icons.auto_awesome,
-                                  size: 16,
-                                  color: Theme.of(context).colorScheme.primary,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    w.capable('steer')
-                                        ? '正在执行 · 可以继续追加指令'
-                                        : '正在执行 · 请等待任务完成',
-                                    style: TextStyle(fontSize: 12),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
+                        w: w,
+                        compact:
+                            constraints.maxHeight < 520 ||
+                            MediaQuery.viewInsetsOf(context).bottom > 0,
                       ),
                       if (w.capable('send'))
                         Align(

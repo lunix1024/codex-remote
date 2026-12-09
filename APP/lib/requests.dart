@@ -24,34 +24,39 @@ class RequestLauncher extends StatelessWidget {
         title: Text(question ? '需要你的回答' : '等待你的审批'),
         subtitle: const Text('点击查看详情并处理'),
         trailing: const Icon(Icons.chevron_right),
-        onTap: () => showRemoteSheet<void>(
-          context: context,
-          builder: (context) => ListenableBuilder(
-            listenable: w,
-            builder: (context, _) {
-              final current = w.requests.where(
-                (r) =>
-                    r['id'] == request['id'] &&
-                    r['threadId'] == request['threadId'] &&
-                    r['status'] != 'resolved',
-              );
-              if (current.isEmpty || w.selected?['id'] != request['threadId']) {
-                return const Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Text('此请求已处理或会话已切换，请返回查看最新状态。'),
-                );
-              }
-              return SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-                child: RequestCard(
-                  key: ValueKey(request['id']),
-                  w: w,
-                  request: current.first,
-                ),
-              );
-            },
-          ),
-        ),
+        onTap: () => open(context),
+      ),
+    );
+  }
+
+  /// 状态条与原卡片共用同一表单入口，保持请求失效、切换会话后的撤销逻辑一致。
+  void open(BuildContext context) {
+    showRemoteSheet<void>(
+      context: context,
+      builder: (context) => ListenableBuilder(
+        listenable: w,
+        builder: (context, _) {
+          final current = w.requests.where(
+            (r) =>
+                r['id'] == request['id'] &&
+                r['threadId'] == request['threadId'] &&
+                r['status'] != 'resolved',
+          );
+          if (current.isEmpty || w.selected?['id'] != request['threadId']) {
+            return const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('此请求已处理或会话已切换，请返回查看最新状态。'),
+            );
+          }
+          return SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+            child: RequestCard(
+              key: ValueKey(request['id']),
+              w: w,
+              request: current.first,
+            ),
+          );
+        },
       ),
     );
   }
