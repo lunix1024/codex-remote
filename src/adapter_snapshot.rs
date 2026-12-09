@@ -7,6 +7,23 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::{fs, io::AsyncWriteExt};
 
+const SNAPSHOT_PREFIX: &str = "codex-remote-adapter-";
+
+/// 桌面工具可能只保留 CLI 路径而过滤全部 CODEX_REMOTE_* 变量，桥接必须能从自身文件名
+/// 识别角色。严格匹配正式缓存名的 64 位十六进制摘要，避免把普通主机或相似文件名误判。
+/// 这里只决定是否走无窗口 CLI 入口，不授予共享目录或后端路径任何额外信任。
+pub(crate) fn is_snapshot(executable: &Path) -> bool {
+    let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    name.strip_prefix(SNAPSHOT_PREFIX)
+        .and_then(|name| name.strip_suffix(".exe"))
+        .is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 /// 桥接和主机各自携带编译时的兼容指纹；主机界面更新不会把健康桥接判为旧版。
 /// 缓存文件仍按整个 EXE 内容区分，确保运行中的旧副本永远不会被新构建覆盖。
 pub(crate) fn fingerprint() -> &'static str {
@@ -36,7 +53,7 @@ pub(crate) async fn prepare(exe: &Path, runtime: &Path) -> Result<PathBuf> {
         Err(_) => return Err(AppError::internal("无法创建桌面桥接缓存目录。")),
     }
     let target = cache.join(format!(
-        "codex-remote-adapter-{:x}.exe",
+        "{SNAPSHOT_PREFIX}{:x}.exe",
         Sha256::digest(&contents)
     ));
     match fs::read(&target).await {

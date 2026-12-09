@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 主机端只有一个用户入口。桌面通过专用子进程环境进入适配器模式，
+/// 主机端只有一个用户入口。桌面桥接通过专用缓存名或兼容的子进程环境进入适配器模式，
 /// 因而桌面传入的原生 Codex 参数完全保留，不要求桌面认识自定义子命令。
 struct Options {
     host: String,
@@ -436,8 +436,12 @@ fn print_help() {
 fn main() {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let internal = std::env::var("CODEX_REMOTE_INTERNAL_MODE").ok();
+    // 工具子进程可能没有私有环境变量；正式桥接文件名仍须优先决定 CLI 身份。
+    // 这一判断先于主机配置与 --help，保证辅助调用不会弹窗或返回主机自己的帮助文本。
+    let executable = std::env::current_exe().ok();
+    let adapter_entry = adapter::is_entry(executable.as_deref(), internal.as_deref());
     #[cfg(windows)]
-    if internal.is_none() {
+    if internal.is_none() && !adapter_entry {
         // 诊断参数继续输出到终端；日常运行默认使用窗口，--tray 供登录自启动使用。
         // 兼容配置文件中的诊断模式；读取失败交给图形窗口显示，不在这里吞掉错误。
         let configured_diagnostic = std::env::current_exe()
@@ -468,7 +472,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if internal.as_deref() == Some("adapter") {
+    if adapter_entry {
         let code = match runtime.block_on(adapter::run(args)) {
             Ok(code) => code,
             Err(error) => {

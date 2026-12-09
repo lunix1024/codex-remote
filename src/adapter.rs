@@ -22,6 +22,12 @@ use tokio_tungstenite::tungstenite::{
 const MESSAGE_LIMIT: usize = 32 * 1024 * 1024;
 const LOG_LIMIT: usize = 64 * 1024;
 
+/// 正式桥接副本在任何工具环境下都属于 CLI；旧启动器仍可用内部模式变量进入。
+/// 必须在主机配置、帮助参数和 GUI 初始化之前调用，避免辅助调用占用窗口单实例锁。
+pub fn is_entry(executable: Option<&Path>, internal_mode: Option<&str>) -> bool {
+    internal_mode == Some("adapter") || executable.is_some_and(crate::adapter_snapshot::is_snapshot)
+}
+
 /// 跳过明确带值的参数，避免把配置值中的 app-server 误当子命令。
 /// 遇到未知参数、help、版本探测、显式监听或子命令时原样调用桌面自带后端。
 pub fn classify_invocation(args: &[OsString]) -> bool {
@@ -302,9 +308,19 @@ async fn relay_logs<R: AsyncRead + Unpin>(
 }
 
 pub async fn run(args: Vec<OsString>) -> Result<i32> {
-    let binary = std::env::var_os("CODEX_REMOTE_DESKTOP_BINARY")
+    let configured_binary = std::env::var_os("CODEX_REMOTE_DESKTOP_BINARY").map(PathBuf::from);
+    // 只有桌面启动器同时传入后端和运行目录时，普通 app-server 调用才建立共享连接。
+    // 工具环境可能过滤其中任意一项；上下文不完整时保留原生 stdio 行为，绝不猜测或
+    // 复用其他桌面会话目录，避免辅助进程争抢共享锁、覆盖连接记录。
+    let directory = std::env::var_os("CODEX_REMOTE_DESKTOP_RUNTIME")
         .map(PathBuf::from)
-        .ok_or_else(|| AppError::internal("未配置桌面自带后端。"))?;
+        .filter(|_| configured_binary.is_some() && classify_invocation(&args));
+    let binary = match configured_binary {
+        Some(binary) => binary,
+        // 发现安装只读取包信息和校验程序文件，不启动 GUI、不建立连接，也不重启桌面。
+        // 不搜索 PATH/npm 中的其他 CLI；显式提供但无效的路径仍在下面报错，不悄悄替换。
+        None => crate::desktop::check().await?.binary,
+    };
     if !binary.is_absolute()
         || !binary.is_file()
         || !binary
@@ -321,7 +337,7 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
     }
     // 先加入 Job，再创建任何后端；强制结束适配器时普通后代也由内核清理。
     platform::install_owned_job()?;
-    if !classify_invocation(&args) {
+    let Some(directory) = directory else {
         let mut child = tokio::process::Command::new(&binary);
         child
             .args(args)
@@ -339,10 +355,7 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
             .await?
             .code()
             .unwrap_or(1));
-    }
-    let directory = std::env::var_os("CODEX_REMOTE_DESKTOP_RUNTIME")
-        .map(PathBuf::from)
-        .ok_or_else(|| AppError::internal("缺少本次桌面运行目录。"))?;
+    };
     if !directory.is_absolute() || !directory.is_dir() {
         return Err(AppError::internal("本次桌面运行目录无效。"));
     }
@@ -431,6 +444,35 @@ mod tests {
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
+    #[test]
+    fn cached_entry_does_not_depend_on_private_environment() {
+        // 模式变量缺失或被覆盖时，正式缓存副本仍必须走 CLI；普通主机保持原有入口。
+        let name = format!("codex-remote-adapter-{}.exe", "ab01".repeat(16));
+        assert!(is_entry(Some(Path::new(&name)), None));
+        assert!(is_entry(
+            Some(Path::new(&name.to_uppercase())),
+            Some("other")
+        ));
+        assert!(is_entry(
+            Some(Path::new("codex-remote.exe")),
+            Some("adapter")
+        ));
+        assert!(is_entry(None, Some("adapter")));
+        for name in [
+            "codex-remote.exe".to_owned(),
+            "codex-remote-adapter.exe".to_owned(),
+            format!("codex-remote-adapter-{}.exe", "a".repeat(63)),
+            format!("codex-remote-adapter-{}.exe", "g".repeat(64)),
+            format!("codex-remote-adapter-{}.exe.bak", "a".repeat(64)),
+        ] {
+            assert!(
+                !is_entry(Some(Path::new(&name)), None),
+                "误判普通入口：{name}"
+            );
+        }
+        assert!(!is_entry(None, None));
+    }
+
     #[test]
     fn classify_only_plain_server_invocations() {
         for input in [
