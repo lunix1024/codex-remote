@@ -4,6 +4,8 @@
 .env.local
 codex-remote.json
 target/
+# 本机发布安装包、源码交付压缩包及校验文件属于生成产物，保留在本地且不进入版本库。
+/dist/
 /*.exe
 web/node_modules/
 web/tsconfig.tsbuildinfo
