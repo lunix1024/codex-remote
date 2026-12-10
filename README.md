@@ -212,6 +212,46 @@ Codex Remote 让安卓 APP 与电脑上的 Codex App 使用同一个后端，在
 
 访问口令用于鉴权，HTTP 本身不加密。跨公网访问请使用 HTTPS 或加密 VPN；单纯转发 TCP 不会自动变成 HTTPS。HTTPS 证书设置见[高级配置](#高级配置)。请勿分享带访问口令的二维码或链接。
 
+### 公网访问示例：Nginx + FRP
+
+希望通过手机流量或其他外部网络访问自己的 Windows 主机时，可以采用下面的链路。需要一台公网服务器、解析到该服务器的域名，以及保持运行的 Codex App 主机：Nginx 与 `frps` 运行在同一台公网服务器，`frpc`、Codex Remote 与 Codex App 运行在同一台 Windows 主机。
+
+```text
+手机 APP（外部网络）
+  │ HTTPS：remote.example.com:443
+  ▼
+公网服务器：Nginx
+  │ 服务器本机 HTTP：127.0.0.1:13210
+  ▼
+公网服务器：frps
+  │ TLS 加密隧道（frpc 连接服务器的 7000 端口）
+  ▼
+Codex App 主机（Windows）：frpc
+  │ Codex App 主机内 HTTP：127.0.0.1:3210
+  ▼
+Codex Remote
+```
+
+`remote.example.com`、`7000` 和 `13210` 都是示例，请按实际部署替换。图中两处 `127.0.0.1` 分别指公网服务器自身和 Codex App 所在的 Windows 主机自身；这两段 HTTP 均在各自机器内部通过回环地址通信，跨机器转发时也需要加密。
+
+1. **准备主机与域名。** 将域名解析到公网服务器。在 Codex App 所在的 Windows 主机上，将 Codex Remote 的监听地址设为 `127.0.0.1`、端口设为 `3210`，由同机 `frpc` 连接；仍需保留访问口令。
+2. **配置 FRP 的 TCP 映射和 TLS。** 将 `localIP = "127.0.0.1"`、`localPort = 3210` 映射到 `remotePort = 13210`。在 `frpc.toml` 顶层显式设置 `transport.tls.enable = true`，在 `frps.toml` 顶层设置 `transport.tls.force = true`，并配置 FRP 自身的客户端认证；服务端证书校验方式见 [FRP TLS 文档](https://gofrp.org/en/docs/features/common/network/network-tls/)。
+3. **配置 Nginx HTTPS 入口。** 为域名签发受手机信任的证书，例如使用 Let’s Encrypt + Certbot，并启用自动续期；续期成功后先执行 `nginx -t`，再平滑重载 Nginx。将 HTTPS 站点的根路径 `/` 转发到 `http://127.0.0.1:13210`，保留 `Host`，关闭 SSE 响应缓冲（`proxy_buffering off`）和流式上传缓冲（`proxy_request_buffering off`），并配置上传大小与长连接超时。证书签发与续期参考 [Certbot 文档](https://eff-certbot.readthedocs.io/en/stable/using.html#automated-renewals)。
+4. **切换 APP 并验证。** 在桌面“自定义地址”填写 `https://remote.example.com`，重新扫码或更新 APP 保存的主机地址，使用当前访问口令登录。APP 不自动跟随 HTTP 重定向，需直接填写 HTTPS 地址。先从外部网络确认登录、会话读取与实时回复正常；无 Cookie 请求 `/api/session` 应返回 `authenticated: false`，读取 `/api/projects` 等业务接口应返回 `401`。
+5. **收紧明文入口。** HTTPS 验证通过后，使用公网服务器的主机防火墙或云安全组阻止公网直连 `13210`，保留 Nginx 从服务器本机访问该端口，并确保限制在服务器重启后仍生效。只限制本服务的映射端口，避免影响同一 FRP 实例上的其他业务。
+
+| 示例端口 | 用途 | 访问范围 |
+| --- | --- | --- |
+| `443/TCP` | Nginx HTTPS，供 APP 连接 | 对外放行 |
+| `80/TCP` | 使用 HTTP-01 签发／续期证书 | 按证书方案放行；该域名其余请求跳转 HTTPS |
+| `7000/TCP` | `frpc` 连接 `frps` 的隧道入口 | 按需允许 Codex App 主机连接 |
+| `13210/TCP` | Nginx 访问 FRP 映射端口 | 仅服务器本机访问 |
+| `3210/TCP` | `frpc` 访问 Codex Remote | 仅 Codex App 主机内部访问 |
+
+**TLS 的作用范围：** Nginx 的 HTTPS 保护手机 APP 到公网服务器的通信，FRP 的 TLS 保护公网服务器到 Codex App 主机的隧道，两者分别配置。`transport.tls.force` 对同一 `frps` 实例的所有客户端生效，不会自动把其他映射端口变成 HTTPS。仅配置 Nginx HTTPS 不需要重启 FRP；修改 FRP 配置时需按所用版本要求重载或重启，切换前先确认其他映射的客户端兼容。
+
+**网页访问：** 上述示例面向安卓 APP。当前后端不读取 `X-Forwarded-Proto`，直接在 Nginx 终止 HTTPS 后使用网页版，带 HTTPS `Origin` 的请求可能返回 `403`；需要另行适配可信反向代理，或让后端自身提供 HTTPS 并通过 FRP 透传。不要删除来源校验来绕过该检查。
+
 <a id="配置"></a>
 
 ## 高级配置

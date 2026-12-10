@@ -212,6 +212,46 @@ For local-only access, listen on `127.0.0.1`; a direct phone connection needs a 
 
 The access password authenticates requests; HTTP itself is not encrypted. Use HTTPS or an encrypted VPN across public networks. TCP forwarding alone does not enable HTTPS. See [Advanced configuration](#advanced-configuration) for certificates. Do not share QR codes or links containing access passwords.
 
+### Public access example: Nginx + FRP
+
+To reach your Windows host using mobile data or another external network, use the following setup. You need a public server, a domain pointing to it, and a Codex App host that stays running. Nginx and `frps` run on the same public server; `frpc`, Codex Remote, and Codex App run on the same Windows host.
+
+```text
+Android APP (external network)
+  | HTTPS: remote.example.com:443
+  v
+Public server: Nginx
+  | HTTP within public server: 127.0.0.1:13210
+  v
+Public server: frps
+  | TLS tunnel (frpc connects to server port 7000)
+  v
+Codex App host (Windows): frpc
+  | HTTP within Codex App host: 127.0.0.1:3210
+  v
+Codex Remote
+```
+
+Replace `remote.example.com`, `7000`, and `13210` with your deployment values. The two `127.0.0.1` addresses refer to the public server itself and the Windows host running Codex App, respectively. Both HTTP hops stay within their respective machines over loopback; encrypt these hops too if they cross machines.
+
+1. **Prepare the host and domain.** Point the domain to the public server. On the Windows host running Codex App, set Codex Remote to listen on `127.0.0.1:3210` so `frpc` on that same host can connect. Keep access-password authentication enabled.
+2. **Configure the FRP TCP mapping and TLS.** Map `localIP = "127.0.0.1"` and `localPort = 3210` to `remotePort = 13210`. Explicitly set `transport.tls.enable = true` at the top level of `frpc.toml` and `transport.tls.force = true` at the top level of `frps.toml`. Configure FRP's own client authentication as well; see the [FRP TLS documentation](https://gofrp.org/en/docs/features/common/network/network-tls/) for server certificate verification.
+3. **Configure the Nginx HTTPS entry point.** Obtain a certificate trusted by the phone, for example through Let's Encrypt and Certbot, and enable automatic renewal. After a successful renewal, run `nginx -t` before gracefully reloading Nginx. Proxy the HTTPS site's root `/` to `http://127.0.0.1:13210`, preserve `Host`, disable SSE response buffering (`proxy_buffering off`) and streaming upload buffering (`proxy_request_buffering off`), and configure upload size and long-connection timeouts. See the [Certbot documentation](https://eff-certbot.readthedocs.io/en/stable/using.html#automated-renewals) for certificate issuance and renewal.
+4. **Switch the APP and verify access.** Set the desktop's custom address to `https://remote.example.com`, then rescan or update the saved APP host address and sign in with the current access password. The APP does not follow HTTP redirects automatically, so enter the HTTPS address directly. Verify login, conversation reads, and live responses from an external network. Without a Cookie, `/api/session` should return `authenticated: false`, while business APIs such as `/api/projects` should return `401`.
+5. **Restrict the plain HTTP entry point.** Once HTTPS works, block public access to `13210` with the public server's host firewall or cloud security group while allowing Nginx on that same server to access the port. Make the restriction survive server restarts. Restrict only this service's mapped port to avoid affecting other applications using the same FRP instance.
+
+| Example port | Purpose | Access |
+| --- | --- | --- |
+| `443/TCP` | Nginx HTTPS for the APP | Allow public access |
+| `80/TCP` | HTTP-01 certificate issuance and renewal | Allow as required; redirect other requests for this domain to HTTPS |
+| `7000/TCP` | Tunnel entry point from `frpc` to `frps` | Allow the Codex App host to connect as needed |
+| `13210/TCP` | FRP mapped port used by Nginx | Public server loopback only |
+| `3210/TCP` | Codex Remote accessed by `frpc` | Codex App host loopback only |
+
+**TLS scope:** Nginx HTTPS protects the phone APP's connection to the public server; FRP TLS protects the tunnel between the public server and the Codex App host. Configure both separately. `transport.tls.force` applies to every client of the same `frps` instance and does not turn other mapped ports into HTTPS. Configuring Nginx HTTPS alone does not require an FRP restart. When changing FRP configuration, reload or restart as required by your version and check that clients for other mappings are compatible before switching.
+
+**Web access:** This example targets the Android APP. The backend currently does not read `X-Forwarded-Proto`; with HTTPS terminated at Nginx, browser requests carrying an HTTPS `Origin` may return `403`. Web access needs trusted reverse-proxy support, or HTTPS on the backend itself with FRP forwarding the encrypted traffic. Do not remove origin checks to bypass this validation.
+
 <a id="configuration"></a>
 
 ## Advanced configuration
