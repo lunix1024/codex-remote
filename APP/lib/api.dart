@@ -41,7 +41,7 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
-/// 只接收服务根地址；粘贴网页登录链接时剥离 token，防止口令进入持久化设置。
+/// 只接收服务根地址；粘贴历史连接链接时剥离 token，防止口令进入持久化设置。
 Uri serverAddress(String input) {
   final uri = Uri.tryParse(input.trim());
   if (uri == null ||

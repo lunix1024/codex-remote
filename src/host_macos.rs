@@ -1,8 +1,6 @@
 //! AppKit 在主线程显示窗口，工作线程与 Windows 窗口一样只运行共享的 Rust 主机。
-//! JSON 只在进程内跨越 C 接口，不额外监听控制端口，也不通过命令行传递口令。
-use super::{
-    application_directory, host_links, host_settings, run_host_worker, EnvironmentConfig, HostUi,
-};
+//! JSON 只用于进程内跨越 C 接口，磁盘读写统一交由主机设置模块处理。
+use super::{host_links, host_settings, run_host_worker, HostUi, InitialState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use codex_remote::{
     connection_qr::{custom_connection_link, normalize_access_address, ConnectionQr},
@@ -13,8 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    ffi::{c_char, CStr, CString, OsString},
-    os::unix::fs::DirBuilderExt,
+    ffi::{c_char, CStr, CString},
     path::PathBuf,
     sync::mpsc,
 };
@@ -27,29 +24,33 @@ enum Action {
     Stop,
     Quit,
     Confirm { allow: bool },
+    Update,
+    Retry,
     Poll,
     Select { index: usize },
     Custom { address: String },
     Settings,
+    Validate(host_settings::Draft),
     Save(host_settings::Draft),
 }
 
 enum Event {
     Endpoint(String, u16),
     Ready(Vec<String>),
-    Confirm(String, bool, mpsc::SyncSender<bool>),
-    Finished(Result<(), String>),
+    Confirm(String, mpsc::SyncSender<bool>),
+    UpdateAvailable(String),
+    Finished(codex_remote::error::Result<()>),
 }
 
 #[derive(PartialEq)]
 enum AfterStop {
     Idle,
     Restart,
+    Update,
     Quit,
 }
 
 struct Controller {
-    args: Vec<OsString>,
     directory: PathBuf,
     document: Option<host_settings::Document>,
     endpoint: Option<(String, u16)>,
@@ -57,6 +58,7 @@ struct Controller {
     sender: mpsc::Sender<Event>,
     stop: Option<watch::Sender<bool>>,
     pending: Option<mpsc::SyncSender<bool>>,
+    update_reason: Option<String>,
     after_stop: AfterStop,
     links: Vec<String>,
     custom: Option<String>,
@@ -65,11 +67,10 @@ struct Controller {
 }
 
 impl Controller {
-    fn new(args: Vec<OsString>, directory: PathBuf) -> Self {
+    fn new(directory: PathBuf) -> Self {
         let (sender, events) = mpsc::channel();
         let custom = host_links::load(&directory).unwrap_or_default();
         Self {
-            args,
             directory,
             sender,
             events,
@@ -79,20 +80,41 @@ impl Controller {
             endpoint: None,
             stop: None,
             pending: None,
+            update_reason: None,
             after_stop: AfterStop::Idle,
             links: Vec::new(),
             update: None,
         }
     }
 
-    fn start(&mut self) {
+    /// 只有首次启动读取迁移结果。旧版诊断模式或迁移失败时先显示主机窗口，
+    /// 等待用户主动启动或检查设置，不在 AppKit 启动回调中绕过该状态再次连接。
+    fn initialize(&mut self, initial: InitialState) {
+        self.update = Some(match initial {
+            InitialState::Start => return self.start(false),
+            InitialState::Stopped => json!({
+                "phase":"stopped",
+                "message":"上次未启动主机服务。确认连接配置后，点击启动服务即可扫码连接。"
+            }),
+            InitialState::Error(message) => json!({
+                "phase":"error","message":message,"initial":true
+            }),
+        });
+    }
+
+    fn start(&mut self, update_approved: bool) {
         if self.stop.is_some() {
             return;
         }
-        self.update = Some(json!({"phase":"starting","message":"正在连接桌面…"}));
+        self.update = Some(if update_approved {
+            json!({"phase":"repairing","message":"正在更新共享连接，完成后会自动连接。"})
+        } else {
+            json!({"phase":"starting","message":"正在检查 Codex App 和本机网络。"})
+        });
         let (stop, shutdown) = watch::channel(false);
         self.stop = Some(stop);
-        let args = self.args.clone();
+        // 重启后重新读取同一用户目录，确保原生配置页保存的三项设置立即生效。
+        let directory = self.directory.clone();
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let ready = sender.clone();
@@ -102,28 +124,19 @@ impl Controller {
                 ready: Box::new(move |links| {
                     let _ = ready.send(Event::Ready(links));
                 }),
-                confirm: Box::new(move |prompt| {
-                    let (reason, optional) = match prompt {
-                        RestartPrompt::Required(s) => (s, false),
-                        RestartPrompt::AdapterUpdate(s) => (s, true),
-                    };
-                    let (reply, receive) = mpsc::sync_channel(1);
-                    confirm
-                        .send(Event::Confirm(reason.into(), optional, reply))
-                        .is_ok()
-                        && receive.recv().unwrap_or(false)
-                }),
+                confirm: Box::new(move |prompt| answer_prompt(&confirm, prompt, update_approved)),
             };
-            let result = run_host_worker(&args, ui, |host, port| {
+            let result = run_host_worker(&directory, ui, |host, port| {
                 let _ = sender.send(Event::Endpoint(host, port));
             });
-            let _ = sender.send(Event::Finished(result.map_err(|e| e.to_string())));
+            let _ = sender.send(Event::Finished(result));
         });
     }
 
     fn stop(&mut self, next: AfterStop) {
         self.after_stop = next;
         self.links.clear();
+        self.update_reason = None;
         // 关闭确认通道等价于拒绝，退出时不能让工作线程永远等待弹窗。
         self.pending.take();
         if let Some(stop) = &self.stop {
@@ -134,19 +147,22 @@ impl Controller {
         }
     }
 
-    fn finished(&mut self, result: Result<(), String>) {
+    fn finished(&mut self, result: codex_remote::error::Result<()>) {
         self.stop = None;
         self.endpoint = None;
         self.links.clear();
+        self.update_reason = None;
         self.pending.take();
         // 旧服务已释放启动锁和端口，此时才能启动下一轮或通知 AppKit 退出。
         self.update = Some(
             match std::mem::replace(&mut self.after_stop, AfterStop::Idle) {
-                AfterStop::Restart => return self.start(),
+                AfterStop::Restart => return self.start(false),
+                AfterStop::Update => return self.start(true),
                 AfterStop::Quit => json!({"phase":"quit"}),
                 AfterStop::Idle => match result {
                     Ok(()) => json!({"phase":"stopped","message":"启动服务后即可扫码连接。"}),
-                    Err(message) => json!({"phase":"error","message":message}),
+                    Err(error) => json!({"phase":"error","message":error.message,
+                        "binding":error.code == "HOST_BIND_FAILED"}),
                 },
             },
         );
@@ -159,10 +175,10 @@ impl Controller {
                 Event::Finished(result) => self.finished(if stopping { Ok(()) } else { result }),
                 _ if stopping => continue,
                 Event::Endpoint(host, port) => self.endpoint = Some((host, port)),
-                Event::Confirm(reason, optional, reply) => {
+                Event::UpdateAvailable(reason) => self.update_reason = Some(reason),
+                Event::Confirm(reason, reply) => {
                     self.pending = Some(reply);
-                    self.update =
-                        Some(json!({"phase":"confirm","message":reason,"optional":optional}));
+                    self.update = Some(json!({"phase":"confirm","message":reason}));
                 }
                 Event::Ready(links) => {
                     self.links = links;
@@ -194,21 +210,35 @@ impl Controller {
         let link = links[index];
         self.update = Some(json!({
             "phase":"ready","addresses":addresses,"index":index,"link":link,
+            "update":self.update_reason.as_deref().unwrap_or(""),
             "qr":qr_png(link).unwrap_or_default(),"custom":self.custom.as_deref().unwrap_or("")
         }));
     }
 
     fn handle(&mut self, action: Action) -> Result<Value, String> {
         use host_settings::{preflight, Document};
+        let preview_only = matches!(&action, Action::Validate(_));
         match action {
             Action::Poll => return Ok(self.poll()),
-            Action::Start => self.start(),
+            Action::Start => self.start(false),
             Action::Stop => self.stop(AfterStop::Idle),
             Action::Quit => self.stop(AfterStop::Quit),
+            // 从正在等待修复的界面重试时，放弃旧的确认请求，重新检查当前桌面。
+            // 点击重试并不意味着允许终止当前的 Codex App。
+            Action::Retry if self.pending.is_some() => self.stop(AfterStop::Restart),
+            Action::Retry => self.start(false),
+            Action::Update => {
+                if self.update_reason.is_none() || self.links.is_empty() {
+                    return Err("当前没有可用的连接更新。".into());
+                }
+                self.stop(AfterStop::Update);
+            }
             Action::Confirm { allow } => {
                 if let Some(reply) = self.pending.take() {
                     let _ = reply.send(allow);
-                    self.update = Some(json!({"phase":"starting","message":"正在检查桌面连接…"}));
+                    self.update = Some(
+                        json!({"phase":"repairing","message":"等待桌面应用重新打开，完成后会自动连接。"}),
+                    );
                 }
             }
             Action::Custom { address } => {
@@ -231,18 +261,21 @@ impl Controller {
                 self.show_links();
             }
             Action::Settings => {
-                let doc = Document::load(&self.directory, &self.args, EnvironmentConfig::current())
-                    .map_err(|e| e.message)?;
+                // 启动严格读取设置，只有用户打开编辑页时才允许用默认值恢复。
+                // 损坏的原记录留在磁盘，等到用户核对并确认保存后再由 Document 替换。
+                let doc = Document::for_editing(&self.directory).map_err(|e| e.message)?;
                 let v = &doc.values;
-                let values = json!({
-                    "host":v.host, "port":v.port.to_string(),"web":v.web,"open":v.open,
-                    "password":if doc.overrides.password { "" } else { v.password.as_deref().unwrap_or("") },
-                    "locked":doc.overrides,
+                let mut values = json!({
+                    "host":v.host, "port":v.port.to_string(),
+                    "password":v.password.as_deref().unwrap_or(""),
                 });
+                if doc.needs_recovery() {
+                    values["recovery"] = json!(true);
+                }
                 self.document = Some(doc);
                 return Ok(values);
             }
-            Action::Save(draft) => {
+            Action::Validate(draft) | Action::Save(draft) => {
                 let doc = self.document.as_ref().ok_or("请重新打开连接设置。")?;
                 let values = match doc.validate(&draft).and_then(|values| {
                     preflight(&values, self.endpoint.as_ref())?;
@@ -251,17 +284,38 @@ impl Controller {
                     Ok(values) => values,
                     Err(e) => return Ok(json!({"error":e.message,"field":e.field})),
                 };
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&self.directory)
-                    .map_err(|_| "无法创建配置目录。")?;
+                // 确认之前只做无副作用的字段校验和端口试占。确认后重新校验，
+                // 防止弹窗停留期间有其他进程占用端口或修改同一份配置。
+                if preview_only {
+                    return Ok(json!({}));
+                }
                 doc.save(values).map_err(|e| e.message)?;
                 self.document = None;
                 self.stop(AfterStop::Restart);
             }
         }
         Ok(json!({}))
+    }
+}
+
+/// 健康的旧连接先继续工作，更新入口随二维码一起显示。即使本次已明确同意
+/// 可选更新，若检查发现故障导致需要重启，仍另行等待用户确认，不复用授权。
+fn answer_prompt(
+    sender: &mpsc::Sender<Event>,
+    prompt: RestartPrompt<'_>,
+    update_approved: bool,
+) -> bool {
+    match prompt {
+        RestartPrompt::AdapterUpdate(_) if update_approved => true,
+        RestartPrompt::AdapterUpdate(reason) => {
+            let _ = sender.send(Event::UpdateAvailable(reason.into()));
+            false
+        }
+        RestartPrompt::Required(reason) => {
+            let (reply, receive) = mpsc::sync_channel(1);
+            sender.send(Event::Confirm(reason.into(), reply)).is_ok()
+                && receive.recv().unwrap_or(false)
+        }
     }
 }
 
@@ -294,17 +348,33 @@ thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
 }
 
-pub(super) fn run(args: Vec<OsString>, tray: bool) {
+pub(super) fn run(directory: PathBuf, tray: bool, initial: InitialState) {
     extern "C" {
-        fn cr_run(tray: bool, icon: *const u8, length: usize);
+        fn cr_run(tray: bool, version: *const c_char);
     }
-    // 菜单栏和窗口共用品牌预览图，直接运行独立二进制时也不依赖 .app 资源目录。
-    const ICON: &[u8] = include_bytes!("../assets/brand/icon-preview.png");
-    let directory = application_directory(&std::env::current_exe().expect("无法读取程序路径"));
-    CONTROLLER.set(Some(Controller::new(args, directory)));
-    // AppKit 主循环只在本线程同步调用下列两个 C 接口。
-    unsafe { cr_run(tray, ICON.as_ptr(), ICON.len()) };
+    const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+    let mut controller = Controller::new(directory);
+    controller.initialize(initial);
+    CONTROLLER.set(Some(controller));
+    // AppKit 主循环只在本线程同步调用下列 C 接口。
+    unsafe { cr_run(tray, VERSION.as_ptr().cast()) };
     CONTROLLER.set(None);
+}
+
+/// 图片随可执行文件分发，菜单栏与主窗口都能在不依赖 .app 资源目录的情况下显示。
+/// 返回指针指向静态只读切片，AppKit 不应释放它。索引与 CRArtwork 枚举一一对应。
+#[no_mangle]
+unsafe extern "C" fn cr_artwork(index: u8, length: *mut usize) -> *const u8 {
+    let bytes: &[u8] = match index {
+        0 => include_bytes!("../assets/brand/host-logo.png"),
+        1 => include_bytes!("../assets/brand/host-day.png"),
+        2 => include_bytes!("../assets/brand/host-night.png"),
+        3 => include_bytes!("../assets/brand/host-day-idle.png"),
+        4 => include_bytes!("../assets/brand/host-night-idle.png"),
+        _ => &[],
+    };
+    unsafe { *length = bytes.len() };
+    bytes.as_ptr()
 }
 
 #[no_mangle]
@@ -337,9 +407,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_that_requires_attention_does_not_start_a_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        host.initialize(InitialState::Stopped);
+        assert_eq!(host.poll()["phase"], "stopped");
+        assert!(host.stop.is_none());
+        host.initialize(InitialState::Error("需要检查连接配置。".into()));
+        let state = host.poll();
+        assert_eq!(state["phase"], "error");
+        assert_eq!(state["message"], "需要检查连接配置。");
+        assert!(host.stop.is_none());
+    }
+
+    #[test]
+    fn artwork_is_embedded_and_decodes_with_matching_light_and_dark_sizes() {
+        // 独立二进制不依赖 .app 的资源路径。各状态切换保持画布大小和像素比例。
+        for index in 0..=4 {
+            let mut length = 0;
+            let pointer = unsafe { cr_artwork(index, &mut length) };
+            let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
+            let image = image::load_from_memory(bytes).unwrap();
+            if index == 0 {
+                assert_eq!(image.width(), image.height());
+            } else {
+                assert_eq!((image.width(), image.height()), (208, 312));
+            }
+        }
+    }
+
+    #[test]
+    fn healthy_connection_keeps_qr_and_requires_an_explicit_update() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        let (stop, shutdown) = watch::channel(false);
+        host.stop = Some(stop);
+        assert!(host.handle(Action::Update).is_err());
+        assert!(!answer_prompt(
+            &host.sender,
+            RestartPrompt::AdapterUpdate("可更新"),
+            false
+        ));
+        host.sender
+            .send(Event::Ready(vec![
+                "http://192.168.1.8:3210/#token=first".into()
+            ]))
+            .unwrap();
+        let state = host.poll();
+        assert_eq!(state["phase"], "ready");
+        assert_eq!(state["update"], "可更新");
+        assert!(!state["qr"].as_str().unwrap().is_empty());
+        assert!(!*shutdown.borrow());
+        host.handle(Action::Update).unwrap();
+        assert!(*shutdown.borrow());
+        assert!(host.after_stop == AfterStop::Update);
+        assert!(host.handle(Action::Update).is_err());
+        assert!(answer_prompt(
+            &host.sender,
+            RestartPrompt::AdapterUpdate("可更新"),
+            true
+        ));
+    }
+
+    #[test]
+    fn retry_discards_pending_confirmation_without_granting_desktop_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        let (stop, shutdown) = watch::channel(false);
+        host.stop = Some(stop);
+        let (reply, answer) = mpsc::sync_channel(1);
+        host.sender
+            .send(Event::Confirm("需要修复".into(), reply))
+            .unwrap();
+        assert_eq!(host.poll()["phase"], "confirm");
+        host.handle(Action::Retry).unwrap();
+        assert!(answer.recv().is_err());
+        assert!(*shutdown.borrow());
+        assert!(host.after_stop == AfterStop::Restart);
+    }
+
+    #[test]
+    fn binding_failure_offers_configuration_and_clears_stale_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        let error =
+            codex_remote::error::AppError::new(409, "端口被占用").with_code("HOST_BIND_FAILED");
+        host.sender.send(Event::Finished(Err(error))).unwrap();
+        let state = host.poll();
+        assert_eq!(state["binding"], true);
+        assert_eq!(state["phase"], "error");
+        assert!(state.get("link").is_none() && state.get("qr").is_none());
+    }
+
+    #[test]
     fn ready_state_has_local_qr_and_rebuilds_custom_links_without_reusing_tokens() {
         let root = tempfile::tempdir().unwrap();
-        let mut host = Controller::new(vec![], root.path().into());
+        let mut host = Controller::new(root.path().into());
         let ready = |token| {
             Event::Ready(vec![
                 format!("http://127.0.0.1:3210/#token={token}"),
@@ -371,12 +534,12 @@ mod tests {
     #[test]
     fn quit_cancels_pending_restart_and_waits_for_worker_to_release_resources() {
         let root = tempfile::tempdir().unwrap();
-        let mut host = Controller::new(vec![], root.path().into());
+        let mut host = Controller::new(root.path().into());
         let (stop, shutdown) = watch::channel(false);
         host.stop = Some(stop);
         let (reply, answer) = mpsc::sync_channel(1);
         host.sender
-            .send(Event::Confirm("等待重启".into(), false, reply))
+            .send(Event::Confirm("等待重启".into(), reply))
             .unwrap();
         assert_eq!(host.poll()["phase"], "confirm");
         host.handle(Action::Quit).unwrap();
@@ -391,47 +554,81 @@ mod tests {
     }
 
     #[test]
-    fn appkit_settings_preserve_locked_fields_and_validate_before_stopping() {
+    fn recovery_uses_defaults_only_after_the_user_confirms() {
+        // 损坏记录只是进入恢复草稿的依据。预览和校验必须保留原始字节，
+        // 用户直接确认未改动的默认值时，才允许替换该记录并请求启动服务。
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("codex-remote.json");
-        let mut host = Controller::new(vec![], root.path().into());
-        // 避免读取测试环境中的真实启动参数和口令。
-        host.document = Some(
-            host_settings::Document::load(
-                root.path(),
-                &["--host".into(), "127.0.0.1".into()],
-                EnvironmentConfig::default(),
-            )
-            .unwrap_or_else(|e| panic!("{}", e.message)),
+        let path = root.path().join(host_settings::FILE_NAME);
+        std::fs::write(&path, b"broken").unwrap();
+        let mut host = Controller::new(root.path().into());
+        let form = host.handle(Action::Settings).unwrap();
+        assert_eq!(form["recovery"], true);
+        let mut draft = json!({
+            "action":"validate", "host":form["host"], "port":form["port"], "password":form["password"]
+        });
+        // 模拟端点和工作线程，测试不真正占用本机端口，也不拉起 Codex App。
+        host.endpoint = Some(("0.0.0.0".into(), 3210));
+        let (stop, shutdown) = watch::channel(false);
+        host.stop = Some(stop);
+        let preview = host
+            .handle(serde_json::from_value(draft.clone()).unwrap())
+            .unwrap();
+        assert!(preview.get("error").is_none() && !*shutdown.borrow());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        draft["action"] = json!("save");
+        host.handle(serde_json::from_value(draft).unwrap()).unwrap();
+        assert!(*shutdown.borrow());
+        let restored = host.handle(Action::Settings).unwrap();
+        assert_eq!(restored.as_object().unwrap().len(), 3);
+        assert!(restored.get("recovery").is_none());
+        assert!(
+            host_settings::Document::load(root.path()).unwrap().values
+                == host_settings::Values::default()
         );
+    }
+
+    #[test]
+    fn appkit_settings_use_only_three_editable_fields_and_validate_before_stopping() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(host_settings::FILE_NAME);
+        let mut host = Controller::new(root.path().into());
+        let form = host.handle(Action::Settings).unwrap();
+        // 旧版设置未能迁移时可能没有新记录，恢复标记不属于可编辑字段。
+        assert_eq!(form["recovery"], true);
+        for field in ["host", "port", "password"] {
+            assert!(form[field].is_string());
+        }
         host.endpoint = Some(("127.0.0.1".into(), 3210));
         let (stop, shutdown) = watch::channel(false);
         host.stop = Some(stop);
-        let mut draft = json!({"action":"save","host":"other","port":"0","password":"a-private-test-password","web":true,"open":false});
+        let mut draft = json!({"action":"save","host":"127.0.0.1","port":"0","password":"a-private-test-password"});
         let reply = host
             .handle(serde_json::from_value(draft.clone()).unwrap())
             .unwrap();
         assert_eq!(reply["field"], "port");
         assert!(!path.exists() && !*shutdown.borrow());
         draft["port"] = json!("3210");
+        draft["action"] = json!("validate");
+        let result = host
+            .handle(serde_json::from_value(draft.clone()).unwrap())
+            .unwrap();
+        assert!(result.get("error").is_none());
+        assert!(!path.exists() && !*shutdown.borrow());
+        draft["action"] = json!("save");
         host.handle(serde_json::from_value(draft).unwrap()).unwrap();
         assert!(*shutdown.borrow());
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(saved.get("host").is_none());
-        assert_eq!(saved["web"], true);
+        let restored = host.handle(Action::Settings).unwrap();
+        assert_eq!(restored.as_object().unwrap().len(), 3);
+        assert!(restored.get("recovery").is_none());
+        let saved =
+            host_settings::Document::load(root.path()).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(saved.values.host, "127.0.0.1");
+        assert_eq!(saved.values.port, 3210);
+        assert_eq!(
+            saved.values.password.as_deref(),
+            Some("a-private-test-password")
+        );
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    #[test]
-    fn packaged_configuration_is_outside_the_signed_bundle() {
-        let exe =
-            std::path::Path::new("/Applications/Codex Remote.app/Contents/MacOS/codex-remote");
-        assert_eq!(
-            application_directory(exe),
-            std::env::home_dir()
-                .unwrap()
-                .join("Library/Application Support/Codex Remote")
-        );
     }
 }

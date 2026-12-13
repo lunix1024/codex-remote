@@ -1,4 +1,4 @@
-//! 编译时生成桥接兼容指纹；网页资源和主机界面变化不会单独要求重启 Codex。
+//! 编译时生成桥接兼容指纹；主机界面变化不会单独要求重启 Codex。
 
 #[path = "src/adapter_build.rs"]
 mod adapter_build;

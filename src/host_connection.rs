@@ -16,7 +16,8 @@ pub(super) enum Phase {
 
 pub(super) struct State {
     pub phase: Phase,
-    reason: String,
+    pub reason: String,
+    pub bind_error: bool,
     update_available: bool,
     pending: Option<mpsc::SyncSender<bool>>,
     confirm_origin: Option<Phase>,
@@ -28,6 +29,7 @@ impl Default for State {
         Self {
             phase: Phase::Preparing,
             reason: String::new(),
+            bind_error: false,
             update_available: false,
             pending: None,
             confirm_origin: None,
@@ -49,6 +51,9 @@ impl State {
     pub fn fault(&self) -> bool {
         self.phase == Phase::Fault
     }
+    pub fn awaiting_restart(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn action_available(&self) -> bool {
         matches!(self.phase, Phase::Fault | Phase::UpdateAvailable)
     }
@@ -68,10 +73,9 @@ pub(super) fn confirm_prompt(
     prompt: RestartPrompt<'_>,
     authorized: bool,
 ) -> bool {
-    if authorized {
-        return true;
-    }
     match prompt {
+        // 可选更新只授权同一轮的桥接更新。若连接已变为其他故障，重新向用户说明原因。
+        RestartPrompt::AdapterUpdate(_) if authorized => true,
         RestartPrompt::AdapterUpdate(_) => {
             let _ = sender.send(Event::UpdateAvailable);
             false
@@ -96,6 +100,7 @@ pub(super) unsafe fn starting(w: &mut Window) {
     w.connection.cancel_pending();
     w.connection.update_available = false;
     w.connection.reason.clear();
+    w.connection.bind_error = false;
     if !w.connection.busy() {
         w.connection.phase = Phase::Preparing;
     }
@@ -125,6 +130,7 @@ pub(super) unsafe fn require_restart(
 ) {
     w.connection.cancel_pending();
     w.connection.pending = Some(reply);
+    w.connection.bind_error = false;
     w.connection.reason = reason;
     w.connection.phase = Phase::Fault;
     // 配置已保存但连接需要人工修复时，解除表单“正在重启”的占用，避免修复按钮被锁死。
@@ -166,7 +172,8 @@ pub(super) unsafe fn command(w: &mut Window, id: usize) {
                 w.connection.confirm_origin = Some(w.connection.phase);
                 w.connection.phase = Phase::ConfirmRestart;
                 render(w);
-                SetFocus(GetDlgItem(w.hwnd, CONFIRM_REPAIR as i32));
+                // 避免连续按回车误触桌面重启。确认操作必须由用户主动选择。
+                SetFocus(GetDlgItem(w.hwnd, CANCEL_REPAIR as i32));
             } else {
                 // 一般故障先重新检查和连接；不会因为“一键修复”就直接终止桌面任务。
                 w.connection.phase = Phase::Repairing;
@@ -221,11 +228,18 @@ pub(super) unsafe fn render(w: &Window) {
             "将关闭并重新打开 Codex App，可能中断正在执行的任务。",
         ),
         Phase::Repairing => ("正在修复连接", "正在重新检查并恢复共享连接，请稍候…"),
-        Phase::Stopping => ("正在停止服务…", "正在断开手机连接，电脑上的任务继续运行。"),
+        Phase::Stopping => ("正在停止服务", "正在断开手机连接，电脑上的任务继续运行。"),
         Phase::Stopped => (
             "服务已停止",
             "点击启动服务，重新接回手机。电脑上的任务继续运行。",
         ),
+    };
+    let title = if w.form.phase == form::Phase::Restarting
+        && matches!(w.connection.phase, Phase::Preparing | Phase::Stopping)
+    {
+        "正在重启服务"
+    } else {
+        title
     };
     SetWindowTextW(w.status, wide(title).as_ptr());
     SetWindowTextW(w.detail, wide(description).as_ptr());
@@ -233,6 +247,8 @@ pub(super) unsafe fn render(w: &Window) {
         GetDlgItem(w.hwnd, REPAIR as i32),
         wide(if w.connection.phase == Phase::UpdateAvailable {
             "更新连接"
+        } else if w.connection.fault() && !w.connection.awaiting_restart() {
+            "重试连接"
         } else {
             "一键修复"
         })
@@ -244,7 +260,6 @@ pub(super) unsafe fn render(w: &Window) {
             (!w.form.busy() && !w.connection.busy()) as i32,
         );
     }
-    visual::connection_tone(w);
     w.update_tray(&format!("Codex Remote · {title}"));
     form::sync(w);
     w.layout();
@@ -284,18 +299,24 @@ mod tests {
     }
 
     #[test]
-    fn an_authorized_repair_does_not_open_another_prompt() {
+    fn update_approval_is_scoped_to_an_optional_update() {
         let (sender, events) = mpsc::channel();
-        assert!(confirm_prompt(
-            &sender,
-            RestartPrompt::Required("连接需重建"),
-            true
-        ));
         assert!(confirm_prompt(
             &sender,
             RestartPrompt::AdapterUpdate("可选更新"),
             true
         ));
         assert!(events.try_recv().is_err());
+        let worker = std::thread::spawn(move || {
+            confirm_prompt(&sender, RestartPrompt::Required("新的连接故障"), true)
+        });
+        let Event::Confirm { reply, .. } = events
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+        else {
+            panic!("更新许可不能代替故障修复确认");
+        };
+        reply.send(false).unwrap();
+        assert!(!worker.join().unwrap());
     }
 }

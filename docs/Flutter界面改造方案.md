@@ -15,7 +15,7 @@
 | 参考项目 | 按文件裁剪视觉实现；完整的 ChatScreen、HomeShell、设置页面不直接搬入 |
 | 首版主题 | 雾蓝主色的浅色与深色两套，跟随系统；中文界面，代码采用等宽字体 |
 
-本轮覆盖聊天详情、会话抽屉、新建会话、模型与权限设置、审批与补充问题、连接页，以及文件和图片预览的可见外壳。dsh-Go 的本机引擎、SSH/WebRTC、语音、桌宠、手机操控、插件市场和主题工坊不属于这次改造范围。网页端的视觉改造另行安排。
+本轮覆盖聊天详情、会话抽屉、新建会话、模型与权限设置、审批与补充问题、连接页，以及文件和图片预览的可见外壳。dsh-Go 的本机引擎、SSH/WebRTC、语音、桌宠、手机操控、插件市场和主题工坊不属于这次改造范围。
 
 ## 页面布局与操作
 
@@ -149,7 +149,7 @@ flowchart LR
 
 首批视觉检查选择代表性场景，避免只检查默认首页：390×844 浅色聊天、同尺寸深色聊天、360×640 打开键盘、长内容审批面板、长标题会话抽屉，以及宽度至少 840dp 的双栏。大字号另检查顶栏、输入条与表单主操作。
 
-实施中的 Flutter 检查在 `D:\work\my\remote-codex\APP` 执行，命令为 `flutter analyze`、`flutter test`；依赖或字体资源变更后先执行 `flutter pub get`。最终构建 `flutter build apk --release`，按现有工程签名安装验证。遵循仓库现有发布检查运行 `cargo test --locked`；若涉及协议或后端改动，还须检查旧网页端兼容性。动效和模糊流畅度使用 profile 或 release 真机判断。
+实施中的 Flutter 检查在 `D:\work\my\remote-codex\APP` 执行，命令为 `flutter analyze`、`flutter test`；依赖或字体资源变更后先执行 `flutter pub get`。最终构建 `flutter build apk --release --target-platform android-arm64 --split-per-abi`，按现有工程签名安装验证。遵循仓库现有发布检查运行 `cargo test --locked`；若涉及协议或后端改动，还须检查 App 接口兼容性。动效和模糊流畅度使用 profile 或 release 真机判断。
 
 ## 来源与素材处理
 

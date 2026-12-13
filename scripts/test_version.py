@@ -1,6 +1,5 @@
 """验证跨端版本同步、安卓升级编号与只读发布检查。"""
 
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,11 +18,6 @@ class VersionTests(unittest.TestCase):
             "Cargo.toml": '[package]\nname = "codex-remote"\n# 中文注释应保留。\nversion = "0.2.5"\n\n[dependencies]\nother = "1"\n',
             "Cargo.lock": 'version = 4\n\n[[package]]\nname = "codex-remote"\nversion = "0.2.5"\n\n[[package]]\nname = "other"\nversion = "1.2.3"\n',
             "APP/pubspec.yaml": "name: codex_remote\nversion: 0.1.8+9\n",
-            "web/package.json": json.dumps({"name": "codex-remote-web", "version": "0.2.0"}, indent=2) + "\n",
-            "web/package-lock.json": json.dumps({
-                "name": "codex-remote-web", "version": "0.2.0", "lockfileVersion": 3,
-                "packages": {"": {"version": "0.2.0"}, "node_modules/other": {"version": "1.2.3"}},
-            }, indent=2) + "\n",
         }
         for name, content in files.items():
             path = self.root / name
@@ -45,8 +39,6 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(version.check_versions(self.root, "v0.3.0"), "0.3.0")
         self.assertIn("APP/pubspec.yaml", changed)
         self.assertIn('version = "1.2.3"', (self.root / "Cargo.lock").read_text(encoding="utf-8"))
-        web_lock = json.loads((self.root / "web/package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(web_lock["packages"]["node_modules/other"]["version"], "1.2.3")
         self.assertIn("中文注释应保留", (self.root / "Cargo.toml").read_text(encoding="utf-8"))
 
     def test_repeated_sync_is_noop_and_next_release_increments_build_once(self) -> None:
@@ -80,23 +72,29 @@ class VersionTests(unittest.TestCase):
                 version.check_versions(self.root, tag)
         self.assertEqual(previous, self.snapshot())
 
-    def test_detects_both_web_lock_version_fields(self) -> None:
+    def test_detects_mismatched_host_and_app_versions(self) -> None:
         version.synchronize(self.root)
-        path = self.root / "web/package-lock.json"
-        correct = path.read_bytes()
-        for field in ("root", "package"):
-            web_lock = json.loads(correct)
-            if field == "root":
-                web_lock["version"] = "0.2.0"
-            else:
-                web_lock["packages"][""]["version"] = "0.2.0"
-            path.write_text(json.dumps(web_lock), encoding="utf-8")
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                version.check_versions(self.root)
-        path.write_bytes(correct)
+        # 分别模拟只更新了部分文件，确保主机清单、锁文件和客户端清单都会参与校验。
+        for name in ("Cargo.toml", "Cargo.lock", "APP/pubspec.yaml"):
+            path = self.root / name
+            correct = path.read_bytes()
+            with self.subTest(name=name):
+                path.write_bytes(correct.replace(b"0.3.0", b"0.2.9"))
+                with self.assertRaisesRegex(ValueError, name):
+                    version.check_versions(self.root)
+                path.write_bytes(correct)
+
+    def test_arm64_version_code_leaves_room_for_abi_offset(self) -> None:
+        # 末尾的可用编号能正常发布，继续递增时禁止生成超过平台上限的分包版本码。
+        _, number, _ = version.synchronize(self.root, build_number=version.MAX_ANDROID_BUILD)
+        self.assertEqual(number + 2_000, 2_100_000_000)
+        previous = self.snapshot()
+        with self.assertRaises(ValueError):
+            version.synchronize(self.root, "0.3.1")
+        self.assertEqual(previous, self.snapshot())
 
     def test_invalid_manifest_does_not_partially_update_other_files(self) -> None:
-        (self.root / "web/package-lock.json").write_text("{broken", encoding="utf-8")
+        (self.root / "APP/pubspec.yaml").write_text("version: invalid\n", encoding="utf-8")
         previous = self.snapshot()
         with self.assertRaises(ValueError):
             version.synchronize(self.root)

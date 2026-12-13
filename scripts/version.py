@@ -1,7 +1,6 @@
-"""统一维护 EXE、安卓、网页及锁文件版本；只使用 Python 3.11+ 标准库。"""
+"""统一维护 Windows、macOS 主机与 Android 客户端版本，仅使用 Python 3.11+ 标准库。"""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import re
@@ -10,14 +9,13 @@ import tomllib
 
 
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-MAX_ANDROID_BUILD = 2_100_000_000
+# Flutter 的 ARM64 分包在内部编号上加 2000，最终 APK 的版本码仍要在安卓上限内。
+MAX_ANDROID_BUILD = 2_100_000_000 - 2_000
 FILES = (
     "VERSION",
     "Cargo.toml",
     "Cargo.lock",
     "APP/pubspec.yaml",
-    "web/package.json",
-    "web/package-lock.json",
 )
 
 
@@ -48,16 +46,11 @@ def load_state(root: Path) -> tuple[dict[str, str], dict[str, str], int]:
     build_number = int(flutter[0][1])
     if not 1 <= build_number <= MAX_ANDROID_BUILD:
         raise ValueError("安卓构建编号超出有效范围。")
-    web = json.loads(texts["web/package.json"])
-    web_lock = json.loads(texts["web/package-lock.json"])
     versions = {
         "VERSION": texts["VERSION"].strip(),
         "Cargo.toml": cargo["version"],
         "Cargo.lock": locked[0]["version"],
         "APP/pubspec.yaml": flutter[0][0],
-        "web/package.json": web["version"],
-        "web/package-lock.json": web_lock["version"],
-        'web/package-lock.json packages[""]': web_lock["packages"][""]["version"],
     }
     for version in versions.values():
         version_tuple(version)
@@ -84,12 +77,6 @@ def replace_once(text: str, pattern: str, value: str, name: str) -> str:
     return updated
 
 
-def encode_json(value: dict, original: str) -> str:
-    """保留项目 JSON 的缩进、字段顺序和换行形式，避免无关差异。"""
-    newline = "\r\n" if "\r\n" in original else "\n"
-    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").replace("\n", newline)
-
-
 def synchronize(root: Path, target: str | None = None, build_number: int | None = None) -> tuple[str, int, list[str]]:
     texts, versions, previous_build = load_state(root)
     target = target if target is not None else versions["VERSION"]
@@ -99,7 +86,7 @@ def synchronize(root: Path, target: str | None = None, build_number: int | None 
         raise ValueError("目标版本低于某个现有版本，拒绝降级。")
     if build_number is not None:
         if not previous_build < build_number <= MAX_ANDROID_BUILD:
-            raise ValueError("显式指定的安卓构建编号必须大于当前编号且不超过 2100000000。")
+            raise ValueError(f"显式指定的安卓构建编号必须大于当前编号且不超过 {MAX_ANDROID_BUILD}。")
         next_build = build_number
     else:
         # 新的安卓版本自动递增一次；重复同步同一版本保持幂等，不消耗构建编号。
@@ -123,12 +110,6 @@ def synchronize(root: Path, target: str | None = None, build_number: int | None 
         texts["APP/pubspec.yaml"], rf"(?m)(^version:[ \t]*){VERSION_PATTERN}\+[1-9][0-9]*([ \t]*\r?$)",
         f"{target}+{next_build}", "APP/pubspec.yaml",
     )
-    web = json.loads(texts["web/package.json"])
-    web["version"] = target
-    updated["web/package.json"] = encode_json(web, texts["web/package.json"])
-    web_lock = json.loads(texts["web/package-lock.json"])
-    web_lock["version"] = web_lock["packages"][""]["version"] = target
-    updated["web/package-lock.json"] = encode_json(web_lock, texts["web/package-lock.json"])
 
     # 所有替换均成功后再落盘，只修改确实发生变化的文件。
     changed = [name for name in FILES if updated[name] != texts[name]]

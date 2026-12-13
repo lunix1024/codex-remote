@@ -57,6 +57,15 @@ pub(super) unsafe fn rebuild(w: &mut Window) {
         let label = normalize_access_address(link).unwrap_or_default();
         SendMessageW(w.combo, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
     }
+    // 下拉菜单末项只用作打开编辑器，不能传入二维码编码器或剪贴板。
+    if !w.addresses.is_empty() {
+        let label = if w.address.base.is_some() {
+            "编辑自定义地址…"
+        } else {
+            "自定义地址…"
+        };
+        SendMessageW(w.combo, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+    }
     // 只记住无口令的选择以匹配新一轮链接；原网卡消失时，从本机候选中重新选择。
     // 默认排序排除追加的映射地址，避免只有回环网卡时意外切回公网入口。
     let selected = w
@@ -86,6 +95,15 @@ pub(super) fn selected(w: &mut Window, index: usize) {
 
 pub(super) unsafe fn open(w: &mut Window) {
     restore(w);
+    if let Some(base) = &w.address.selected_base {
+        if let Some(index) = w
+            .addresses
+            .iter()
+            .position(|link| normalize_access_address(link).as_ref() == Ok(base))
+        {
+            SendMessageW(w.combo, CB_SETCURSEL, index, 0);
+        }
+    }
     form::conceal(w);
     SetWindowTextW(
         GetDlgItem(w.hwnd, INPUT as i32),
@@ -131,7 +149,7 @@ pub(super) unsafe fn apply(w: &mut Window) {
 pub(super) unsafe fn back(w: &mut Window) {
     w.visual.navigate(visual::Page::Connection);
     w.layout();
-    SetFocus(GetDlgItem(w.hwnd, OPEN as i32));
+    SetFocus(w.combo);
 }
 
 pub(super) unsafe fn input_changed(w: &mut Window, notification: usize) {

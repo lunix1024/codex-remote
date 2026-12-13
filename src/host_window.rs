@@ -9,10 +9,12 @@ mod connection;
 mod form;
 #[path = "host_icons.rs"]
 mod icons;
+#[path = "host_theme.rs"]
+mod theme;
 #[path = "host_visual.rs"]
 mod visual;
 
-use super::{application_directory, host_links::preferred_link_index, run_host_worker, HostUi};
+use super::{host_links::preferred_link_index, run_host_worker, HostUi, InitialState};
 use codex_remote::{
     desktop::RestartPrompt,
     error::{AppError, Result},
@@ -20,8 +22,7 @@ use codex_remote::{
 };
 use std::{
     cell::Cell,
-    ffi::OsString,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::mpsc,
 };
@@ -29,7 +30,10 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{
-        Console::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemServices::SS_OWNERDRAW,
+        Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE},
+        LibraryLoader::GetModuleHandleW,
+        Registry::*,
+        SystemServices::SS_OWNERDRAW,
         Threading::CreateMutexW,
     },
     UI::{
@@ -61,6 +65,16 @@ const REPAIR: usize = 114;
 const CONFIRM_REPAIR: usize = 115;
 const CANCEL_REPAIR: usize = 116;
 const CONNECTION_SETTINGS: usize = 117;
+// 窗口按钮和主题切换复用 WM_COMMAND，键盘与鼠标走同一条操作路径。
+const FOLLOW: usize = 132;
+const LIGHT: usize = 133;
+const DARK: usize = 134;
+const MINIMIZE: usize = 135;
+const MAXIMIZE: usize = 136;
+const CLOSE: usize = 137;
+const ACCEPT: usize = 138;
+const DISMISS: usize = 139;
+const DETAILS: usize = 140;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "CodexRemote";
 
@@ -83,7 +97,7 @@ enum Event {
     ),
     Ready(Vec<String>),
     UpdateAvailable,
-    Finished(std::result::Result<(), String>),
+    Finished(Result<()>),
     Confirm {
         reason: String,
         reply: mpsc::SyncSender<bool>,
@@ -92,7 +106,6 @@ enum Event {
 
 struct Window {
     hwnd: HWND,
-    args: Vec<OsString>,
     events: mpsc::Receiver<Event>,
     sender: mpsc::Sender<Event>,
     stop: Option<tokio::sync::watch::Sender<bool>>,
@@ -123,21 +136,23 @@ struct Window {
     form: form::Editor,
 }
 
-/// 窗口仍可在配置损坏时打开；用户修正文件后点击启动即可重新读取，不必退出程序。
-pub fn run(args: Vec<OsString>, tray: bool) -> Result<()> {
-    // GUI 的状态与错误均在窗口展示，不继承启动器的日志管道。否则启动器退出后，
-    // 后续“停止再启动”的终端输出可能遇到断管道，导致后台线程意外退出。
-    // 仅图形入口清空标准输出；显式 --console、诊断与适配器的协议管道保持原样。
+/// 主入口已确定设置目录和首次启动状态。创建窗口时必须使用同一目录，
+/// 否则手动重启和表单保存可能操作不同的主机设置。
+pub fn run(directory: PathBuf, tray: bool, initial: InitialState) -> Result<()> {
+    // 状态与错误均在窗口展示。断开继承的日志管道，防止启动器退出后后台输出触发断管道，
+    // 也不把带口令的连接链接交给启动器。内部协议适配器不经过这个图形窗口入口。
     unsafe {
         SetStdHandle(STD_OUTPUT_HANDLE, null_mut());
         SetStdHandle(STD_ERROR_HANDLE, null_mut());
     }
-    run_initialized(args, tray, |window| unsafe { window.begin() })
+    run_initialized(directory, tray, |window| unsafe {
+        window.apply_initial_state(initial)
+    })
 }
 
 /// 初始化回调也用于隔离的原生窗口验收：注入假链接，不连接真实桌面或读取个人会话。
 fn run_initialized(
-    args: Vec<OsString>,
+    directory: PathBuf,
     tray: bool,
     initialize: impl FnOnce(&mut Window),
 ) -> Result<()> {
@@ -209,7 +224,6 @@ fn run_initialized(
         let (sender, events) = mpsc::channel();
         let mut state = Box::new(Window {
             hwnd: null_mut(),
-            args,
             events,
             sender,
             stop: None,
@@ -237,7 +251,7 @@ fn run_initialized(
             autostart: null_mut(),
             notice: null_mut(),
             visual: visual::VisualState::default(),
-            form: form::Editor::new(application_directory(&exe)),
+            form: form::Editor::new(directory),
         });
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -374,11 +388,27 @@ impl Window {
         visual::layout(self);
     }
 
+    /// 初始化与用户之后点击“启动服务”是两件事。只有允许自动启动时才创建后台线程。
+    /// 另外两个状态复用运行时的停止、故障渲染，同步按钮、托盘提示并保留手动操作入口。
+    unsafe fn apply_initial_state(&mut self, initial: InitialState) {
+        match initial {
+            InitialState::Start => self.begin(),
+            InitialState::Stopped => connection::stopped(self),
+            InitialState::Error(message) => {
+                // 首次错误来自设置加载或迁移。在故障页保留具体原因，同时打开可操作的
+                // 连接配置，避免用户反复点击重试却总是读取同一份无法导入的旧设置。
+                connection::failed(self, &message);
+                form::load(self, false);
+            }
+        }
+    }
+
     unsafe fn begin(&mut self) {
         if self.stop.is_some() {
             return;
         }
-        let args = self.args.clone();
+        // 每次启动由工作线程读取刚保存的设置，不把旧的地址、端口或口令缓存在窗口中。
+        let directory = self.form.directory.clone();
         let sender = self.sender.clone();
         let restart_authorized = std::mem::take(&mut self.connection.restart_authorized);
         let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -393,7 +423,7 @@ impl Window {
             let ready_sender = sender.clone();
             let confirm_sender = sender.clone();
             let result = run_host_worker(
-                &args,
+                &directory,
                 HostUi {
                     shutdown,
                     ready: Box::new(move |links| {
@@ -407,7 +437,7 @@ impl Window {
                     let _ = sender.send(Event::Endpoint(host, port));
                 },
             );
-            let _ = sender.send(Event::Finished(result.map_err(|error| error.to_string())));
+            let _ = sender.send(Event::Finished(result));
         }));
     }
 
@@ -417,6 +447,9 @@ impl Window {
         self.address.custom_index = None;
         // 服务停止即撤下二维码，避免用户继续扫描上一轮启动的访问口令。
         self.visual.qr = None;
+        if self.visual.page == visual::Page::QrCode {
+            self.visual.navigate(visual::Page::Connection);
+        }
         self.visual.qr_message = "服务就绪后显示连接二维码".into();
         EnableWindow(GetDlgItem(self.hwnd, QR as i32), 0);
         InvalidateRect(GetDlgItem(self.hwnd, QR as i32), null(), 0);
@@ -448,7 +481,7 @@ impl Window {
                 Event::Endpoint(host, port) => self.form.current_endpoint = Some((host, port)),
                 Event::SettingsSaved(result) => form::saved(self, result),
                 Event::UpdateAvailable => connection::offer_update(self),
-                Event::Ready(addresses) if !self.stopping => {
+                Event::Ready(addresses) if !self.stopping && !self.closing => {
                     self.addresses = addresses;
                     self.address.custom_index = None;
                     address::rebuild(self);
@@ -492,12 +525,13 @@ impl Window {
                             self.update_tray("Codex Remote · 服务已停止");
                         }
                         Err(error) => {
-                            form::service_failed(self, &error);
+                            form::service_failed(self, &error.message);
                             if self.visual.page != visual::Page::Configuration {
                                 form::conceal(self);
                                 self.visual.navigate(visual::Page::Connection);
                             }
-                            connection::failed(self, &error);
+                            self.connection.bind_error = error.code == "HOST_BIND_FAILED";
+                            connection::failed(self, &error.message);
                             self.update_tray("Codex Remote · 需要处理");
                             // 托盘启动时只更新状态卡片和托盘提示，不再因为连接异常强制弹出窗口。
                         }
@@ -521,6 +555,12 @@ impl Window {
 
     unsafe fn select_link(&mut self) {
         let selected = SendMessageW(self.combo, CB_GETCURSEL, 0, 0);
+        // 最后一项是操作入口，不是可连接地址。先还原上一次选择，取消编辑时保持原码。
+        if selected >= 0 && selected as usize == self.addresses.len() && !self.addresses.is_empty()
+        {
+            address::open(self);
+            return;
+        }
         if selected >= 0 {
             address::selected(self, selected as usize);
         }
@@ -543,7 +583,7 @@ impl Window {
                 self.visual.qr.is_some() as i32,
             );
             InvalidateRect(GetDlgItem(self.hwnd, QR as i32), null(), 0);
-            if was_copied {
+            if was_copied || self.visual.page == visual::Page::Connection {
                 self.layout();
             }
         }
@@ -629,6 +669,18 @@ impl Window {
             STOP,
             wide("停止服务").as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if self.addresses.is_empty() {
+                    MF_GRAYED
+                } else {
+                    0
+                },
+            COPY,
+            wide("复制连接链接").as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, SETTINGS, wide("偏好设置").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, QUIT, wide("退出程序").as_ptr());
         let mut point: POINT = std::mem::zeroed();
@@ -645,12 +697,90 @@ impl Window {
         );
         DestroyMenu(menu);
         if command != 0 {
+            if matches!(command as usize, STOP | QUIT | SETTINGS) {
+                self.show();
+            }
             self.command(command as usize);
         }
         PostMessageW(self.hwnd, WM_NULL, 0, 0);
     }
 
+    /// 需要确认的操作由独立页面承载。等待用户选择时消息循环仍可处理停止、关闭和后台事件。
     unsafe fn command(&mut self, command: usize) {
+        use visual::Page;
+        match command {
+            CLOSE | MINIMIZE | HIDE => {
+                self.hide();
+                return;
+            }
+            MAXIMIZE => {
+                let mode = if IsZoomed(self.hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindow(self.hwnd, mode);
+                return;
+            }
+            _ => {}
+        }
+        if let Page::Confirm(action) = self.visual.page {
+            if matches!(command, DISMISS | BACK | ACCEPT) {
+                self.visual.page = self.visual.return_page;
+                self.layout();
+                if command == ACCEPT {
+                    match action {
+                        form::SAVE => form::save(self, true),
+                        STOP | QUIT => self.execute(action),
+                        _ => {
+                            // 只在用户明确放弃后重读磁盘，防止在配置冲突时覆盖外部新值。
+                            form::load(self, true);
+                            if action != form::RELOAD {
+                                self.execute(action);
+                            }
+                        }
+                    }
+                } else {
+                    SetFocus(GetDlgItem(self.hwnd, action as i32));
+                }
+            }
+            return;
+        }
+        match command {
+            QUIT => visual::ask(
+                self,
+                QUIT,
+                "退出 Codex Remote？",
+                "手机连接将断开，电脑上的任务会继续运行。",
+                "退出程序",
+            ),
+            STOP if !self.form.busy() && !self.connection.busy() && self.stop.is_some() => {
+                visual::ask(
+                    self,
+                    STOP,
+                    "停止服务？",
+                    "手机连接将断开，电脑上的任务会继续运行。",
+                    "停止服务",
+                )
+            }
+            BACK | HOME | SETTINGS | form::RELOAD
+                if self.visual.page == Page::Configuration
+                    && form::changed(self)
+                    && !self.form.busy() =>
+            {
+                visual::ask(
+                    self,
+                    command,
+                    "放弃未保存的更改？",
+                    "当前输入会丢失，正在运行的配置不会改变。",
+                    "放弃更改",
+                );
+            }
+            _ => self.execute(command),
+        }
+    }
+
+    unsafe fn execute(&mut self, command: usize) {
         match command {
             START if !self.form.busy() && !self.connection.busy() => self.begin(),
             STOP if !self.form.busy() && !self.connection.busy() => self.request_stop(),
@@ -658,14 +788,23 @@ impl Window {
             CONNECTION_SETTINGS if !self.form.busy() && !self.connection.busy() => {
                 form::load(self, false)
             }
-            HIDE => self.hide(),
+            FOLLOW | LIGHT | DARK => theme::select(self, command),
+            DETAILS if self.connection.fault() => {
+                self.visual.navigate(visual::Page::Details);
+                self.layout();
+            }
             address::OPEN => address::open(self),
             address::SAVE => address::apply(self),
             address::CANCEL if self.visual.page == visual::Page::CustomAddress => {
                 address::back(self)
             }
             QR if self.visual.qr.is_some() && !self.stopping => {
-                self.visual.navigate(visual::Page::QrCode);
+                self.visual
+                    .navigate(if self.visual.page == visual::Page::QrCode {
+                        visual::Page::Connection
+                    } else {
+                        visual::Page::QrCode
+                    });
                 self.layout();
             }
             COPY if !self.addresses.is_empty() && !self.stopping => {
@@ -706,6 +845,14 @@ impl Window {
                     connection::command(self, CANCEL_REPAIR);
                     return;
                 }
+                if matches!(
+                    self.visual.page,
+                    visual::Page::Details | visual::Page::Preferences
+                ) {
+                    self.visual.navigate(visual::Page::Connection);
+                    self.layout();
+                    return;
+                }
                 if self.visual.page == visual::Page::QrCode {
                     self.visual.navigate(visual::Page::Connection);
                     self.layout();
@@ -721,10 +868,8 @@ impl Window {
                 // 返回后把键盘焦点交还给相应入口，避免焦点落在已隐藏的输入框上。
                 SetFocus(GetDlgItem(self.hwnd, CONFIG as i32));
             }
-            CONFIG => form::load(self, false),
-            form::REVEAL | form::WEB | form::OPEN | form::SAVE | form::RELOAD
-                if !self.connection.busy() =>
-            {
+            CONFIG if self.visual.page != visual::Page::Configuration => form::load(self, false),
+            form::REVEAL | form::SAVE | form::RELOAD if !self.connection.busy() => {
                 form::command(self, command)
             }
             QUIT => {
@@ -773,6 +918,21 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 保留原生可调整边框和系统菜单，让像素插画延伸到标题栏。最大化时扣除系统隐藏的边框，
+    // 防止顶栏越过工作区。拖动和边缘缩放仍由系统处理，包括多屏幕负坐标。
+    if message == WM_NCCALCSIZE && wparam != 0 {
+        if IsZoomed(hwnd) != 0 {
+            let bounds = &mut *(lparam as *mut RECT);
+            let dpi = GetDpiForWindow(hwnd);
+            let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            InflateRect(bounds, -frame, -frame);
+        }
+        return 0;
+    }
+    if message == WM_NCHITTEST {
+        return visual::hit_test(hwnd, lparam);
+    }
     // 系统关闭按钮先发送 SC_CLOSE，DefWindowProc 会同步重入 WM_CLOSE。
     // 必须在重入保护之前拦截，异步转为“收起到托盘”；不能让保护分支调用默认关闭，
     // 否则 HWND 和托盘会被销毁，而消息循环退出后又卡在后台服务的 join 上。
@@ -808,6 +968,12 @@ unsafe extern "system" fn window_proc(
         return 0;
     }
     if IN_CALLBACK.with(|busy| busy.replace(true)) {
+        // 只给隔离窗口测试报告“尚未派发”。跨线程 SendMessage 可能在重绘或计时器
+        // 回调中同步进入这里。此时没有处理命令，不能把默认返回值当成已经切页。
+        #[cfg(test)]
+        if message == WM_COMMAND && lparam == 0 {
+            return -1;
+        }
         if message == WM_SIZE {
             PostMessageW(hwnd, LAYOUT_MESSAGE, 0, 0);
         }
@@ -835,8 +1001,8 @@ unsafe extern "system" fn window_proc(
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT {
-                    x: (*pointer).px(800),
-                    y: (*pointer).px(700),
+                    x: (*pointer).px(740),
+                    y: (*pointer).px(538),
                 };
                 return 0;
             }
@@ -857,6 +1023,9 @@ unsafe extern "system" fn window_proc(
                 );
                 state.layout();
                 return 0;
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                theme::system_changed(&mut *pointer);
             }
             WM_PAINT => {
                 let mut paint: PAINTSTRUCT = std::mem::zeroed();
@@ -964,7 +1133,7 @@ unsafe fn shell_icon(size: u32) -> Option<HICON> {
 
 /// 界面内品牌图使用原始 PNG；资源加载失败时也可作为窗口图标的安全回退。
 unsafe fn brand_icon(size: u32) -> Option<HICON> {
-    let image = image::load_from_memory(include_bytes!("../assets/brand/icon.png"))
+    let image = image::load_from_memory(include_bytes!("../assets/brand/host-logo.png"))
         .ok()?
         .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
         .to_rgba8();
@@ -1010,13 +1179,17 @@ unsafe fn brand_icon(size: u32) -> Option<HICON> {
     }
 }
 
-/// Run 项命令只含带引号的 EXE 路径和 --tray。口令及临时命令行参数不写入注册表，
-/// 开机使用程序目录的配置文件。HKCU 不要求管理员权限，关闭时只删除本应用的值。
+/// 登录启动只传入收起到托盘的内部标记。主机设置尤其是访问口令不得写入注册表启动项。
+/// HKCU 不要求管理员权限，关闭时只删除本应用的值。
 fn autostart_command(exe: &Path) -> String {
     format!("\"{}\" --tray", exe.display())
 }
 
 fn autostart_enabled() -> Result<bool> {
+    // 窗口测试从关闭状态开始，不读取真实用户的登录项。注册表往返由独立测试子键覆盖。
+    if cfg!(test) {
+        return Ok(false);
+    }
     read_autostart(RUN_KEY, RUN_VALUE, &std::env::current_exe()?)
 }
 
@@ -1075,6 +1248,10 @@ fn read_autostart(subkey: &str, value: &str, exe: &Path) -> Result<bool> {
 }
 
 fn set_autostart(enabled: bool) -> Result<()> {
+    // 即使测试投递真实按钮消息，也只改变隔离窗口的显示状态，不改动系统启动设置。
+    if cfg!(test) {
+        return Ok(());
+    }
     write_autostart(RUN_KEY, RUN_VALUE, &std::env::current_exe()?, enabled)
 }
 
@@ -1129,30 +1306,113 @@ pub fn show_error(message: &str) {
     }
 }
 
-/// 显式命令行/诊断模式优先附加现有终端。普通双击入口和内部协议适配器不调用它。
-pub fn attach_console() {
-    unsafe {
-        // 被脚本重定向的标准句柄已经可用，不能让 AllocConsole 替换它们，否则 --help /
-        // --check 的输出无法被调用者捕获。内部适配器更不会进入此分支。
-        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
-        if [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].iter().any(|kind| {
-            let handle = GetStdHandle(*kind);
-            !handle.is_null()
-                && handle != INVALID_HANDLE_VALUE
-                && GetFileType(handle) == FILE_TYPE_PIPE
-        }) {
-            return;
-        }
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            AllocConsole();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_settings::{Document, Draft, FILE_NAME};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+    /// 只重发因重入保护明确拒绝、尚未执行的模拟点击。实际处理过的命令绝不重发，
+    /// 即使页面断言失败也直接报错，避免误触第二次确认、保存或口令显示切换。
+    unsafe fn fixture_command(hwnd: HWND, command: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while SendMessageW(hwnd, WM_COMMAND, command, 0) == -1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等待窗口接收命令 {command} 超时"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// 窗口创建时就传入独立目录，避免控件初始化、二维码偏好或错误恢复意外读取个人设置。
+    /// 临时目录的生命周期覆盖消息循环及后台线程退出，所有系统资源释放后再清理。
+    fn run_isolated(tray: bool, initialize: impl FnOnce(&mut Window)) -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        run_initialized(directory.path().to_owned(), tray, initialize)
+    }
+
+    fn read_settings(directory: &Path) -> Document {
+        Document::load(directory).unwrap_or_else(|error| panic!("{}", error.message))
+    }
+
+    /// 与正式界面共用校验及持久化入口，窗口验收不依赖设置文件的内部编码。
+    fn seed_settings(directory: &Path, host: &str) {
+        let document = read_settings(directory);
+        let draft = Draft {
+            host: host.into(),
+            port: "3210".into(),
+            password: "fixture-password-2026".into(),
+        };
+        let values = document
+            .validate(&draft)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        document
+            .save(values)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(directory.join(FILE_NAME).is_file());
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；验证停止和错误状态不会启动真实服务"]
+    fn initial_stopped_and_failed_states_allow_manual_recovery_without_a_worker() {
+        run_isolated(false, |window| unsafe {
+            window.apply_initial_state(InitialState::Stopped);
+            assert!(window.connection.phase == connection::Phase::Stopped);
+            assert!(window.stop.is_none() && window.worker.is_none());
+            assert_ne!(IsWindowVisible(window.start), 0);
+            assert_ne!(IsWindowEnabled(window.start), 0);
+            assert!(window.visual.qr.is_none());
+            // 模拟旧版导入失败，用户目录尚无有效设置。直接进入恢复表单，
+            // 不代替用户启动桌面或自动重试，也不把未编辑的默认值视为用户草稿。
+            window.apply_initial_state(InitialState::Error("隔离测试：主机设置暂不可用".into()));
+            assert!(window.connection.fault());
+            assert_eq!(text(window.detail), "隔离测试：主机设置暂不可用");
+            assert!(window.stop.is_none() && window.worker.is_none());
+            assert!(window.visual.page == visual::Page::Configuration);
+            assert!(text(GetDlgItem(window.hwnd, form::MESSAGE)).contains("原设置未载入"));
+            assert!(!form::changed(window));
+            assert_ne!(
+                IsWindowEnabled(GetDlgItem(window.hwnd, form::SAVE as i32)),
+                0
+            );
+            window.command(HOME);
+            assert!(window.visual.page == visual::Page::Connection);
+            assert_ne!(IsWindowVisible(GetDlgItem(window.hwnd, REPAIR as i32)), 0);
+            assert_ne!(IsWindowEnabled(GetDlgItem(window.hwnd, REPAIR as i32)), 0);
+            window.command(CONNECTION_SETTINGS);
+            window.command(form::SAVE);
+            assert!(window.visual.page == visual::Page::Confirm(form::SAVE));
+            window.command(DISMISS);
+            assert!(!window.form.directory.join(FILE_NAME).exists());
+            assert!(window.stop.is_none() && window.worker.is_none());
+            // 用合成端点模拟已占用的同一地址，避免依赖本机默认端口空闲。
+            // 另设假的停止通道截住保存后的重启操作，绝不拉起真实 Codex。
+            window.command(form::SAVE);
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            window.stop = Some(stop);
+            window.form.current_endpoint = Some(("0.0.0.0".into(), 3210));
+            window.command(ACCEPT);
+            assert!(window.form.phase == form::Phase::Saving);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while window.form.save_worker.is_some() {
+                assert!(std::time::Instant::now() < deadline, "恢复设置保存超时");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                window.poll();
+            }
+            assert!(window.form.directory.join(FILE_NAME).is_file());
+            let saved = read_settings(&window.form.directory);
+            assert!(!saved.needs_recovery());
+            assert!(saved.values == crate::host_settings::Values::default());
+            assert!(*stopped.borrow() && window.form.restart_requested);
+            assert!(window.worker.is_none());
+            window.command(QUIT);
+            window.command(ACCEPT);
+            window.sender.send(Event::Finished(Ok(()))).unwrap();
+            window.poll();
+        })
+        .unwrap();
+    }
 
     #[test]
     #[ignore = "需要 Windows 交互桌面；仅测试异常退出后的线程清理"]
@@ -1160,7 +1420,7 @@ mod tests {
         // 真实 GetMessage 退出后必须通知后台停止，不能再卡在 join 并一直持有单实例锁。
         let (observed, result) = mpsc::sync_channel(1);
         let mut created_window = 0usize;
-        run_initialized(Vec::new(), false, |window| {
+        run_isolated(false, |window| {
             created_window = window.hwnd as usize;
             let (stop, receiver) = tokio::sync::watch::channel(false);
             window.stop = Some(stop);
@@ -1179,6 +1439,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 if PostThreadMessageW(thread, WM_QUIT, 0, 0) == 0 {
                     PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+                    PostMessageW(hwnd as HWND, WM_COMMAND, ACCEPT, 0);
                 }
             });
         })
@@ -1204,7 +1465,7 @@ mod tests {
         // 必须从 SC_CLOSE 进入：系统关闭按钮会在 DefWindowProc 内同步发送 WM_CLOSE。
         // 直接调用 hide() 无法覆盖这条重入链路，会漏掉“服务还在、窗口和托盘消失”。
         let (sender, receiver) = mpsc::sync_channel(1);
-        run_initialized(Vec::new(), false, |window| {
+        run_isolated(false, |window| {
             let hwnd = window.hwnd as usize;
             std::thread::spawn(move || unsafe {
                 std::thread::sleep(std::time::Duration::from_millis(150));
@@ -1236,6 +1497,7 @@ mod tests {
                     }
                     minimized_to_tray = IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) == 0;
                     PostMessageW(hwnd, WM_COMMAND, QUIT, 0);
+                    PostMessageW(hwnd, WM_COMMAND, ACCEPT, 0);
                 }
                 let _ = sender.send((close_preserved, close_hidden, restored, minimized_to_tray));
             });
@@ -1280,8 +1542,7 @@ mod tests {
     fn custom_address_round_trip_refreshes_tokens_and_preserves_local_choices() {
         let root = tempfile::tempdir().unwrap();
         let (captured, result) = mpsc::sync_channel(1);
-        run_initialized(Vec::new(), true, |window| unsafe {
-            window.form.directory = root.path().to_owned();
+        run_initialized(root.path().to_owned(), true, |window| unsafe {
             let original = vec![
                 "http://127.0.0.1:3210/#token=fixture-one".to_owned(),
                 "http://192.168.1.100:3210/#token=fixture-one".to_owned(),
@@ -1291,6 +1552,14 @@ mod tests {
             window.sender.send(Event::Ready(original.clone())).unwrap();
             window.poll();
             let original_link = text(window.link);
+            // 模拟原生下拉菜单的最后一项。打开并取消后，列表、复制目标与二维码必须仍指向原网卡。
+            let selected = SendMessageW(window.combo, CB_GETCURSEL, 0, 0);
+            SendMessageW(window.combo, CB_SETCURSEL, window.addresses.len(), 0);
+            window.select_link();
+            assert!(window.visual.page == visual::Page::CustomAddress);
+            window.command(address::CANCEL);
+            assert_eq!(SendMessageW(window.combo, CB_GETCURSEL, 0, 0), selected);
+            assert_eq!(text(window.link), original_link);
             window.command(address::OPEN);
             assert!(window.visual.page == visual::Page::CustomAddress);
             let input = GetDlgItem(window.hwnd, address::INPUT as i32);
@@ -1382,11 +1651,11 @@ mod tests {
                         Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/custom-address-native");
                     std::fs::create_dir_all(&output).unwrap();
                     screenshot(hwnd, &output.join("connection.png"));
-                    SendMessageW(hwnd, WM_COMMAND, address::OPEN, 0);
+                    fixture_command(hwnd, address::OPEN);
                     screenshot(hwnd, &output.join("editor.png"));
                     let input = GetDlgItem(hwnd, address::INPUT as i32);
                     SetWindowTextW(input, wide("https://remote.example.com/prefix").as_ptr());
-                    SendMessageW(hwnd, WM_COMMAND, address::SAVE, 0);
+                    fixture_command(hwnd, address::SAVE);
                     assert!(text(GetDlgItem(hwnd, address::MESSAGE)).contains("根地址"));
                     screenshot(hwnd, &output.join("validation.png"));
                     let dpi = GetDpiForWindow(hwnd) as i32;
@@ -1413,7 +1682,7 @@ mod tests {
                         "https://remote.example.com:8443/#token=fixture-two"
                     );
                     screenshot(hwnd, &output.join("connection-compact.png"));
-                    SendMessageW(hwnd, WM_COMMAND, address::OPEN, 0);
+                    fixture_command(hwnd, address::OPEN);
                     PostMessageW(input, WM_KEYDOWN, VK_ESCAPE as usize, 0);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                     while IsWindowVisible(input) != 0 {
@@ -1424,6 +1693,7 @@ mod tests {
                 let _ = captured.send(checked.is_ok());
                 let _ = finishing.send(Event::Finished(Ok(())));
                 PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+                PostMessageW(hwnd as HWND, WM_COMMAND, ACCEPT, 0);
             });
         })
         .unwrap();
@@ -1439,12 +1709,11 @@ mod tests {
     #[ignore = "需要 Windows 交互桌面；仅使用假链接，不连接真实 Codex"]
     fn native_window_ready_stop_error_and_tray_lifecycle() {
         let configuration_directory = tempfile::tempdir().unwrap();
-        let configuration_path = configuration_directory.path().join("codex-remote.json");
-        std::fs::write(&configuration_path, r#"{"host":"0.0.0.0","port":3210,"password":"fixture-password-2026","web":true,"open":false}"#).unwrap();
+        let settings_directory = configuration_directory.path().to_owned();
+        seed_settings(&settings_directory, "0.0.0.0");
         let mut tested_window = 0usize;
         let (captured, capture_result) = mpsc::sync_channel(1);
-        run_initialized(Vec::new(), true, |window| unsafe {
-            window.form.directory = configuration_directory.path().to_owned();
+        run_initialized(settings_directory.clone(), true, |window| unsafe {
             tested_window = window.hwnd as usize;
             assert_ne!(
                 SendMessageW(window.hwnd, WM_GETICON, ICON_BIG as usize, 0),
@@ -1473,8 +1742,11 @@ mod tests {
                 text(window.link).contains("192.168.1.100"),
                 "应优先选择手机可用地址"
             );
-            assert_eq!(SendMessageW(window.combo, CB_GETCOUNT, 0, 0), 2);
-            assert!(window.visual.qr.is_some(), "就绪后必须生成当前局域网地址的二维码");
+            assert_eq!(SendMessageW(window.combo, CB_GETCOUNT, 0, 0), 3);
+            assert!(
+                window.visual.qr.is_some(),
+                "就绪后必须生成当前局域网地址的二维码"
+            );
             SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
             window.select_link();
             assert!(window.visual.qr.is_some(), "选择本机地址也应生成对应二维码");
@@ -1486,12 +1758,36 @@ mod tests {
             window.show();
             assert_ne!(IsWindowVisible(window.hwnd), 0);
             window.layout();
+            // 不能仅用 WM_COMMAND 验证自绘标题栏。实际鼠标必须命中按钮，空白区域仍可拖动。
+            for id in [SETTINGS, MINIMIZE, MAXIMIZE, CLOSE] {
+                let control = GetDlgItem(window.hwnd, id as i32);
+                let mut rect: RECT = std::mem::zeroed();
+                GetWindowRect(control, &mut rect);
+                let x = ((rect.left + rect.right) / 2) as u16;
+                let y = ((rect.top + rect.bottom) / 2) as u16;
+                let point = x as isize | ((y as isize) << 16);
+                assert_eq!(
+                    visual::hit_test(window.hwnd, point),
+                    HTCLIENT as isize,
+                    "标题区按钮 {id} 无法点击"
+                );
+            }
+            let mut blank = POINT {
+                x: window.px(280),
+                y: window.px(20),
+            };
+            ClientToScreen(window.hwnd, &mut blank);
+            let pos = blank.x as u16 as isize | ((blank.y as u16 as isize) << 16);
+            assert_eq!(visual::hit_test(window.hwnd, pos), HTCAPTION as isize);
             assert_eq!(
                 IsWindowVisible(window.link),
                 0,
                 "首页不应展示含口令的完整链接"
             );
-            assert!(GetDlgItem(window.hwnd,111).is_null(),"运行记录不再创建独立入口");
+            assert!(
+                GetDlgItem(window.hwnd, 111).is_null(),
+                "运行记录不再创建独立入口"
+            );
             assert_eq!(
                 IsWindowVisible(window.autostart),
                 0,
@@ -1504,7 +1800,12 @@ mod tests {
             assert_eq!(IsWindowVisible(window.hwnd), 0);
             window.command(SHOW_MESSAGE as usize);
             assert_ne!(IsWindowVisible(window.hwnd), 0);
-            window.request_stop();
+            window.command(STOP);
+            assert!(!*receiver.borrow() && window.visual.qr.is_some());
+            window.command(DISMISS);
+            assert!(!*receiver.borrow() && window.visual.qr.is_some());
+            window.command(STOP);
+            window.command(ACCEPT);
             assert!(*receiver.borrow());
             assert!(window.addresses.is_empty(), "停止时必须清空旧口令链接");
             assert!(window.visual.qr.is_none(), "停止时必须清除二维码");
@@ -1519,12 +1820,19 @@ mod tests {
             assert!(window.stop.is_none());
             window
                 .sender
-                .send(Event::Finished(Err(
-                    "隔离测试：端口被占用，请修改配置后重试。".into(),
-                )))
+                .send(Event::Finished(Err(AppError::internal(
+                    "隔离测试：端口被占用，请修改配置后重试。",
+                )
+                .with_code("HOST_BIND_FAILED"))))
                 .unwrap();
             window.poll();
             assert!(text(window.detail).contains("端口被占用"));
+            // 既可换端口，也可在外部占用解除后直接重试，两个入口均应可用。
+            for id in [CONNECTION_SETTINGS, REPAIR] {
+                let button = GetDlgItem(window.hwnd, id as i32);
+                assert_ne!(IsWindowVisible(button), 0);
+                assert_ne!(IsWindowEnabled(button), 0);
+            }
             assert_ne!(IsWindowVisible(window.hwnd), 0, "错误必须能够看见");
             // 再次进入合成的就绪状态，视觉验收不读取真实主机名或个人凭据。
             let (ready_stop, _) = tokio::sync::watch::channel(false);
@@ -1547,60 +1855,119 @@ mod tests {
                 let result = std::panic::catch_unwind(|| {
                     let hwnd = hwnd as HWND;
                     screenshot(hwnd, &directory.join("host-gui-ready.png"));
-                    SendMessageW(hwnd, WM_COMMAND, QR, 0);
+                    fixture_command(hwnd, QR);
                     assert_eq!(text(GetDlgItem(hwnd, BACK as i32)), "返回连接首页");
                     screenshot(hwnd, &directory.join("host-gui-qr-expanded.png"));
-                    SendMessageW(hwnd, WM_COMMAND, BACK, 0);
+                    fixture_command(hwnd, BACK);
                     assert_ne!(IsWindowVisible(GetDlgItem(hwnd, LINKS as i32)), 0);
-                    SendMessageW(hwnd, WM_COMMAND, SETTINGS, 0);
+                    fixture_command(hwnd, SETTINGS);
                     assert_ne!(IsWindowVisible(GetDlgItem(hwnd, AUTOSTART as i32)), 0);
-                    assert_eq!(IsWindowVisible(GetDlgItem(hwnd, BACK as i32)), 0,"一级设置页不显示返回");
+                    assert_eq!(
+                        IsWindowVisible(GetDlgItem(hwnd, BACK as i32)),
+                        0,
+                        "一级设置页不显示返回"
+                    );
                     screenshot(hwnd, &directory.join("host-gui-preferences.png"));
-                    SendMessageW(hwnd, WM_COMMAND, CONFIG, 0);
-                    assert_ne!(IsWindowVisible(GetDlgItem(hwnd,form::PORT as i32)),0);
-                    assert_eq!(text(GetDlgItem(hwnd,form::PORT as i32)),"3210");
-                    assert_ne!(SendMessageW(GetDlgItem(hwnd,form::PASSWORD as i32),EM_GETPASSWORDCHAR,0,0),0);
+                    fixture_command(hwnd, DARK);
+                    fixture_command(hwnd, HOME);
+                    screenshot(hwnd, &directory.join("host-gui-dark.png"));
+                    fixture_command(hwnd, SETTINGS);
+                    fixture_command(hwnd, LIGHT);
+                    fixture_command(hwnd, CONFIG);
+                    assert_ne!(IsWindowVisible(GetDlgItem(hwnd, form::PORT as i32)), 0);
+                    assert_eq!(text(GetDlgItem(hwnd, form::PORT as i32)), "3210");
+                    assert_ne!(
+                        SendMessageW(
+                            GetDlgItem(hwnd, form::PASSWORD as i32),
+                            EM_GETPASSWORDCHAR,
+                            0,
+                            0
+                        ),
+                        0
+                    );
                     screenshot(hwnd, &directory.join("host-gui-configuration.png"));
                     // 原生输入、字段校验与遮挡都用合成配置验收，失败不得停掉当前服务。
-                    SetWindowTextW(GetDlgItem(hwnd,form::PORT as i32),wide("0").as_ptr());
-                    SendMessageW(hwnd,WM_COMMAND,form::SAVE,0);
-                    assert_eq!(text(GetDlgItem(hwnd,form::PORT as i32)),"0");
-                    assert!(text(GetDlgItem(hwnd,form::MESSAGE)).contains("65535"));
-                    assert_eq!(std::fs::read(&configuration_path).unwrap(),br#"{"host":"0.0.0.0","port":3210,"password":"fixture-password-2026","web":true,"open":false}"#);
-                    assert_ne!(IsWindowEnabled(GetDlgItem(hwnd,STOP as i32)),0);
-                    SendMessageW(hwnd,WM_COMMAND,form::RELOAD,0);
-                    SendMessageW(hwnd,WM_COMMAND,form::REVEAL,0);
-                    assert_eq!(SendMessageW(GetDlgItem(hwnd,form::PASSWORD as i32),EM_GETPASSWORDCHAR,0,0),0);
-                    SendMessageW(hwnd,WM_COMMAND,form::OPEN,0);
-                    SendMessageW(hwnd,WM_COMMAND,form::WEB,0);
-                    assert_eq!(IsWindowEnabled(GetDlgItem(hwnd,form::OPEN as i32)),0);
-                    assert!(GetPropW(GetDlgItem(hwnd,form::OPEN as i32),wide("remote-checked").as_ptr()).is_null());
+                    SetWindowTextW(GetDlgItem(hwnd, form::PORT as i32), wide("0").as_ptr());
+                    fixture_command(hwnd, form::SAVE);
+                    assert_eq!(text(GetDlgItem(hwnd, form::PORT as i32)), "0");
+                    assert!(text(GetDlgItem(hwnd, form::MESSAGE)).contains("65535"));
+                    let saved = read_settings(&settings_directory).values;
+                    assert_eq!(saved.host, "0.0.0.0");
+                    assert_eq!(saved.port, 3210);
+                    assert_eq!(saved.password.as_deref(), Some("fixture-password-2026"));
+                    assert_ne!(IsWindowEnabled(GetDlgItem(hwnd, STOP as i32)), 0);
+                    fixture_command(hwnd, form::RELOAD);
+                    fixture_command(hwnd, ACCEPT);
+                    assert_eq!(text(GetDlgItem(hwnd, form::PORT as i32)), "3210");
+                    fixture_command(hwnd, form::REVEAL);
+                    assert_eq!(
+                        SendMessageW(
+                            GetDlgItem(hwnd, form::PASSWORD as i32),
+                            EM_GETPASSWORDCHAR,
+                            0,
+                            0
+                        ),
+                        0
+                    );
+                    for obsolete in [124, 125, 247, 248, 249, 250] {
+                        assert!(
+                            GetDlgItem(hwnd, obsolete).is_null(),
+                            "已下线的网页配置不应再创建控件"
+                        );
+                    }
                     // 真正投递键盘消息，经主消息循环验证 Esc，不能只调用返回处理器。
-                    PostMessageW(GetDlgItem(hwnd,form::PORT as i32),WM_KEYDOWN,VK_ESCAPE as usize,0);
-                    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
-                    while IsWindowVisible(GetDlgItem(hwnd,CONFIG as i32))==0 {
-                        assert!(std::time::Instant::now()<deadline,"Esc 没有从编辑配置返回偏好设置");
+                    PostMessageW(
+                        GetDlgItem(hwnd, form::PORT as i32),
+                        WM_KEYDOWN,
+                        VK_ESCAPE as usize,
+                        0,
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while IsWindowVisible(GetDlgItem(hwnd, AUTOSTART as i32)) == 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "Esc 没有从编辑配置返回偏好设置"
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    SendMessageW(hwnd,WM_COMMAND,CONFIG,0);
-                    SendMessageW(hwnd, WM_COMMAND, SETTINGS, 0);
-                    assert_ne!(SendMessageW(GetDlgItem(hwnd,form::PASSWORD as i32),EM_GETPASSWORDCHAR,0,0),0);
-                    SendMessageW(hwnd,WM_COMMAND,CONFIG,0);
+                    fixture_command(hwnd, CONFIG);
+                    fixture_command(hwnd, SETTINGS);
+                    assert_ne!(
+                        SendMessageW(
+                            GetDlgItem(hwnd, form::PASSWORD as i32),
+                            EM_GETPASSWORDCHAR,
+                            0,
+                            0
+                        ),
+                        0
+                    );
+                    fixture_command(hwnd, CONFIG);
                     // WM_SYSKEYDOWN 的第 29 位标明 Alt，测试不修改用户的全局按键状态。
-                    PostMessageW(GetDlgItem(hwnd,form::PORT as i32),WM_SYSKEYDOWN,VK_LEFT as usize,1<<29);
-                    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
-                    while IsWindowVisible(GetDlgItem(hwnd,CONFIG as i32))==0 {
-                        assert!(std::time::Instant::now()<deadline,"Alt+左箭头没有返回偏好设置");
+                    PostMessageW(
+                        GetDlgItem(hwnd, form::PORT as i32),
+                        WM_SYSKEYDOWN,
+                        VK_LEFT as usize,
+                        1 << 29,
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while IsWindowVisible(GetDlgItem(hwnd, AUTOSTART as i32)) == 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "Alt+左箭头没有返回偏好设置"
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    SendMessageW(hwnd, WM_COMMAND, HOME, 0);
-                    let combo=GetDlgItem(hwnd,LINKS as i32);
-                    SendMessageW(combo,CB_SHOWDROPDOWN,1,0);
-                    assert_ne!(SendMessageW(combo,CB_GETDROPPEDSTATE,0,0),0);
-                    PostMessageW(combo,WM_KEYDOWN,VK_ESCAPE as usize,0);
-                    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
-                    while SendMessageW(combo,CB_GETDROPPEDSTATE,0,0)!=0 {
-                        assert!(std::time::Instant::now()<deadline,"Esc 应先关闭地址下拉框");
+                    fixture_command(hwnd, HOME);
+                    let combo = GetDlgItem(hwnd, LINKS as i32);
+                    SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
+                    assert_ne!(SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0), 0);
+                    PostMessageW(combo, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "Esc 应先关闭地址下拉框"
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     let dpi = GetDpiForWindow(hwnd) as i32;
@@ -1614,15 +1981,16 @@ mod tests {
                         SWP_NOMOVE | SWP_NOZORDER,
                     );
                     screenshot(hwnd, &directory.join("host-gui-compact.png"));
-                    SendMessageW(hwnd,WM_COMMAND,SETTINGS,0);
-                    screenshot(hwnd,&directory.join("host-gui-preferences-compact.png"));
-                    SendMessageW(hwnd,WM_COMMAND,CONFIG,0);
-                    SendMessageW(hwnd,WM_COMMAND,form::RELOAD,0);
-                    screenshot(hwnd,&directory.join("host-gui-configuration-compact.png"));
+                    fixture_command(hwnd, SETTINGS);
+                    screenshot(hwnd, &directory.join("host-gui-preferences-compact.png"));
+                    fixture_command(hwnd, CONFIG);
+                    fixture_command(hwnd, form::RELOAD);
+                    screenshot(hwnd, &directory.join("host-gui-configuration-compact.png"));
                 });
                 let _ = captured.send(result.is_ok());
                 let _ = sender.send(Event::Finished(Ok(())));
                 PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+                PostMessageW(hwnd as HWND, WM_COMMAND, ACCEPT, 0);
             });
         })
         .unwrap();
@@ -1641,17 +2009,12 @@ mod tests {
 
     #[test]
     #[ignore = "需要 Windows 交互桌面；仅检查隔离窗口的返回入口"]
-    fn only_configuration_has_back_and_navigation_keeps_form_drafts() {
+    fn configuration_confirms_discard_and_cancel_preserves_draft() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("codex-remote.json"),
-            r#"{"host":"127.0.0.1","port":3210,"password":"fixture-password-2026"}"#,
-        )
-        .unwrap();
-        run_initialized(Vec::new(), false, |window| unsafe {
-            window.form.directory = root.path().to_owned();
+        seed_settings(root.path(), "127.0.0.1");
+        run_initialized(root.path().to_owned(), false, |window| unsafe {
             let back = GetDlgItem(window.hwnd, BACK as i32);
-            assert_eq!(text(GetDlgItem(window.hwnd, HOME as i32)), "连接");
+            assert_eq!(text(GetDlgItem(window.hwnd, HOME as i32)), "返回连接");
             assert_eq!(IsWindowVisible(back), 0, "连接属于一级页面");
             assert!(
                 GetDlgItem(window.hwnd, 111).is_null() && GetDlgItem(window.hwnd, 212).is_null(),
@@ -1661,10 +2024,32 @@ mod tests {
             assert_eq!(IsWindowVisible(back), 0, "偏好设置属于一级页面");
             window.command(BACK);
             assert!(
-                window.visual.page == visual::Page::Preferences,
-                "一级页面不响应返回命令"
+                window.visual.page == visual::Page::Connection,
+                "偏好设置返回连接窗口"
             );
             window.command(CONFIG);
+            // 三个字段都由当前窗口直接编辑。加载后无修改，保存按钮保持禁用。
+            for id in [form::HOST, form::PORT, form::PASSWORD] {
+                assert_ne!(IsWindowEnabled(GetDlgItem(window.hwnd, id as i32)), 0);
+            }
+            assert!(!form::changed(window));
+            assert_eq!(
+                IsWindowEnabled(GetDlgItem(window.hwnd, form::SAVE as i32)),
+                0
+            );
+            // 每个字段单独改动都应进入草稿状态，恢复原值后不应再触发放弃更改提示。
+            for (id, value) in [
+                (form::HOST, "0.0.0.0"),
+                (form::PORT, "1234"),
+                (form::PASSWORD, ""),
+            ] {
+                let field = GetDlgItem(window.hwnd, id as i32);
+                let before = text(field);
+                SetWindowTextW(field, wide(value).as_ptr());
+                assert!(form::changed(window));
+                SetWindowTextW(field, wide(before).as_ptr());
+                assert!(!form::changed(window));
+            }
             // 直接检查实际 HWND 的可见状态：没有返回按钮、被隐藏或切错页面都会失败。
             assert!(
                 !back.is_null() && IsWindowVisible(back) != 0,
@@ -1677,10 +2062,10 @@ mod tests {
             window.command(form::REVEAL);
             window.command(BACK);
             assert!(
-                window.visual.page == visual::Page::Preferences,
-                "配置返回应进入偏好设置"
+                window.visual.page == visual::Page::Confirm(BACK),
+                "未保存输入应等待确认"
             );
-            window.command(CONFIG);
+            window.command(DISMISS);
             assert_eq!(
                 text(GetDlgItem(window.hwnd, form::PORT as i32)),
                 "4321",
@@ -1696,9 +2081,9 @@ mod tests {
                 0,
                 "离开配置页面应重新遮挡口令"
             );
-            assert_eq!(text(back), "返回偏好设置");
+            assert_eq!(text(back), "取消");
             assert!(!GetPropW(
-                GetDlgItem(window.hwnd, SETTINGS as i32),
+                GetDlgItem(window.hwnd, CONFIG as i32),
                 wide("remote-selected").as_ptr()
             )
             .is_null());
@@ -1717,6 +2102,7 @@ mod tests {
                 "Tab 顺序应与字段的视觉顺序一致"
             );
             window.command(HOME);
+            window.command(ACCEPT);
             assert_eq!(IsWindowVisible(back), 0);
             window.command(BACK);
             assert!(
@@ -1726,8 +2112,8 @@ mod tests {
             window.command(SETTINGS);
             window.command(BACK);
             assert!(
-                window.visual.page == visual::Page::Preferences,
-                "偏好设置无需再返回"
+                window.visual.page == visual::Page::Connection,
+                "设置返回首页"
             );
             // 枚举原生按钮，确保新加控件也进入统一图标体系，而非仅给几个主按钮装饰。
             let mut child = GetWindow(window.hwnd, GW_CHILD);
@@ -1744,6 +2130,7 @@ mod tests {
                 child = GetWindow(child, GW_HWNDNEXT);
             }
             window.command(QUIT);
+            window.command(ACCEPT);
         })
         .unwrap();
     }
@@ -1752,7 +2139,7 @@ mod tests {
     #[ignore = "需要 Windows 交互桌面；使用合成故障与确认通道，不重启真实 Codex"]
     fn connection_card_handles_fault_repair_and_optional_update_inline() {
         let (captured, result) = mpsc::sync_channel(1);
-        run_initialized(Vec::new(), false, |window| unsafe {
+        run_isolated(false, |window| unsafe {
             let (stop, _) = tokio::sync::watch::channel(false);
             window.stop = Some(stop);
             let (reply, response) = mpsc::sync_channel(1);
@@ -1779,18 +2166,18 @@ mod tests {
                         response.try_recv(),
                         Err(mpsc::TryRecvError::Empty)
                     ));
-                    SendMessageW(hwnd, WM_COMMAND, REPAIR, 0);
+                    fixture_command(hwnd, REPAIR);
                     assert!(text(GetDlgItem(hwnd, 204)).contains("确认"));
                     assert!(text(GetDlgItem(hwnd, 205)).contains("中断"));
                     screenshot(hwnd, &directory.join("host-gui-repair-confirm.png"));
-                    SendMessageW(hwnd, WM_COMMAND, CANCEL_REPAIR, 0);
+                    fixture_command(hwnd, CANCEL_REPAIR);
                     assert!(text(GetDlgItem(hwnd, 204)).contains("修复"));
                     assert!(
                         matches!(response.try_recv(), Err(mpsc::TryRecvError::Empty)),
                         "取消不能同意桌面重启"
                     );
-                    SendMessageW(hwnd, WM_COMMAND, REPAIR, 0);
-                    SendMessageW(hwnd, WM_COMMAND, CONFIRM_REPAIR, 0);
+                    fixture_command(hwnd, REPAIR);
+                    fixture_command(hwnd, CONFIRM_REPAIR);
                     assert!(response
                         .recv_timeout(std::time::Duration::from_secs(1))
                         .unwrap());
@@ -1833,7 +2220,7 @@ mod tests {
                         "可选更新不得阻止正常连接"
                     );
                     screenshot(hwnd, &directory.join("host-gui-connection-update.png"));
-                    SendMessageW(hwnd, WM_COMMAND, REPAIR, 0);
+                    fixture_command(hwnd, REPAIR);
                     let dpi = GetDpiForWindow(hwnd) as i32;
                     SetWindowPos(
                         hwnd,
@@ -1845,7 +2232,7 @@ mod tests {
                         SWP_NOMOVE | SWP_NOZORDER,
                     );
                     screenshot(hwnd, &directory.join("host-gui-repair-confirm-compact.png"));
-                    SendMessageW(hwnd, WM_COMMAND, BACK, 0);
+                    fixture_command(hwnd, BACK);
                     assert_eq!(
                         text(GetDlgItem(hwnd, REPAIR as i32)),
                         "更新连接",
@@ -1855,6 +2242,7 @@ mod tests {
                 let _ = captured.send(checked.is_ok());
                 let _ = sender.send(Event::Finished(Ok(())));
                 PostMessageW(hwnd as HWND, WM_COMMAND, QUIT, 0);
+                PostMessageW(hwnd as HWND, WM_COMMAND, ACCEPT, 0);
             });
         })
         .unwrap();
@@ -1869,7 +2257,7 @@ mod tests {
     #[test]
     #[ignore = "需要 Windows 交互桌面；验证等待修复确认时仍可停止服务"]
     fn stopping_a_pending_connection_repair_declines_restart_without_deadlock() {
-        run_initialized(Vec::new(), true, |window| unsafe {
+        run_isolated(true, |window| unsafe {
             let (stop, _) = tokio::sync::watch::channel(false);
             window.stop = Some(stop);
             let (reply, response) = mpsc::sync_channel(1);
@@ -1887,7 +2275,9 @@ mod tests {
                 .unwrap());
             window
                 .sender
-                .send(Event::Finished(Err("用户已保留当前桌面".into())))
+                .send(Event::Finished(Err(AppError::internal(
+                    "用户已保留当前桌面",
+                ))))
                 .unwrap();
             window.poll();
             assert!(
@@ -1895,6 +2285,7 @@ mod tests {
                 "主动停止不应再次显示故障"
             );
             window.command(QUIT);
+            window.command(ACCEPT);
         })
         .unwrap();
     }
@@ -1908,7 +2299,7 @@ mod tests {
         };
         let declined = Arc::new(AtomicBool::new(false));
         let checked = declined.clone();
-        run_initialized(Vec::new(), true, |window| unsafe {
+        run_isolated(true, |window| unsafe {
             let (stop, _) = tokio::sync::watch::channel(false);
             window.stop = Some(stop);
             let (reply, response) = mpsc::sync_channel(1);
@@ -1956,8 +2347,15 @@ mod tests {
             (*(data as *mut Vec<u32>)).push((*item).iType);
             1
         }
-        run_initialized(Vec::new(), true, |window| unsafe {
+        run_isolated(true, |window| unsafe {
+            // 新首页在准备完成前完全隐藏连接控件。注入假连接后，才有真实按钮尺寸供整帧检查。
+            window.addresses =
+                vec!["http://192.168.1.100:3210/#token=synthetic-hover-fixture".into()];
+            connection::ready(window);
             let button = window.copy;
+            let mut bounds: RECT = std::mem::zeroed();
+            GetClientRect(button, &mut bounds);
+            assert!(bounds.right > 0 && bounds.bottom > 0);
             EnableWindow(button, 1);
             SendMessageW(button, WM_MOUSEMOVE, 0, 0);
             SendMessageW(button, WM_TIMER, 9, 0);
@@ -2012,6 +2410,7 @@ mod tests {
             DeleteEnhMetaFile(selector_frame);
             ReleaseDC(button, reference);
             window.command(QUIT);
+            window.command(ACCEPT);
         })
         .unwrap();
         let text_writes = records
@@ -2050,7 +2449,7 @@ mod tests {
     fn hover_animation_stays_settled_when_timer_messages_arrive_late() {
         let mut settled = Vec::new();
         let mut positions = Vec::new();
-        run_initialized(Vec::new(), true, |window| unsafe {
+        run_isolated(true, |window| unsafe {
             let button = GetDlgItem(window.hwnd, SETTINGS as i32);
             // 只修改测试控件的动效偏好，不改变用户 Windows 的减少动画设置。
             SetPropW(button, wide("remote-motion").as_ptr(), 1usize as HANDLE);
@@ -2076,6 +2475,7 @@ mod tests {
                 positions.push((rect.left, rect.top, rect.right, rect.bottom));
             }
             window.command(QUIT);
+            window.command(ACCEPT);
         })
         .unwrap();
         assert_eq!(
@@ -2093,17 +2493,11 @@ mod tests {
     #[ignore = "需要 Windows 交互桌面；仅使用隔离配置与假服务停止信号"]
     fn saving_configuration_waits_for_persistence_before_stopping_the_service() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("codex-remote.json");
-        std::fs::write(
-            &path,
-            r#"{"host":"127.0.0.1","port":3210,"password":"fixture-password-2026"}"#,
-        )
-        .unwrap();
+        seed_settings(root.path(), "127.0.0.1");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target_port = listener.local_addr().unwrap().port();
         drop(listener);
-        run_initialized(Vec::new(), true, |window| unsafe {
-            window.form.directory = root.path().to_owned();
+        run_initialized(root.path().to_owned(), true, |window| unsafe {
             let (stop, receiver) = tokio::sync::watch::channel(false);
             window.stop = Some(stop);
             window.form.current_endpoint = Some(("127.0.0.1".into(), 3210));
@@ -2113,6 +2507,9 @@ mod tests {
                 wide(target_port.to_string()).as_ptr(),
             );
             form::command(window, form::SAVE);
+            assert!(window.visual.page == visual::Page::Confirm(form::SAVE));
+            assert!(!*receiver.borrow(), "确认前不得停止服务");
+            window.command(ACCEPT);
             assert!(window.form.phase == form::Phase::Saving);
             assert!(!*receiver.borrow(), "保存完成前必须保留旧服务");
             // 连续点击和托盘启停均不能插入第二个操作，避免停止后又启动出重复线程。
@@ -2126,9 +2523,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 window.poll();
             }
-            let saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(saved["port"], target_port);
+            let saved = read_settings(root.path()).values;
+            assert_eq!(saved.port, target_port);
+            assert_eq!(saved.host, "127.0.0.1");
+            assert_eq!(saved.password.as_deref(), Some("fixture-password-2026"));
             assert!(*receiver.borrow(), "保存成功后应请求旧服务停止");
             assert!(window.form.phase == form::Phase::Restarting && window.form.restart_requested);
             assert_eq!(IsWindowEnabled(window.start), 0);

@@ -1,6 +1,7 @@
 """将项目现有 Lucide 图标导出为原生窗口使用的矢量路径，不生成低分辨率位图。
 
-开发时先安装 web 依赖，并执行：
+仅在维护桌面图标时，把独立的图标包和路径工具安装到临时目录：
+  npm install --prefix .tmp/icon-tools --no-save --ignore-scripts lucide-react@1.84.0
   python -m pip install --target .tmp/icon-tools fonttools==4.61.1
   python scripts/export-host-icons.py
 
@@ -19,13 +20,15 @@ from fontTools.pens.basePen import BasePen
 from fontTools.svgLib.path import parse_path
 
 ICONS = {
-    "Connection": "link-2", "Settings": "settings", "Start": "play",
+    "Settings": "settings", "Start": "play",
     "Stop": "square", "Copy": "copy", "Check": "check",
     "Tray": "panel-bottom-close", "Config": "sliders-horizontal", "Quit": "log-out",
     "Back": "arrow-left", "Eye": "eye", "EyeOff": "eye-off",
     "Restart": "refresh-cw", "Reload": "rotate-ccw", "Power": "power",
-    "Globe": "globe", "ExternalLink": "external-link", "Network": "network",
-    "Loading": "loader-circle",
+    "Globe": "globe", "Network": "network",
+    "Loading": "loader-circle", "Monitor": "monitor", "Sun": "sun", "Moon": "moon",
+    "Wifi": "wifi", "Lock": "lock-keyhole", "Info": "info", "Expand": "maximize-2",
+    "Alert": "circle-exclamation-point", "Radio": "radio", "Unplug": "unplug",
 }
 
 
@@ -81,7 +84,7 @@ def number(value):
 
 
 def main():
-    package = ROOT / "web" / "node_modules" / "lucide-react"
+    package = ROOT / ".tmp" / "icon-tools" / "node_modules" / "lucide-react"
     # 直接导入 npm 包导出的元数据，避免用正则解释 JavaScript，升级时缺少图标会明确失败。
     javascript = """
       const {pathToFileURL}=await import('node:url');const {resolve}=await import('node:path');

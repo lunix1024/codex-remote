@@ -1,5 +1,5 @@
 #!/bin/bash
-# 复用 public/ 中的网页和 Rust 主程序。发布包不包含开发目录、配置或口令。
+# 将原生主机和 Rust 服务一起打包。发布包不包含开发目录、配置或口令。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,9 +25,9 @@ lipo "$executable" -verify_arch x86_64
 
 # macOS 图标沿用桌面与安卓共用的品牌图。
 for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" assets/brand/icon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+    sips -z "$size" "$size" APP/design/logo/2026-12-14/icon-b.png --out "$icons/icon_${size}x${size}.png" >/dev/null
     double=$((size * 2))
-    sips -z "$double" "$double" assets/brand/icon.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+    sips -z "$double" "$double" APP/design/logo/2026-12-14/icon-b.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil --convert icns "$icons" --output "$contents/Resources/AppIcon.icns"
 cat > "$contents/Info.plist" <<PLIST

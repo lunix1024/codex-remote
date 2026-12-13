@@ -28,20 +28,208 @@ static NSAlert *dialog(NSString *title, NSString *message, NSString *first, NSSt
     return alert;
 }
 
-static NSTextField *label(NSView *parent, NSRect frame, NSString *text) {
+// 涉及服务重启、停止或退出时，回车和 Esc 默认保留当前工作，避免误操作。
+static BOOL approve(NSString *title, NSString *message, NSString *action) {
+    NSAlert *alert = dialog(title, message, @"取消", action);
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.buttons.lastObject.hasDestructiveAction = YES;
+    alert.buttons.lastObject.keyEquivalent = @"";
+    alert.buttons.firstObject.keyEquivalent = @"\r";
+    return [alert runModal] == NSAlertSecondButtonReturn;
+}
+
+// 以下图片常量与 Rust cr_artwork 的只读资源表对应，所有窗口共用一份解码结果。
+typedef NS_ENUM(uint8_t, CRArtwork) { CRLogo, CRDay, CRNight, CRDayIdle, CRNightIdle };
+extern const uint8_t *cr_artwork(uint8_t index, size_t *length);
+static NSImage *artwork(CRArtwork index) {
+    static NSImage *images[5];
+    if (!images[index]) {
+        size_t length = 0;
+        const uint8_t *bytes = cr_artwork(index, &length);
+        images[index] = [[NSImage alloc] initWithData:[NSData dataWithBytes:bytes length:length]];
+    }
+    return images[index];
+}
+
+static BOOL dark(NSAppearance *appearance) {
+    return [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+}
+
+static NSColor *rgb(unsigned value) {
+    return [NSColor colorWithSRGBRed:(value >> 16) / 255.0
+        green:((value >> 8) & 255) / 255.0 blue:(value & 255) / 255.0 alpha:1];
+}
+
+// 与 App 共用紫色强调色、近白纸面和深蓝灰背景。由系统按当前有效外观解析颜色，
+// 不依赖启动时的主题判断，偏好为“跟随系统”时也能即时刷新。
+static NSColor *pair(unsigned light, unsigned night) {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+        return rgb(dark(appearance) ? night : light);
+    }];
+}
+static NSColor *ink(void) { return pair(0x1a1a28, 0xf5f4fe); }
+static NSColor *muted(void) { return pair(0x686a80, 0xb1b2c5); }
+static NSColor *accent(void) { return pair(0x6047e7, 0xb3a3ff); }
+static NSColor *paper(void) { return pair(0xffffff, 0x1a1a23); }
+static NSColor *line(void) { return pair(0xe8e8f1, 0x323342); }
+static NSColor *danger(void) { return pair(0xb82d49, 0xff9ea9); }
+
+static NSTextField *label(NSView *parent, NSRect frame, NSString *text,
+                          CGFloat size, NSFontWeight weight, NSColor *color) {
     NSTextField *field = [NSTextField wrappingLabelWithString:text];
     field.frame = frame;
+    field.font = [NSFont systemFontOfSize:size weight:weight];
+    field.textColor = color;
     [parent addSubview:field];
     return field;
 }
 
-// 按显示器的实际缩放比例绘制，保留双环原色，不让菜单栏按单色模板着色。
-static NSImage *brandIcon(NSImage *source, CGFloat size) {
+static NSImage *symbol(NSString *name, NSColor *color) {
+    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    return [image imageWithSymbolConfiguration:
+        [NSImageSymbolConfiguration configurationWithHierarchicalColor:color]];
+}
+
+// 顶部使用原生红黄绿按钮。窗口内容采用左上角原点，侧边插画等比缩放并固定地平线，
+// 全屏和窄窗口都不裁掉接收天线。静止图不带信号波纹，用于配置页或服务已停止时。
+@interface CRSurface : NSView
+@property BOOL landscape, sidebar, transmitting;
+@property (strong) NSColor *fill;
+@property CGFloat radius;
+@end
+
+@implementation CRSurface
+- (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSRect b = self.bounds;
+    if (_fill) {
+        [_fill setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:b xRadius:_radius yRadius:_radius] fill];
+    }
+    if (!_landscape) return;
+    BOOL night = dark(self.effectiveAppearance);
+    NSColor *sky = _sidebar ? pair(0xeeefff, 0x282842) : pair(0xe3e8ff, 0x191934);
+    [sky setFill];
+    NSRectFill(b);
+    NSImage *scene = artwork(_transmitting ? (night ? CRNight : CRDay) :
+                                            (night ? CRNightIdle : CRDayIdle));
+    CGFloat height = NSWidth(b) * 1.5;
+    NSRect area = NSMakeRect(0, NSHeight(b) - height, NSWidth(b), height);
+    [scene drawInRect:area fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+             fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationNone)}];
+    if (_sidebar || NSMinY(area) > 1) {
+        NSGradient *fade = [[NSGradient alloc] initWithStartingColor:sky
+            endingColor:[sky colorWithAlphaComponent:0]];
+        [fade drawFromPoint:area.origin toPoint:NSMakePoint(0, NSMinY(area) + height * 0.37) options:0];
+    }
+}
+@end
+
+static CRSurface *surface(NSView *parent, NSRect frame, NSColor *fill, CGFloat radius) {
+    CRSurface *view = [[CRSurface alloc] initWithFrame:frame];
+    view.fill = fill;
+    view.radius = radius;
+    [parent addSubview:view];
+    return view;
+}
+
+// 不自行处理鼠标与键盘事件，保留 NSButton 的焦点、辅助功能、按下和禁用语义。
+// 为二维码单独留完整白色静区，四角线只画在外缘；所有二维码显示都关闭插值。
+typedef NS_ENUM(NSInteger, CRStyle) {
+    CRText, CRGlass, CRPrimary, CRSecondary, CRSelected, CRLink, CRDanger, CRAddress, CRCode
+};
+@interface CRButton : NSButton
+@property CRStyle style;
+@property (copy) NSString *glyph;
+@end
+@implementation CRButton
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSRect b = self.bounds;
+    CGFloat w = NSWidth(b), h = NSHeight(b);
+    BOOL night = dark(self.effectiveAppearance);
+    NSColor *fg = ink(), *bg = nil, *border = nil;
+    switch (_style) {
+        case CRPrimary:
+            bg = pair(0x6651ef, 0x715af3);
+            fg = NSColor.whiteColor;
+            break;
+        case CRSecondary: case CRAddress:
+            bg = paper();
+            border = pair(0xdcddea, 0x434356);
+            break;
+        case CRGlass:
+            bg = [NSColor.whiteColor colorWithAlphaComponent:night ? 0.11 : 0.70];
+            fg = pair(0x383754, 0xe5e6ff);
+            break;
+        case CRSelected: bg = pair(0xf0edff, 0x342e55); fg = accent(); break;
+        case CRLink: fg = accent(); break;
+        case CRDanger: fg = danger(); break;
+        case CRText: fg = muted(); break;
+        case CRCode: bg = NSColor.whiteColor; border = rgb(0xe5e5f0); break;
+    }
+    CGFloat radius = _style == CRCode ? 16 : 11;
+    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
+                                                         xRadius:radius yRadius:radius];
+    if (bg) {
+        [(self.enabled ? bg : [bg colorWithAlphaComponent:0.5]) setFill];
+        [shape fill];
+    }
+    if (border) { [border setStroke]; [shape stroke]; }
+    if (_style == CRCode) {
+        [self.image drawInRect:NSInsetRect(b, 4, 4) fromRect:NSZeroRect
+            operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES
+            hints:@{NSImageHintInterpolation:@(NSImageInterpolationNone)}];
+        [NSGraphicsContext saveGraphicsState];
+        NSBezierPath *clip = [NSBezierPath bezierPath];
+        for (int i = 0; i < 4; i++) {
+            CGFloat x = i & 1 ? w - 25 : 0;
+            CGFloat y = i & 2 ? h - 25 : 0;
+            [clip appendBezierPathWithRect:NSMakeRect(x, y, 25, 25)];
+        }
+        [clip addClip];
+        [rgb(0x7963f5) setStroke];
+        shape.lineWidth = 4;
+        [shape stroke];
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
+    if (self.highlighted) {
+        [[accent() colorWithAlphaComponent:0.16] setFill];
+        [shape fill];
+    }
+    if (!self.enabled) fg = [fg colorWithAlphaComponent:0.54];
+    NSFont *font = self.font;
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:fg,
+                            NSParagraphStyleAttributeName:style};
+    NSSize text = [self.title sizeWithAttributes:attrs];
+    CGFloat gap = _glyph ? (self.title.length ? 24 : 16) : 0;
+    CGFloat x = _style == CRAddress ? 16 : MAX(6, floor((w - text.width - gap) / 2));
+    if (_glyph) [symbol(_glyph, fg) drawInRect:NSMakeRect(x, floor((h - 16) / 2), 16, 16)];
+    if (_style == CRAddress)
+        [symbol(@"chevron.down", muted()) drawInRect:NSMakeRect(w - 30, (h - 12) / 2, 12, 12)];
+    x += gap;
+    [self.title drawInRect:NSMakeRect(x, floor((h - text.height) / 2),
+        MAX(0, w - x - (_style == CRAddress ? 38 : 2)), ceil(text.height) + 1) withAttributes:attrs];
+}
+@end
+
+static NSImage *brandIcon(CGFloat size) {
     NSImage *icon = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
         drawingHandler:^BOOL(NSRect rect) {
             CGFloat radius = size * 0.22;
             [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] addClip];
-            [source drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+            [artwork(CRLogo) drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
                       fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
             return YES;
         }];
@@ -50,18 +238,34 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     return icon;
 }
 
-@interface RemoteController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
+static void addBrand(NSView *parent, CGFloat x, CGFloat y) {
+    NSImageView *icon = [NSImageView imageViewWithImage:brandIcon(28)];
+    icon.frame = NSMakeRect(x, y, 28, 28);
+    [parent addSubview:icon];
+    label(parent, NSMakeRect(x + 37, y + 2, 159, 26), @"Codex Remote", 17, NSFontWeightSemibold, ink());
+}
+
+typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguration };
+
+@interface RemoteController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate> {
     NSWindow *_window;
     NSStatusItem *_item;
-    NSMenuItem *_menuStatus;
-    NSTextField *_status, *_detail, *_hint;
-    NSButton *_service, *_qr, *_copyLink, *_custom, *_login, *_settings;
-    NSPopUpButton *_addresses;
-    NSString *_link, *_customAddress;
-    BOOL _active, _quitting;
+    NSMenuItem *_menuStatus, *_menuToggle;
+    CRSurface *_poster, *_sidebar, *_join, *_empty, *_prefs, *_form, *_dot;
+    CRButton *_service, *_settings, *_qr, *_zoom, *_copyLink, *_addresses, *_update;
+    CRButton *_action, *_details, *_preferencesNav, *_configNav, *_save, *_reveal;
+    NSSwitch *_login;
+    NSSegmentedControl *_theme;
+    NSProgressIndicator *_spinner;
+    NSTextField *_status, *_hint, *_heading, *_instruction, *_emptyTitle, *_detail, *_loginInfo;
+    NSTextField *_host, *_port, *_password, *_visiblePassword, *_effect, *_formError;
+    NSDictionary *_state, *_configuration;
+    NSString *_link;
+    CRPage _page;
+    BOOL _quitting;
 }
 @property BOOL tray;
-@property(strong) NSImage *brand;
+@property (copy) NSString *version;
 @end
 
 @implementation RemoteController
@@ -70,10 +274,10 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     NSMenu *main = [NSMenu new];
     NSMenu *app = [[NSMenu alloc] initWithTitle:@"Codex Remote"];
     [main addItemWithTitle:app.title action:NULL keyEquivalent:@""].submenu = app;
-    [app addItemWithTitle:@"连接设置…" action:@selector(settings:) keyEquivalent:@","].target = self;
+    [app addItemWithTitle:@"偏好设置…" action:@selector(settings:) keyEquivalent:@","].target = self;
     [app addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
     [app addItem:NSMenuItem.separatorItem];
-    [app addItemWithTitle:@"退出 Codex Remote" action:@selector(terminate:) keyEquivalent:@"q"];
+    [app addItemWithTitle:@"退出 Codex Remote" action:@selector(exit:) keyEquivalent:@"q"].target = self;
     // 自建菜单时必须保留文本框的标准编辑快捷键。
     NSMenu *edit = [[NSMenu alloc] initWithTitle:@"编辑"];
     [main addItemWithTitle:edit.title action:NULL keyEquivalent:@""].submenu = edit;
@@ -87,81 +291,237 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     NSApp.mainMenu = main;
 
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    _item.button.image = brandIcon(_brand, 18);
+    _item.button.image = brandIcon(18);
     NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
     _menuStatus = [menu addItemWithTitle:@"Codex Remote" action:NULL keyEquivalent:@""];
+    _menuStatus.enabled = NO;
     [menu addItemWithTitle:@"显示连接窗口" action:@selector(show:) keyEquivalent:@""].target = self;
+    _menuToggle = [menu addItemWithTitle:@"启动服务" action:@selector(toggle:) keyEquivalent:@""];
+    _menuToggle.target = self;
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"退出 Codex Remote" action:@selector(terminate:) keyEquivalent:@"q"];
+    [menu addItemWithTitle:@"退出 Codex Remote" action:@selector(exit:) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
 }
 
-- (NSButton *)button:(NSString *)title action:(SEL)action frame:(NSRect)frame {
-    NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
-    button.frame = frame;
-    [_window.contentView addSubview:button];
+- (CRButton *)add:(NSView *)parent title:(NSString *)title icon:(NSString *)icon
+            style:(CRStyle)style action:(SEL)action frame:(NSRect)frame {
+    CRButton *button = [[CRButton alloc] initWithFrame:frame];
+    button.bordered = NO;
+    button.title = title;
+    button.glyph = icon;
+    button.style = style;
+    button.target = self;
+    button.action = action;
+    button.font = [NSFont systemFontOfSize:style == CRPrimary || style == CRAddress ? 15 : 14
+                                 weight:NSFontWeightMedium];
+    [parent addSubview:button];
     return button;
 }
 
+- (void)buildConnection:(NSView *)root {
+    _poster = surface(root, NSZeroRect, nil, 0);
+    _poster.landscape = YES;
+    addBrand(_poster, 96, 24);
+    _dot = surface(_poster, NSMakeRect(40, 109, 13, 13), accent(), 7);
+    _status = label(_poster, NSMakeRect(65, 93, 280, 50), @"正在准备连接", 32, NSFontWeightBold, ink());
+    NSImageView *machine = [NSImageView imageViewWithImage:symbol(@"laptopcomputer", muted())];
+    machine.frame = NSMakeRect(38, 155, 18, 18);
+    [_poster addSubview:machine];
+    NSTextField *hostName = label(_poster, NSMakeRect(64, 153, 260, 24),
+        NSProcessInfo.processInfo.hostName, 15, NSFontWeightMedium, pair(0x52546d, 0xe5e6ff));
+    hostName.lineBreakMode = NSLineBreakByTruncatingTail;
+    hostName.maximumNumberOfLines = 1;
+    hostName.toolTip = hostName.stringValue;
+    [self add:_poster title:@"收起到菜单栏" icon:@"menubar.arrow.up.rectangle" style:CRGlass
+         action:@selector(hide:) frame:NSMakeRect(36, 199, 142, 37)];
+    _service = [self add:_poster title:@"停止服务" icon:@"stop" style:CRGlass
+        action:@selector(service:) frame:NSMakeRect(188, 199, 116, 37)];
+    _settings = [self add:root title:@"设置" icon:@"gearshape" style:CRText
+        action:@selector(settings:) frame:NSZeroRect];
+    _settings.accessibilityLabel = @"偏好设置";
+
+    _join = surface(root, NSZeroRect, nil, 0);
+    _update = [self add:_join title:@"连接组件可更新，当前连接仍可用" icon:@"arrow.triangle.2.circlepath"
+        style:CRSelected action:@selector(repair:) frame:NSMakeRect(8, 34, 344, 33)];
+    _heading = label(_join, NSZeroRect, @"连接手机", 26, NSFontWeightBold, ink());
+    _heading.alignment = NSTextAlignmentCenter;
+    _instruction = label(_join, NSZeroRect, @"打开手机 App，点击「扫码连接」",
+        14, NSFontWeightRegular, muted());
+    _instruction.alignment = NSTextAlignmentCenter;
+    _qr = [self add:_join title:@"" icon:nil style:CRCode action:@selector(enlarge:) frame:NSZeroRect];
+    _qr.imagePosition = NSImageOnly;
+    _qr.accessibilityLabel = @"放大连接二维码";
+    _zoom = [self add:_join title:@"" icon:@"arrow.up.right.and.arrow.down.left" style:CRText
+        action:@selector(enlarge:) frame:NSMakeRect(298, 322, 32, 32)];
+    _zoom.accessibilityLabel = @"放大连接二维码";
+    _addresses = [self add:_join title:@"" icon:@"wifi" style:CRAddress
+        action:@selector(pickAddress:) frame:NSMakeRect(8, 382, 344, 46)];
+    _copyLink = [self add:_join title:@"复制连接链接" icon:@"doc.on.doc" style:CRPrimary
+        action:@selector(copyLink:) frame:NSMakeRect(8, 441, 344, 46)];
+    _hint = label(_join, NSMakeRect(0, 507, 360, 34), @"", 13, NSFontWeightRegular, muted());
+    _hint.alignment = NSTextAlignmentCenter;
+
+    _empty = surface(root, NSZeroRect, nil, 0);
+    _spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(164, 70, 32, 32)];
+    _spinner.style = NSProgressIndicatorStyleSpinning;
+    _spinner.displayedWhenStopped = NO;
+    [_empty addSubview:_spinner];
+    _emptyTitle = label(_empty, NSMakeRect(0, 127, 360, 40), @"", 26, NSFontWeightBold, ink());
+    _detail = label(_empty, NSMakeRect(7, 185, 346, 77), @"", 15, NSFontWeightRegular, muted());
+    _emptyTitle.alignment = _detail.alignment = NSTextAlignmentCenter;
+    _action = [self add:_empty title:@"" icon:nil style:CRPrimary action:@selector(primary:)
+        frame:NSMakeRect(83, 266, 194, 46)];
+    _details = [self add:_empty title:@"查看问题详情" icon:@"info.circle" style:CRLink
+        action:@selector(details:) frame:NSMakeRect(80, 325, 200, 36)];
+}
+
+- (void)buildPreferences:(NSView *)root {
+    _sidebar = surface(root, NSZeroRect, nil, 0);
+    _sidebar.landscape = _sidebar.sidebar = YES;
+    addBrand(_sidebar, 24, 55);
+    [self add:_sidebar title:@"返回连接" icon:@"arrow.left" style:CRText
+         action:@selector(back:) frame:NSMakeRect(16, 105, 106, 38)];
+    _preferencesNav = [self add:_sidebar title:@"偏好设置" icon:@"slider.horizontal.3" style:CRText
+        action:@selector(settings:) frame:NSMakeRect(19, 168, 208, 46)];
+    _configNav = [self add:_sidebar title:@"连接配置" icon:@"network" style:CRText
+        action:@selector(config:) frame:NSMakeRect(19, 220, 208, 46)];
+    _prefs = surface(root, NSZeroRect, nil, 0);
+    label(_prefs, NSMakeRect(0, 30, 588, 40), @"偏好设置", 26, NSFontWeightBold, ink());
+    label(_prefs, NSMakeRect(0, 84, 260, 22), @"通用", 14, NSFontWeightMedium, muted());
+    label(_prefs, NSMakeRect(0, 360, 260, 22), @"关于", 14, NSFontWeightMedium, muted());
+    NSArray *names = @[@"外观", @"登录时打开", @"关闭窗口时", @"Codex Remote"];
+    NSArray *icons = @[@"sun.max", @"power", @"menubar.rectangle", @"info.circle"];
+    NSArray *descriptions = @[@"", @"登录系统后自动启动并收起到菜单栏", @"收起到菜单栏，保持手机连接",
+        [NSString stringWithFormat:@"版本 %@ · macOS", self.version]];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        CGFloat y = i == 3 ? 398 : 118 + i * 81;
+        CRSurface *tile = surface(_prefs, NSMakeRect(0, y + 4, 38, 38), pair(0xf0edff, 0x342e55), 10);
+        NSImageView *icon = [NSImageView imageViewWithImage:symbol(icons[i], accent())];
+        icon.frame = NSMakeRect(9, 9, 20, 20);
+        [tile addSubview:icon];
+        label(_prefs, NSMakeRect(52, i ? y : y + 12, 276, 23), names[i], 15, NSFontWeightSemibold, ink());
+        NSTextField *detail = label(_prefs, NSMakeRect(52, y + 26, 448, 24), descriptions[i],
+                                      13, NSFontWeightRegular, muted());
+        if (i == 1) _loginInfo = detail;
+        surface(_prefs, NSMakeRect(0, y + 60, 588, 1), line(), 0);
+    }
+    _theme = [NSSegmentedControl segmentedControlWithLabels:@[@"跟随系统", @"浅色", @"深色"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(themeChanged:)];
+    _theme.frame = NSMakeRect(372, 122, 216, 34);
+    _theme.accessibilityLabel = @"外观";
+    _theme.selectedSegment = [NSUserDefaults.standardUserDefaults integerForKey:@"HostAppearance"];
+    [self themeChanged:nil];
+    [_prefs addSubview:_theme];
+    _login = [[NSSwitch alloc] initWithFrame:NSMakeRect(540, 204, 46, 30)];
+    _login.target = self;
+    _login.action = @selector(login:);
+    _login.accessibilityLabel = @"登录时打开";
+    [_prefs addSubview:_login];
+    [self refreshLogin];
+    label(_prefs, NSMakeRect(0, 525, 394, 22), @"退出后，电脑上的任务会继续运行。",
+          13, NSFontWeightRegular, muted());
+    [self add:_prefs title:@"退出程序" icon:@"power" style:CRDanger action:@selector(exit:)
+         frame:NSMakeRect(466, 516, 122, 38)];
+}
+
+// 所有输入都只写入当前草稿。隐藏口令时只保留安全控件，不在普通文本框留下副本。
+- (NSTextField *)input:(NSString *)title frame:(NSRect)frame secure:(BOOL)secure {
+    NSTextField *field = secure ? [NSSecureTextField new] : [NSTextField new];
+    field.frame = frame;
+    field.font = [NSFont systemFontOfSize:16];
+    field.bezelStyle = NSTextFieldRoundedBezel;
+    field.controlSize = NSControlSizeLarge;
+    field.accessibilityLabel = title;
+    field.delegate = self;
+    [_form addSubview:field];
+    return field;
+}
+
+- (void)buildForm:(NSView *)root {
+    _form = surface(root, NSZeroRect, nil, 0);
+    label(_form, NSMakeRect(0, 30, 588, 40), @"连接配置", 26, NSFontWeightBold, ink());
+    label(_form, NSMakeRect(0, 76, 588, 24), @"更改这台电脑监听的地址、端口和访问口令。",
+        14, NSFontWeightRegular, muted());
+    label(_form, NSMakeRect(0, 124, 340, 24), @"监听地址", 14, NSFontWeightSemibold, ink());
+    label(_form, NSMakeRect(450, 124, 138, 24), @"端口", 14, NSFontWeightSemibold, ink());
+    _host = [self input:@"监听地址" frame:NSMakeRect(0, 149, 434, 39) secure:NO];
+    _port = [self input:@"端口" frame:NSMakeRect(450, 149, 138, 39) secure:NO];
+    label(_form, NSMakeRect(0, 199, 588, 24), @"0.0.0.0 监听所有 IPv4 网卡，127.0.0.1 仅限本机。",
+        13, NSFontWeightRegular, muted());
+    label(_form, NSMakeRect(0, 247, 588, 24), @"固定访问口令（可选）", 14, NSFontWeightSemibold, ink());
+    NSRect secret = NSMakeRect(0, 273, 535, 39);
+    _password = [self input:@"固定访问口令" frame:secret secure:YES];
+    _visiblePassword = [self input:@"固定访问口令" frame:secret secure:NO];
+    _visiblePassword.hidden = YES;
+    _reveal = [self add:_form title:@"" icon:@"eye" style:CRText action:@selector(reveal:)
+        frame:NSMakeRect(543, 273, 45, 39)];
+    _reveal.accessibilityLabel = @"显示口令";
+    label(_form, NSMakeRect(0, 323, 588, 25), @"固定口令需 12–512 个字符。留空时，每次启动服务会生成新口令。",
+        13, NSFontWeightRegular, muted());
+    _formError = label(_form, NSMakeRect(0, 351, 588, 46), @"", 13, NSFontWeightMedium, danger());
+    CRSurface *box = surface(_form, NSMakeRect(0, 399, 588, 65), pair(0xf6f6fb, 0x242530), 12);
+    _effect = label(box, NSMakeRect(17, 13, 554, 47), @"", 14, NSFontWeightRegular, muted());
+    surface(_form, NSMakeRect(0, 490, 588, 1), line(), 0);
+    [self add:_form title:@"重新加载" icon:@"arrow.counterclockwise" style:CRText action:@selector(reload:)
+         frame:NSMakeRect(0, 510, 126, 42)];
+    [self add:_form title:@"取消" icon:nil style:CRSecondary action:@selector(back:)
+         frame:NSMakeRect(331, 510, 76, 42)];
+    _save = [self add:_form title:@"保存并重启服务" icon:@"arrow.triangle.2.circlepath"
+        style:CRPrimary action:@selector(save:) frame:NSMakeRect(420, 510, 168, 42)];
+}
+
 - (void)buildWindow {
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 448, 508)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
-        backing:NSBackingStoreBuffered defer:NO];
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+        NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 940, 624)
+        styleMask:style backing:NSBackingStoreBuffered defer:NO];
     _window.title = @"Codex Remote";
+    _window.titleVisibility = NSWindowTitleHidden;
+    _window.titlebarAppearsTransparent = YES;
+    _window.movableByWindowBackground = YES;
+    _window.contentMinSize = NSMakeSize(880, 580);
     _window.releasedWhenClosed = NO;
+    CRSurface *root = [[CRSurface alloc] initWithFrame:_window.contentView.bounds];
+    root.fill = paper();
+    _window.contentView = root;
+    [self buildConnection:root];
+    [self buildPreferences:root];
+    [self buildForm:root];
     _window.delegate = self;
     [_window center];
-    NSView *view = _window.contentView;
-    NSImageView *icon = [NSImageView imageViewWithImage:brandIcon(_brand, 40)];
-    icon.frame = NSMakeRect(22, 448, 40, 40);
-    [view addSubview:icon];
-    _status = label(view, NSMakeRect(72, 451, 230, 28), @"正在启动…");
-    _status.font = [NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
-    _service = [self button:@"停止服务" action:@selector(toggle:) frame:NSMakeRect(316, 451, 114, 32)];
-    _service.enabled = NO;
+    [self windowDidResize:nil];
+}
 
-    _qr = [self button:@"" action:@selector(enlarge:) frame:NSMakeRect(104, 190, 240, 240)];
-    _qr.bordered = NO;
-    _qr.imagePosition = NSImageOnly;
-    _qr.imageScaling = NSImageScaleProportionallyUpOrDown;
-    _qr.accessibilityLabel = @"放大连接二维码";
-    _qr.hidden = YES;
-    _detail = label(view, NSMakeRect(42, 203, 364, 126), @"正在连接桌面…");
-    _detail.alignment = NSTextAlignmentCenter;
-    _hint = label(view, NSMakeRect(20, 155, 408, 20), @"");
-    _hint.alignment = NSTextAlignmentCenter;
-    _hint.textColor = NSColor.secondaryLabelColor;
-    _addresses = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(20, 113, 293, 30) pullsDown:NO];
-    _addresses.target = self;
-    _addresses.action = @selector(selectAddress:);
-    _addresses.autoenablesItems = NO;
-    _addresses.accessibilityLabel = @"手机访问地址";
-    [view addSubview:_addresses];
-    _custom = [self button:@"自定义地址…" action:@selector(custom:) frame:NSMakeRect(316, 112, 114, 32)];
-    _copyLink = [self button:@"复制连接链接" action:@selector(copyLink:) frame:NSMakeRect(18, 73, 412, 32)];
-    _copyLink.bezelColor = NSColor.controlAccentColor;
-    _addresses.enabled = _custom.enabled = _copyLink.enabled = NO;
+- (void)windowDidResize:(NSNotification *)notification {
+    NSRect b = _window.contentView.bounds;
+    CGFloat w = NSWidth(b), h = NSHeight(b);
+    CGFloat width = floor(MIN(w * 0.47, h * 2 / 3));
+    CGFloat center = floor((w + width) / 2);
+    _poster.frame = NSMakeRect(0, 0, width, h);
+    _join.frame = NSMakeRect(center - 180, floor((h - 550) / 2) + 10, 360, 550);
+    _empty.frame = NSMakeRect(center - 180, floor((h - 420) / 2), 360, 420);
+    _settings.frame = NSMakeRect(w - 104, 22, 88, 34);
+    _sidebar.frame = NSMakeRect(0, 0, 246, h);
+    _prefs.frame = _form.frame = NSMakeRect(floor((w + 246 - 588) / 2), floor((h - 560) / 2), 588, 560);
+}
 
-    NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(24, 56, 400, 1)];
-    line.boxType = NSBoxSeparator;
-    [view addSubview:line];
-    if ([NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"]) {
-        _login = [NSButton checkboxWithTitle:@"登录时打开" target:self action:@selector(login:)];
-        _login.frame = NSMakeRect(22, 15, 180, 26);
-        [view addSubview:_login];
-        [self refreshLogin];
-    }
-    _settings = [self button:@"连接设置…" action:@selector(settings:) frame:NSMakeRect(193, 11, 114, 32)];
-    [self button:@"收起到菜单栏" action:@selector(hide:) frame:NSMakeRect(306, 11, 124, 32)];
+- (void)themeChanged:(NSSegmentedControl *)sender {
+    NSInteger mode = _theme.selectedSegment;
+    if (sender) [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"HostAppearance"];
+    NSApp.appearance = mode == 1 ? [NSAppearance appearanceNamed:NSAppearanceNameAqua] :
+        mode == 2 ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : nil;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self buildMenus];
     [self buildWindow];
+    // Rust 已根据用户目录中的迁移结果决定是否启动服务，窗口只能消费初始状态。
+    [self poll:nil];
     NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
-    if (!_tray && [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue != keyAELaunchedAsLogInItem)
+    BOOL background = _tray || [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+    if (!background || [_state[@"initial"] boolValue] || [_state[@"phase"] isEqual:@"stopped"])
         [self show:nil];
-    [self send:@{@"action": @"start"}];
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.2 target:self
                        selector:@selector(poll:) userInfo:nil repeats:YES];
     timer.tolerance = 0.05;
@@ -170,6 +530,7 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
 - (void)show:(id)sender {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSRunningApplication.currentApplication activateWithOptions:NSApplicationActivateAllWindows];
+    if (_window.miniaturized) [_window deminiaturize:nil];
     [_window makeKeyAndOrderFront:nil];
 }
 
@@ -194,12 +555,75 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     [self poll:nil];
 }
 
+// 连接状态与正在编辑的页面彼此独立，后台停止服务时立即销毁旧链接和二维码，
+// 同时不覆盖用户尚未保存的设置。再次显示原窗口时保留原来的编辑位置。
+- (void)showPage:(CRPage)page {
+    if (page != CRConfiguration && _page == CRConfiguration) {
+        [self conceal];
+        _password.stringValue = @"";
+        _configuration = nil;
+    }
+    _page = page;
+    BOOL home = page == CRConnection;
+    BOOL available = [_state[@"phase"] isEqual:@"ready"];
+    _settings.hidden = _poster.hidden = !home;
+    _join.hidden = !home || !available;
+    _empty.hidden = !home || available;
+    _sidebar.hidden = home;
+    _prefs.hidden = page != CRPreferences;
+    _form.hidden = page != CRConfiguration;
+    _configNav.style = page == CRConfiguration ? CRSelected : CRText;
+    _preferencesNav.style = page == CRPreferences ? CRSelected : CRText;
+    _configNav.needsDisplay = _preferencesNav.needsDisplay = YES;
+    [_window recalculateKeyViewLoop];
+}
+
 - (void)toggle:(id)sender {
-    [self send:@{@"action": _active ? @"stop" : @"start"}];
+    if ([_state[@"phase"] isEqual:@"ready"]) {
+        [self show:nil];
+        if (approve(@"停止服务？", @"手机将断开连接，电脑上的任务会继续运行。", @"停止服务"))
+            [self send:@{@"action":@"stop"}];
+    } else if ([_state[@"initial"] boolValue]) {
+        [self show:nil];
+        [self config:sender];
+    } else if ([_state[@"phase"] isEqual:@"confirm"]) {
+        [self show:nil];
+        if ([self canLeave]) [self showPage:CRConnection];
+    } else {
+        [self send:@{@"action":@"start"}];
+    }
+}
+
+- (void)service:(id)sender {
+    NSString *phase = _state[@"phase"];
+    if ([phase isEqual:@"ready"]) [self toggle:sender];
+    else if ([phase isEqual:@"stopped"]) [self config:sender];
+    else [self send:@{@"action":@"retry"}];
+}
+
+- (void)primary:(id)sender {
+    if ([_state[@"phase"] isEqual:@"confirm"]) [self repair:sender];
+    else if ([_state[@"binding"] boolValue] || [_state[@"initial"] boolValue]) [self config:sender];
+    else [self send:@{@"action":@"start"}];
+}
+
+- (void)details:(id)sender {
+    [dialog(@"问题详情", _state[@"message"], @"好", nil) runModal];
+}
+
+- (void)repair:(id)sender {
+    BOOL update = sender == _update;
+    NSString *reason = update ? _state[@"update"] : _state[@"message"];
+    NSString *message = [reason stringByAppendingString:
+        @"\n\n重启会关闭并重新打开 Codex App 或包含 Codex 的 ChatGPT 窗口，可能中断正在执行的任务。请先确认任务可以停止。"];
+    if (!approve(update ? @"更新连接并重启桌面应用？" : @"修复连接并重启桌面应用？", message, @"确认重启"))
+        return;
+    // 取消不发送任何重启授权，仍然可以检查问题详情、重试或修改连接配置。
+    [self send:update ? @{@"action":@"update"} : @{@"action":@"confirm", @"allow":@YES}];
 }
 
 - (void)poll:(NSTimer *)timer {
-    NSDictionary *state = request(@{@"action": @"poll"});
+    NSDictionary *state = request(@{@"action":@"poll"});
     NSString *phase = state[@"phase"];
     if (!phase) return;
     if ([phase isEqual:@"quit"]) {
@@ -208,57 +632,77 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
         return;
     }
     if (_quitting) return;
-    NSString *message = state[@"message"] ?: @"";
-    BOOL ready = [phase isEqual:@"ready"];
-    BOOL busy = [phase isEqual:@"starting"] || [phase isEqual:@"confirm"];
-    _active = ready || busy;
-    _service.enabled = ![phase isEqual:@"stopping"];
-    _service.title = _active ? @"停止服务" : @"启动服务";
-    _settings.enabled = _service.enabled && !busy;
-    _status.stringValue = @{@"starting": @"正在连接…", @"ready": @"服务已就绪",
-        @"stopping": @"正在停止…", @"stopped": @"服务已停止", @"error": @"连接失败",
-        @"confirm": @"等待确认"}[phase] ?: @"";
-    _status.textColor = ready ? NSColor.systemGreenColor :
-        ([phase isEqual:@"error"] ? NSColor.systemRedColor : NSColor.labelColor);
+    _state = state;
+    BOOL ready = [phase isEqual:@"ready"], stopped = [phase isEqual:@"stopped"];
+    BOOL confirm = [phase isEqual:@"confirm"], failure = [phase isEqual:@"error"];
+    BOOL binding = [state[@"binding"] boolValue];
+    BOOL initialError = [state[@"initial"] boolValue];
+    BOOL busy = !ready && !stopped && !confirm && !failure;
+    _status.stringValue = @{@"starting":@"正在准备连接", @"ready":@"服务已就绪",
+        @"stopping":@"正在停止服务", @"stopped":@"服务已停止", @"repairing":@"正在修复连接",
+        @"error":binding ? @"连接需要修复" : @"需要手动处理", @"confirm":@"连接需要修复"}[phase] ?: @"";
     _menuStatus.title = [@"Codex Remote · " stringByAppendingString:_status.stringValue];
     _item.button.toolTip = _menuStatus.title;
-
+    _menuToggle.title = ready ? @"停止服务" : initialError ? @"检查连接配置" :
+        confirm ? @"查看连接问题" : @"启动服务";
+    _menuToggle.enabled = !busy;
+    _poster.transmitting = ready || busy;
+    _dot.fill = rgb(ready ? 0x13b67f : stopped ? 0x85879c : busy ? 0x846eff : 0xf4972c);
+    _dot.needsDisplay = _poster.needsDisplay = YES;
+    _service.hidden = busy || (failure && !binding);
+    _service.title = ready ? @"停止服务" : stopped ? @"连接配置" : @"重试连接";
+    _service.glyph = ready ? @"stop" : stopped ? @"slider.horizontal.3" : @"arrow.clockwise";
+    _configNav.enabled = _settings.enabled = !busy;
     _link = state[@"link"];
-    _customAddress = state[@"custom"];
-    [_addresses removeAllItems];
-    // NSPopUpButton 会合并同名项，区分重复的自定义地址以保留服务提供的索引。
-    for (NSString *address in state[@"addresses"])
-        [_addresses addItemWithTitle:[_addresses itemWithTitle:address] ?
-            [address stringByAppendingString:@"（自定义）"] : address];
-    if (ready) [_addresses selectItemAtIndex:[state[@"index"] integerValue]];
-    _addresses.enabled = _custom.enabled = ready;
     _copyLink.enabled = ready && _link.length;
     _copyLink.title = @"复制连接链接";
-    NSData *image = ready ? [[NSData alloc] initWithBase64EncodedString:state[@"qr"] options:0] : nil;
-    _qr.image = image.length ? [[NSImage alloc] initWithData:image] : nil;
-    _qr.hidden = !_qr.image;
-    _detail.hidden = !_qr.hidden;
-    _detail.stringValue = ready ? @"二维码暂不可用，请复制连接链接。" : message;
-    _hint.stringValue = _qr.hidden ? @"" : @"选择手机能访问的地址，在安卓端扫码连接。点击二维码可放大。";
-
-    if ([phase isEqual:@"confirm"]) {
-        [self show:nil];
-        BOOL optional = [state[@"optional"] boolValue];
-        NSString *warning = [message stringByAppendingString:
-            @"\n\n重启会关闭 Codex App 或包含 Codex 的 ChatGPT 窗口，可能中断正在执行的任务。请先确认任务可以停止。"];
-        NSAlert *alert = dialog(@"要重启桌面应用吗？", warning, optional ? @"继续使用原连接" : @"取消", @"确认重启");
-        alert.alertStyle = NSAlertStyleWarning;
-        alert.buttons.lastObject.hasDestructiveAction = YES;
-        // Return 保留当前桌面，重启按钮不分配快捷键。
-        alert.buttons.firstObject.keyEquivalent = @"\r";
-        alert.buttons.lastObject.keyEquivalent = @"";
-        BOOL allow = [alert runModal] == NSAlertSecondButtonReturn;
-        if (!_quitting) [self send:@{@"action": @"confirm", @"allow": @(allow)}];
+    [NSObject cancelPreviousPerformRequestsWithTarget:_copyLink];
+    _qr.image = nil;
+    if (ready) {
+        BOOL update = [state[@"update"] length] > 0;
+        _update.hidden = !update;
+        _heading.frame = NSMakeRect(0, update ? 75 : 32, 360, 39);
+        _instruction.frame = NSMakeRect(0, update ? 114 : 79, 360, 27);
+        _qr.frame = update ? NSMakeRect(80, 150, 200, 200) : NSMakeRect(69, 127, 222, 222);
+        NSData *image = [[NSData alloc] initWithBase64EncodedString:state[@"qr"] options:0];
+        _qr.image = image.length ? [[NSImage alloc] initWithData:image] : nil;
+        _qr.hidden = _zoom.hidden = !_qr.image;
+        _instruction.stringValue = _qr.image ? @"打开手机 App，点击「扫码连接」" :
+                                                @"二维码暂不可用，请复制连接链接。";
+        _addresses.title = state[@"addresses"][[state[@"index"] unsignedIntegerValue]];
+        _addresses.toolTip = _addresses.title;
+        NSString *host = [NSURL URLWithString:_addresses.title].host.lowercaseString;
+        BOOL loop = [host isEqual:@"localhost"] || [host hasPrefix:@"127."] ||
+                    [host isEqual:@"::1"] || [host isEqual:@"[::1]"];
+        _addresses.glyph = loop ? @"laptopcomputer" :
+            [_addresses.title isEqual:state[@"custom"]] ? @"globe" : @"wifi";
+        _hint.textColor = loop ? pair(0xaa5305, 0xffba76) : muted();
+        _hint.stringValue = loop ? @"该地址仅限本机，请选择手机可访问的地址" :
+                                  @"二维码和链接含访问口令，请勿分享";
+    } else {
+        _addresses.title = @"";
+        _addresses.toolTip = nil;
+        _emptyTitle.stringValue = stopped ? @"等待启动服务" : initialError ? @"请检查连接配置" :
+            binding ? @"监听地址或端口不可用" :
+            confirm ? @"暂时无法连接" : failure ? @"连接未成功" : _status.stringValue;
+        _detail.stringValue = confirm ? @"共享连接需要修复。修复前将请你确认是否重启桌面应用。" :
+            failure && !binding && !initialError ? @"请检查本机 Codex App 的安装与连接状态，查看问题详情后再重试。" :
+            state[@"message"] ?: @"";
+        _action.title = stopped ? @"启动服务" : initialError ? @"检查连接配置" : binding ? @"修改连接配置" :
+            confirm ? @"一键修复" : @"重试连接";
+        _action.glyph = stopped ? @"play" : (initialError || binding) ? @"slider.horizontal.3" :
+            confirm ? @"wrench" : @"arrow.clockwise";
+        _action.hidden = busy;
+        _details.hidden = !failure && !confirm;
     }
+    if (busy) [_spinner startAnimation:nil]; else [_spinner stopAnimation:nil];
+    if (_page == CRConfiguration) [self updateForm];
+    [self showPage:_page];
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     if (!_quitting) {
+        if (![self canLeave]) return NSTerminateCancel;
         NSString *error = request(@{@"action": @"quit"})[@"error"];
         if (error) {
             [dialog(@"暂时无法退出", error, @"好", nil) runModal];
@@ -273,14 +717,34 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     return NSTerminateLater;
 }
 
-- (void)selectAddress:(id)sender {
-    [self send:@{@"action": @"select", @"index": @(_addresses.indexOfSelectedItem)}];
+- (void)pickAddress:(id)sender {
+    // 显示和索引分离，两个入口地址相同时仍然可精确选中，菜单文本不携带口令。
+    NSMenu *menu = [NSMenu new];
+    NSArray *addresses = _state[@"addresses"];
+    BOOL custom = [_state[@"custom"] length] > 0;
+    for (NSUInteger i = 0; i < addresses.count; i++) {
+        BOOL manual = custom && i + 1 == addresses.count;
+        NSString *title = manual ? [addresses[i] stringByAppendingString:@"（自定义）"] : addresses[i];
+        NSMenuItem *option = [menu addItemWithTitle:title action:@selector(selectAddress:) keyEquivalent:@""];
+        option.target = self;
+        option.tag = i;
+        option.state = i == [_state[@"index"] unsignedIntegerValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:custom ? @"编辑自定义地址…" : @"自定义地址…"
+                    action:@selector(custom:) keyEquivalent:@""].target = self;
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 0) inView:_addresses];
+}
+
+- (void)selectAddress:(NSMenuItem *)sender {
+    [self send:@{@"action":@"select", @"index":@(sender.tag)}];
 }
 
 - (void)copyLink:(id)sender {
     if (!_link.length) return;
     NSPasteboard *clipboard = NSPasteboard.generalPasteboard;
     [clipboard clearContents];
+    [NSObject cancelPreviousPerformRequestsWithTarget:_copyLink];
     _copyLink.title = [clipboard setString:_link forType:NSPasteboardTypeString] ? @"已复制" : @"复制失败";
     [_copyLink performSelector:@selector(setTitle:) withObject:@"复制连接链接" afterDelay:1.5];
 }
@@ -300,7 +764,7 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     NSAlert *alert = dialog(@"自定义地址", @"填写手机可访问的完整地址。只保存根地址，访问口令随服务更新。",
                             @"保存", @"取消");
     NSTextField *address = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 24)];
-    address.stringValue = _customAddress ?: @"";
+    address.stringValue = _state[@"custom"] ?: @"";
     address.placeholderString = @"https://remote.example.com:8443/";
     alert.accessoryView = address;
     alert.window.initialFirstResponder = address;
@@ -311,68 +775,135 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
     }
 }
 
-- (void)webChanged:(NSButton *)sender {
-    NSButton *open = [sender.superview viewWithTag:1];
-    open.enabled = sender.state == NSControlStateValueOn;
-    if (!open.enabled) open.state = NSControlStateValueOff;
+- (BOOL)changed {
+    return _configuration && (![_host.stringValue isEqual:_configuration[@"host"]] ||
+        ![_port.stringValue isEqual:_configuration[@"port"]] ||
+        ![_password.stringValue isEqual:_configuration[@"password"]]);
+}
+
+- (BOOL)canLeave {
+    if (![self changed]) return YES;
+    [self show:nil];
+    return approve(@"放弃未保存的修改？", @"将保留上次生效的连接配置。", @"放弃修改");
 }
 
 - (void)settings:(id)sender {
-    if (!_settings.enabled || NSApp.modalWindow) return;
-    NSDictionary *config = request(@{@"action": @"settings"});
+    if (!_settings.enabled || NSApp.modalWindow || ![self canLeave]) return;
+    [self refreshLogin];
+    [self showPage:CRPreferences];
+}
+
+- (void)config:(id)sender {
+    if (_page != CRConfiguration && _configNav.enabled) [self reload:sender];
+}
+
+- (void)back:(id)sender {
+    if ([self canLeave]) [self showPage:CRConnection];
+}
+
+- (void)exit:(id)sender {
+    [self show:nil];
+    if (approve(@"退出 Codex Remote？", @"手机将断开连接，电脑上的任务会继续运行。", @"退出程序"))
+        [NSApp terminate:nil];
+}
+
+- (void)conceal {
+    if (_visiblePassword.hidden) return;
+    [_window makeFirstResponder:nil];
+    _password.stringValue = _visiblePassword.stringValue;
+    _visiblePassword.stringValue = @"";
+    _visiblePassword.hidden = YES;
+    _password.hidden = NO;
+    _reveal.glyph = @"eye";
+    _reveal.accessibilityLabel = @"显示口令";
+    _reveal.needsDisplay = YES;
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    [self conceal];
+}
+
+- (void)reveal:(id)sender {
+    if (!_visiblePassword.hidden) {
+        [self conceal];
+        [_window makeFirstResponder:_password];
+        return;
+    }
+    [_window makeFirstResponder:nil];
+    _visiblePassword.stringValue = _password.stringValue;
+    _visiblePassword.hidden = NO;
+    _password.hidden = YES;
+    _reveal.glyph = @"eye.slash";
+    _reveal.accessibilityLabel = @"隐藏口令";
+    _reveal.needsDisplay = YES;
+    [_window makeFirstResponder:_visiblePassword];
+}
+
+- (void)reload:(id)sender {
+    if (![self canLeave]) return;
+    NSDictionary *config = request(@{@"action":@"settings"});
     if (config[@"error"]) {
         [dialog(@"无法读取设置", config[@"error"], @"好", nil) runModal];
         return;
     }
-    NSAlert *alert = dialog(@"连接设置", @"口令留空时，每次启动生成新口令。只读项由启动参数或环境变量控制。",
-                           @"保存并重启服务", @"取消");
-    NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 384, 172)];
-    NSDictionary *locked = config[@"locked"];
-    NSMutableDictionary<NSString *, NSControl *> *controls = [NSMutableDictionary dictionary];
-    NSArray *keys = @[@"host", @"port", @"password", @"web", @"open"];
-    NSArray *titles = @[@"监听地址", @"端口", @"固定访问口令", @"网页访问", @"启动时打开网页"];
-    for (NSUInteger i = 0; i < keys.count; i++) {
-        NSString *key = keys[i];
-        BOOL readOnly = [locked[key] boolValue];
-        NSString *title = readOnly ? [titles[i] stringByAppendingString:@"（只读）"] : titles[i];
-        CGFloat y = 140 - i * 34;
-        NSControl *control;
-        if (i < 3) {
-            label(form, NSMakeRect(0, y, 140, 21), title);
-            NSTextField *field = i == 2 ? [NSSecureTextField new] : [NSTextField new];
-            field.frame = NSMakeRect(142, y, 240, 24);
-            field.stringValue = config[key] ?: @"";
-            field.accessibilityLabel = title;
-            control = field;
-        } else {
-            NSButton *check = [NSButton checkboxWithTitle:title target:nil action:NULL];
-            check.frame = NSMakeRect(142, y, 240, 24);
-            check.state = [config[key] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
-            control = check;
-        }
-        control.enabled = !readOnly;
-        controls[key] = control;
-        [form addSubview:control];
+    [self conceal];
+    _configuration = config;
+    _host.stringValue = config[@"host"];
+    _port.stringValue = config[@"port"];
+    _password.stringValue = config[@"password"];
+    _password.placeholderString = @"留空则每次启动自动生成";
+    _formError.stringValue = @"";
+    [self updateForm];
+    [self showPage:CRConfiguration];
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object == _visiblePassword) _password.stringValue = _visiblePassword.stringValue;
+    _formError.stringValue = @"";
+    [self updateForm];
+}
+
+- (void)updateForm {
+    // 恢复提示属于编辑状态，不能算作一次输入变更。用户可以直接确认默认值，
+    // 也可以原样离开，不会被误报有待保存的修改，重新加载前也不会写入磁盘。
+    BOOL recovery = [_configuration[@"recovery"] boolValue];
+    _save.enabled = _configNav.enabled && (recovery || [self changed]);
+    BOOL random = !_password.stringValue.length;
+    BOOL changed = ![_password.stringValue isEqual:_configuration[@"password"]];
+    _effect.textColor = recovery ? pair(0xaa5305, 0xffba76) : muted();
+    if (recovery) {
+        _effect.stringValue = @"原设置未能载入，已用默认值填充表单。请核对地址、端口和口令，确认保存后将以当前设置启动服务。";
+        return;
     }
-    if (![locked[@"open"] boolValue]) {
-        controls[@"open"].tag = 1;
-        controls[@"web"].action = @selector(webChanged:);
-        controls[@"web"].target = self;
-        [self webChanged:(NSButton *)controls[@"web"]];
+    _effect.stringValue = random ? @"重启后会生成新口令，旧链接将失效。请用手机重新扫码，电脑上的任务会继续运行。" :
+        changed ? @"口令已更改。重启后请用新口令连接，电脑上的任务会继续运行。" :
+        @"重启服务会短暂断开手机连接，电脑上的任务会继续运行。";
+}
+
+- (BOOL)submitForm:(NSString *)action {
+    NSDictionary *result = request(@{@"action":action, @"host":_host.stringValue,
+        @"port":_port.stringValue, @"password":_password.stringValue});
+    if (result[@"error"]) {
+        // 参数校验、端口预检或磁盘版本冲突都保留原服务和当前草稿，只聚焦错误字段。
+        _formError.stringValue = result[@"error"];
+        NSString *field = result[@"field"] ?: @"";
+        NSTextField *input = @{@"host":_host, @"port":_port, @"password":_password}[field];
+        if (input.enabled) [_window makeFirstResponder:input];
+        return NO;
     }
-    alert.accessoryView = form;
-    alert.window.initialFirstResponder = controls[@"host"];
-    while ([alert runModal] == NSAlertFirstButtonReturn) {
-        // Objective-C 中比较表达式的类型是 int，先转为 BOOL 以序列化成 JSON 布尔值。
-        BOOL web = controls[@"web"].intValue != 0;
-        BOOL open = controls[@"open"].intValue != 0;
-        NSDictionary *result = request(@{@"action": @"save", @"host": controls[@"host"].stringValue,
-            @"port": controls[@"port"].stringValue, @"password": controls[@"password"].stringValue,
-            @"web": @(web), @"open": @(open)});
-        if (!result[@"error"]) { [self poll:nil]; break; }
-        alert.informativeText = result[@"error"];
-        if (result[@"field"]) alert.window.initialFirstResponder = controls[result[@"field"]];
-    }
+    return YES;
+}
+
+- (void)save:(id)sender {
+    [self conceal];
+    [_window makeFirstResponder:nil];
+    BOOL recovery = [_configuration[@"recovery"] boolValue];
+    if ((!recovery && ![self changed]) || ![self submitForm:@"validate"]) return;
+    NSString *title = recovery ? @"确认使用当前设置恢复连接？" : @"保存并重启服务？";
+    if (!approve(title, _effect.stringValue, @"保存并重启")) return;
+    if (![self submitForm:@"save"]) return;
+    [self showPage:CRConnection];
+    [self poll:nil];
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
@@ -381,13 +912,18 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
 
 - (void)refreshLogin {
     if (!_login) return;
+    _login.enabled = [NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"];
+    if (!_login.enabled) {
+        _loginInfo.stringValue = @"请通过安装好的应用设置登录项。";
+        return;
+    }
     SMAppServiceStatus status = SMAppService.mainAppService.status;
     BOOL pending = status == SMAppServiceStatusRequiresApproval;
-    _login.title = pending ? @"登录时打开（待批准）" : @"登录时打开";
+    _loginInfo.stringValue = pending ? @"请在系统设置中批准登录项。" : @"登录系统后自动启动并收起到菜单栏";
     _login.state = pending || status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
-- (void)login:(NSButton *)sender {
+- (void)login:(NSSwitch *)sender {
     SMAppService *service = SMAppService.mainAppService;
     NSError *error = nil;
     if (sender.state == NSControlStateValueOn) [service registerAndReturnError:&error];
@@ -403,15 +939,15 @@ static NSImage *brandIcon(NSImage *source, CGFloat size) {
 }
 @end
 
-void cr_run(bool tray, const uint8_t *icon, size_t length) {
+void cr_run(bool tray, const char *version) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         // NSApplication.delegate 是弱引用，控制器必须存活到整个消息循环结束。
         __attribute__((objc_precise_lifetime)) RemoteController *controller = [RemoteController new];
         controller.tray = tray;
-        controller.brand = [[NSImage alloc] initWithData:[NSData dataWithBytes:icon length:length]]
-            ?: NSApp.applicationIconImage;
+        controller.version = [NSString stringWithUTF8String:version];
+        NSApp.applicationIconImage = brandIcon(512);
         NSApp.delegate = controller;
         [NSApp run];
         NSApp.delegate = nil;

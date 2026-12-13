@@ -25,7 +25,8 @@ pub fn normalize_access_address(input: &str) -> Result<String, &'static str> {
     {
         return Err(invalid);
     }
-    // 手机端和网页端的 API 均以 / 为根路径；不能生成一个看似有效却无法使用的前缀链接。
+    // App 以根地址访问 /api/。允许粘贴旧版 /index.html 链接，但只保留其来源，
+    // 不把旧路径、查询参数或片段写进偏好，也不接受反向代理的任意路径前缀。
     if !matches!(url.path(), "" | "/" | "/index.html") {
         return Err("请使用域名根地址，并让反向代理把 / 转发到本机服务。");
     }

@@ -59,7 +59,7 @@ fn derive(password: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
     Ok(output)
 }
 
-/// 启动入口可在打开桌面前先校验配置。长度按 UTF-16 计算，与浏览器及登录上限一致；
+/// 启动入口可在打开桌面前先校验配置。长度按 UTF-16 计算，与手机 App 及登录上限一致；
 /// 空格属于口令原文，不能 trim 后悄悄改变用户指定的认证信息。
 pub fn validate_password(password: &str) -> Result<()> {
     if !(12..=512).contains(&password.encode_utf16().count()) {
@@ -110,7 +110,7 @@ impl Auth {
         Ok(Self::open_with_password(runtime, configured).await?.0)
     }
 
-    /// 明文只返回给本次启动流程构造浏览器入口，不放入 Auth 或登录会话状态。
+    /// 明文只返回给本次启动流程构造手机连接链接，不放入 Auth 或登录会话状态。
     /// configured 的 Some(空字符串) 也是明确配置错误，不能被解释成随机口令模式。
     pub async fn open_with_password(
         runtime: &Path,

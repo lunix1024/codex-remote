@@ -48,13 +48,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 配置 Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
       - name: 安装 Rust 工具链
         run: |
           [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
@@ -63,33 +56,21 @@ jobs:
           rustup default stable
           if ($LASTEXITCODE -ne 0) { throw 'Rust 工具链切换失败。' }
 
-      - name: 检查并构建网页
-        run: |
-          [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
-          npm --prefix web ci
-          if ($LASTEXITCODE -ne 0) { throw '网页依赖安装失败。' }
-          npm --prefix web test
-          if ($LASTEXITCODE -ne 0) { throw '网页测试失败。' }
-          npm --prefix web run build
-          if ($LASTEXITCODE -ne 0) { throw '网页构建失败。' }
-
       - name: 检查并构建主机程序
         run: |
           [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
           cargo test --all-targets --locked
           if ($LASTEXITCODE -ne 0) { throw 'Rust 测试失败。' }
-          # 网页先构建，再编译 Rust，确保 EXE 内嵌本次源码对应的网页。
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'EXE 构建失败。' }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item -LiteralPath 'target/release/codex-remote.exe' -Destination 'dist/codex-remote.exe'
-          Copy-Item -LiteralPath 'codex-remote.json.example' -Destination 'dist/codex-remote.json.example'
 
       - name: 保存 Windows 构建产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: codex-remote-windows-x64
-          path: dist/
+          path: dist/codex-remote.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -104,18 +85,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 配置 Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: 构建同一份内嵌网页
-        run: |
-          npm --prefix web ci
-          npm --prefix web run build
-
       - name: 测试并生成双架构应用
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -123,7 +92,9 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo test --locked --all-targets
           bash scripts/package-macos.sh
-          "dist/Codex Remote.app/Contents/MacOS/codex-remote" --help
+          # 主机只提供原生窗口入口，打包验证不启动桌面或写入用户设置。
+          test -x "dist/Codex Remote.app/Contents/MacOS/codex-remote"
+          unzip -tq dist/codex-remote-macos-universal.zip
 
       - name: 保存 macOS 构建产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -134,7 +105,7 @@ jobs:
           retention-days: 30
 
   android:
-    name: Android APK
+    name: Android ARM64 APK
     needs: versions
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -176,16 +147,19 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: python3 .github/scripts/prepare_android_signing.py
 
-      - name: 构建正式签名 APK
+      - name: 构建正式签名 ARM64 APK
         working-directory: APP
         run: |
-          # 通用 APK 同时包含 ARMv7、ARM64 和 x86_64，下载后可直接安装。
-          flutter build apk --release --no-pub
+          # 仅编译 ARM64，并沿用该 ABI 的分包版本码，避免已安装的分包无法覆盖升级。
+          flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi
           mkdir -p ../dist
-          cp build/app/outputs/flutter-apk/app-release.apk ../dist/codex-remote.apk
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../dist/codex-remote.apk
 
-      - name: 验证 APK 签名
+      - name: 验证 APK 架构和签名
         run: |
+          # 直接检查最终分发包中的原生库，防止错误打入其他 ABI 或误用通用包。
+          abis=$(unzip -Z1 dist/codex-remote.apk | awk -F/ '$1 == "lib" && $3 ~ /\.so$/ {print $2}' | sort -u)
+          test "$abis" = "arm64-v8a"
           # 显式要求验签通过，防止未签名产物被当成可安装包上传。
           apksigner_path=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           test -n "$apksigner_path"
@@ -227,7 +201,7 @@ jobs:
         working-directory: dist
         shell: bash
         run: |
-          packages=(codex-remote.exe codex-remote-macos-universal.zip codex-remote.apk codex-remote.json.example)
+          packages=(codex-remote.exe codex-remote-macos-universal.zip codex-remote.apk)
           sha256sum "${packages[@]}" > SHA256SUMS.txt
           # 重跑同一个标签时更新附件，不再重复创建版本。
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

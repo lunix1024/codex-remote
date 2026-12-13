@@ -41,7 +41,7 @@ int codex_desktop_running(const char *executable, int requestQuit) {
             NSString *actual = app.executableURL.path.stringByResolvingSymlinksInPath;
             if (!actual) return -1;
             if (![actual isEqualToString:expected]) continue;
-            // 终端模式没有 AppKit 主循环，应用退出后属性可能短暂保留旧值。
+            // 后台线程不运行 AppKit 主循环，应用退出后属性可能短暂保留旧值。
             pid_t pid = app.processIdentifier;
             if (pid <= 1 || pid == getpid()) return -1;
             if (kill(pid, 0) == -1) {
@@ -52,14 +52,5 @@ int codex_desktop_running(const char *executable, int requestQuit) {
             running = 1;
         }
         return running;
-    }
-}
-
-// 仅接收主机生成的 HTTP(S) 链接，避免把口令交给外部命令行。
-int cr_open_browser(const char *address) {
-    @autoreleasepool {
-        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:address]];
-        if (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"]) return 0;
-        return [[NSWorkspace sharedWorkspace] openURL:url];
     }
 }

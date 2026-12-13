@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $iconProjectRoot = Split-Path $PSScriptRoot -Parent
-$iconSource = [System.Drawing.Bitmap]::new((Join-Path $iconProjectRoot 'assets/brand/icon.png'))
+$iconSource = [System.Drawing.Bitmap]::new((Join-Path $iconProjectRoot 'APP/design/logo/2026-12-14/icon-b.png'))
 $iconSizes = @(16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 $iconFrames = [System.Collections.Generic.List[byte[]]]::new()
 try {

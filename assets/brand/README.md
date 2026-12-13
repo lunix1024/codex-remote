@@ -1,11 +1,9 @@
-# Logo 资源
+# Logo 与主机插画
 
-此目录的「A · 冰川蓝」母版供网页和电脑端使用。安卓使用独立的「B · 像素天线」母版。
+电脑主机与安卓共用 [B 版像素天线母版](../../APP/design/logo/2026-12-14/icon-b.png)。旧版冰川蓝母版和预览仅作设计归档。
 
-- `icon.png`：用户选定的原始母版，与 `concepts/2026-12-05/light-palettes/icon-a-glacier.png` 完全一致。
-- `icon-preview.png`：128px 预览。
-- `windows.ico`：Windows 任务栏、EXE 和快捷方式使用的 16–256px 十档原生图标，构建时嵌入程序；可单独运行 `scripts/export-windows-icon.ps1` 从母版更新。
-- 网页：登录页、侧栏、欢迎页共用 `web/src/assets/brand-mark.png`，浏览器图标使用 `web/src/assets/favicon.png`；构建时内联资源，兼容主机的三文件资源白名单。
-- 安卓使用[像素天线原图](../../APP/design/logo/2026-12-14/icon-b.png)。登录页和宽屏空会话共用 `APP/assets/brand/mark.png`，启动器使用五档位图。Android 8+ 自适应图标前景四边各留 18%，外圈背景色取自安卓母版四角的平均值。
+- Windows 使用 `windows.ico`，包含 16–256px 十档图标。macOS 打包时从同一母版生成 ICNS。
+- `host-logo.png` 是桌面程序内嵌的品牌图。日景和夜景分别使用 `host-day.png` 与 `host-night.png`，未连接时切换到同名的 `-idle.png`。四张 208×312 像素插画来自 [主机原型](../../docs/prototypes/codex-remote-desktop.html) 的山景和信号图层。
+- 安卓登录页和宽屏空会话共用 `APP/assets/brand/mark.png`，启动器使用五档位图。Android 8+ 自适应图标前景四边各留 18%，背景色取自母版四角的平均值。
 
-在项目根目录使用 PowerShell 运行 `./scripts/export-brand.ps1 -AppOnly` 可单独导出安卓资源。省略 `-AppOnly` 时会从各端对应的母版重新导出全部尺寸。界面圆角由组件负责。
+在项目根目录运行 `./scripts/export-brand.ps1` 重新导出两端图标。加上 `-AppOnly` 可单独更新安卓，`./scripts/export-windows-icon.ps1` 可单独生成 Windows ICO。插画不参与图标导出。

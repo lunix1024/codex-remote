@@ -34,7 +34,7 @@ pub fn validate(value: &Value, creating: bool) -> Result<Value> {
             result[key] = value.clone();
         }
     }
-    // 移动端与网页端新建时明确采用自动审核；不会依赖桌面输入框的本地选择。
+    // 移动端新建时明确采用自动审核；不会依赖桌面输入框的本地选择。
     // 老版客户端未传设置时也修复默认值，显式选择人工审批则原样保留。
     if creating && result.get("approvalsReviewer").is_none() {
         result["approvalsReviewer"] = json!("auto_review");

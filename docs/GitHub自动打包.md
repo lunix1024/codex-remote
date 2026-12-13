@@ -6,52 +6,53 @@
 
 - 推送到 `main` 后可在 Actions 对应运行的 Artifacts 中下载各平台产物，保留 30 天。Mac 选择 `codex-remote-macos-universal`。
 - 在 GitHub 中选择 Actions → 构建 Windows、macOS 和 Android → Run workflow，手动打包当前所选分支。
-- 推送以 `v` 开头的版本标签后，工作流等待三项构建全部成功，再创建或更新同名 GitHub Release，上传安装包、主机配置示例和 SHA-256 校验文件。
+- 推送以 `v` 开头的版本标签后，工作流等待三项构建全部成功，再创建或更新同名 GitHub Release，上传安装包和 SHA-256 校验文件。
 
 ### 发布文件
 
 | 文件 | 用途 |
 | --- | --- |
-| `codex-remote.exe` | Windows x64 主机程序，已内嵌本次构建的网页 |
+| `codex-remote.exe` | Windows x64 主机程序，含原生界面和 App 接口服务 |
 | `codex-remote-macos-universal.zip` | macOS 13 及以上通用包，解压得到 `Codex Remote.app`，包含 arm64 和 x86_64 |
-| `codex-remote.apk` | 安卓通用安装包，包含 ARMv7、ARM64 和 x86_64 |
-| `codex-remote.json.example` | 主机固定口令配置示例 |
+| `codex-remote.apk` | 仅支持 ARM64（arm64-v8a）的安卓安装包 |
 | `SHA256SUMS.txt` | Release 附件的完整性校验值 |
 
 ## 统一版本与发布
 
-根目录 `VERSION` 是用户可见版本的唯一来源，采用三段数字，例如 `0.3.0`。Windows EXE、Mac 应用、APK、网页和 Release 保持相同版本。Flutter 配置末尾的 `+10` 是安卓内部构建编号，用户可见版本仍是 `0.3.0`。
+根目录 `VERSION` 是用户可见版本的唯一来源，Windows EXE、Mac 应用、APK 和 Release 保持相同版本。以 Flutter 的 `0.3.3+14` 为例，用户看到的版本为 `0.3.3`，安卓内部构建编号为 `14`。
 
-在项目根目录使用 Python 3.11+ 执行：
+在项目根目录使用 Python 3.11+ 更新版本。以下以发布 `0.3.4` 为例，操作时请换成目标版本。
 
 ```powershell
 [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
-python scripts/version.py 0.3.1
+python scripts/version.py 0.3.4
 python scripts/version.py --check
 ```
 
-同步脚本一次更新 `VERSION`、`Cargo.toml`、`Cargo.lock`、`APP/pubspec.yaml`、`web/package.json` 和 `web/package-lock.json`，并在安卓版本变化时自动递增构建编号。重复同步同一版本不会反复递增；也可先修改 `VERSION`，再执行不带版本参数的 `python scripts/version.py` 同步。
+同步脚本一次更新 `VERSION`、`Cargo.toml`、`Cargo.lock` 和 `APP/pubspec.yaml`，并在安卓版本变化时自动递增构建编号。重复同步同一版本不会反复递增；也可先修改 `VERSION`，再执行不带版本参数的 `python scripts/version.py` 同步。
 
-如果同一版本需要重新分发 APK，应显式指定更大的内部编号，例如 `python scripts/version.py --build-number 12`。编号必须持续增加，不能因统一版本或重装构建环境而重置。
+如果同一版本需要重新分发 APK，应显式指定比上次发包更大的内部编号。例如，上次使用 `17` 时执行 `python scripts/version.py --build-number 18`。本地构建时临时指定过编号的，也要将最新编号同步到清单后再发布。
 
-发布前提交并推送版本修改，再创建与 `VERSION` 一致的 Git 标签，例如 `VERSION` 为 `0.3.0` 时使用 `v0.3.0`：
+发布前提交并推送版本修改，再创建与 `VERSION` 一致的 Git 标签。
 
 ```powershell
 [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding
-python scripts/version.py --check --tag v0.3.0
-git tag -a v0.3.0 -m '发布 0.3.0 版本'
-git push origin v0.3.0
+python scripts/version.py --check --tag v0.3.4
+git tag -a v0.3.4 -m '发布 0.3.4 版本'
+git push origin v0.3.4
 ```
 
 GitHub 先运行版本脚本测试与只读检查。任意清单、锁文件或发布标签与 `VERSION` 不一致时，所有平台的构建均停止，不会进入签名和发布步骤。已发布的标签与安装包应保持不变，修复后使用新版本重新发布。
 
 ## macOS 打包与签名
 
-`macos` 作业在 `macos-15` 上构建网页、运行 Rust 测试，并执行 [package-macos.sh](../scripts/package-macos.sh)。脚本分别编译两个架构的主机，通过 `lipo` 合并并检查架构。应用版本写入 `Info.plist`，图标来自 `assets/brand/icon.png`。
+`macos` 作业在 `macos-15` 上运行 Rust 测试，并执行 [package-macos.sh](../scripts/package-macos.sh)。脚本分别编译两个架构的主机，通过 `lipo` 合并并检查架构。应用版本写入 `Info.plist`，图标来自 `assets/brand/`。
 
 脚本使用本地临时签名（ad hoc），通过 `codesign --verify --strict` 后压缩整个应用包。工作流不使用 Developer ID，未提交 Apple 公证。若系统阻止打开下载的应用，可在 Mac 上[从源码构建](../README.md#macos)。
 
 ## 安卓正式签名
+
+工作流使用 `flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi`，仅构建 `app-arm64-v8a-release.apk`，发布时统一命名为 `codex-remote.apk`。当前 Flutter 工具链为 ARM64 分包的内部构建编号加 2000，例如 `+14` 对应 APK 版本码 `2014`。为保证覆盖升级，请沿用同一签名和分包方式，并使用更大的内部编号。
 
 仓库 Settings → Secrets and variables → Actions 中配置以下四个 Repository secrets：
 
@@ -77,6 +78,6 @@ keyPassword=填写密钥密码
 
 ## 检查范围
 
-Windows 作业先执行网页测试和构建，再执行 `cargo test --all-targets --locked` 和 release 编译。macOS 作业运行相同的 Rust 测试，打包后再用应用内的 `codex-remote --help` 检查命令行入口。安卓作业固定 Flutter 3.47.0 与 Java 17，执行依赖锁文件校验、静态分析、测试、release 构建及 APK 验签。
+Windows 作业执行 `cargo test --all-targets --locked` 和 release 编译。macOS 作业运行相同的 Rust 测试，打包时验证双架构和应用签名，打包后检查主程序可执行权限和 ZIP 完整性。安卓作业固定 Flutter 3.47.0 与 Java 17，执行依赖锁文件校验、静态分析、测试、release 构建、APK 原生库架构检查及验签。
 
 安装包构建成功表示代码检查与打包通过。实际连接仍需要 Windows 电脑或 Mac 已安装并登录兼容的 Codex App，且手机可以访问主机服务。Mac 的隔离桌面联调目前仅在 Apple Silicon 上完成。

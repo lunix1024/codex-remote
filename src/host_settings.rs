@@ -1,11 +1,11 @@
-//! GUI 连接配置的数据层：复用启动参数规则，保留未编辑字段，校验后原子写入。
-//! 不输出配置正文或口令；环境和命令行覆盖的项只展示实际值，不伪装成可编辑设置。
+//! 主机仅保存窗口中的三项连接设置。普通启动和保存均不依赖程序目录，
+//! 仅首次升级时由 legacy 读取旧版本数据，不向原目录回写任何配置。
 
-use super::{options_with_environment, EnvironmentConfig, FileConfig, Options};
+mod legacy;
+
 use codex_remote::auth;
-use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
     fs,
     io::{self, Write},
     net::TcpListener,
@@ -23,10 +23,9 @@ pub(super) enum Field {
     Host,
     Port,
     Password,
-    Web,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Failure {
     pub field: Field,
     pub message: String,
@@ -41,23 +40,116 @@ impl Failure {
 }
 type Result<T> = std::result::Result<T, Failure>;
 
+/// 这里只收监听主机名或 IP，端口在另一行填写。误把手机连接链接粘进来时，
+/// 要在弹出重启确认、发起 DNS 查询或写入配置之前拦截，错误中不回显可能包含的口令。
+/// 裸 IPv6 直接交给系统，带方括号的 IPv6 转换为 TcpListener 接受的无括号格式。
+fn listen_host(input: &str) -> Result<String> {
+    let host = input.trim();
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(host.to_owned());
+    }
+    if !host.is_empty()
+        && !host.contains('%')
+        && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        match url::Host::parse(host) {
+            Ok(url::Host::Ipv6(ip)) => return Ok(ip.to_string()),
+            // 只做语法检查，不使用 URL 规则重写主机名或把缩写数字扩展成监听地址。
+            Ok(_) => return Ok(host.to_owned()),
+            Err(_) => {}
+        }
+    }
+    Err(Failure::new(
+        Field::Host,
+        "请填写本机 IP 或主机名，不要包含协议、端口或连接口令。",
+    ))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Values {
     pub host: String,
     pub port: u16,
     pub password: Option<String>,
-    pub web: bool,
-    pub open: bool,
 }
-impl Values {
-    fn from_options(options: Options) -> Self {
+
+pub(super) const FILE_NAME: &str = "connection.dat";
+
+impl Default for Values {
+    fn default() -> Self {
         Self {
-            host: options.host,
-            port: options.port,
-            password: options.password,
-            web: options.web,
-            open: options.open,
+            host: "0.0.0.0".into(),
+            port: 3210,
+            password: None,
         }
+    }
+}
+
+impl Values {
+    /// 表单、旧版导入和读取用户设置共用校验，避免无效固定口令被误当成随机口令。
+    fn checked(mut self) -> Result<Self> {
+        self.host = listen_host(&self.host)?;
+        if self.port == 0 {
+            return Err(Failure::new(Field::Port, "端口必须是 1–65535 的整数。"));
+        }
+        if let Some(password) = &self.password {
+            auth::validate_password(password).map_err(|_| {
+                Failure::new(
+                    Field::Password,
+                    "固定口令需要 12–512 个字符，留空则使用随机口令。",
+                )
+            })?;
+        }
+        Ok(self)
+    }
+
+    /// 用户目录内的私有记录由版本、摘要和三项正文组成。主机名不允许换行，
+    /// 所以只切分前两个换行符，末尾口令中的空格、特殊符号和换行原样保留。
+    /// 摘要用于发现截断和损坏，不承担加密功能。口令的访问权限在写入前设置。
+    const VERSION: &'static [u8] = b"CR\x01";
+
+    fn encode(&self) -> Vec<u8> {
+        let body = format!(
+            "{}\n{}\n{}",
+            self.host,
+            self.port,
+            self.password.as_deref().unwrap_or("")
+        );
+        let mut bytes = Self::VERSION.to_vec();
+        bytes.extend_from_slice(&Sha256::digest(body.as_bytes()));
+        bytes.extend_from_slice(body.as_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let invalid = || {
+            Failure::new(
+                Field::General,
+                "用户连接设置损坏或版本不兼容，已暂停启动服务。",
+            )
+        };
+        let (digest, body) = bytes
+            .strip_prefix(Self::VERSION)
+            .and_then(|record| record.split_at_checked(32))
+            .ok_or_else(invalid)?;
+        if Sha256::digest(body)[..] != *digest {
+            return Err(invalid());
+        }
+        let mut fields = std::str::from_utf8(body)
+            .map_err(|_| invalid())?
+            .splitn(3, '\n');
+        let host = fields.next().ok_or_else(invalid)?.to_owned();
+        let port = fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        let password = fields.next().ok_or_else(invalid)?;
+        Self {
+            host,
+            port,
+            password: (!password.is_empty()).then(|| password.to_owned()),
+        }
+        .checked()
     }
 }
 
@@ -66,245 +158,98 @@ pub(super) struct Draft {
     pub host: String,
     pub port: String,
     pub password: String,
-    pub web: bool,
-    pub open: bool,
-}
-
-#[cfg_attr(target_os = "macos", derive(serde::Serialize))]
-#[derive(Clone, Default)]
-pub(super) struct Overrides {
-    pub host: bool,
-    pub port: bool,
-    pub password: bool,
-    pub web: bool,
-    pub open: bool,
-}
-impl Overrides {
-    #[cfg(windows)]
-    pub fn any(&self) -> bool {
-        self.host || self.port || self.password || self.web || self.open
-    }
-    fn detect(args: &[OsString], environment: &EnvironmentConfig) -> Self {
-        let mut result = Self {
-            host: environment.host.is_some(),
-            port: environment.port.is_some(),
-            password: environment.password.is_some(),
-            ..Self::default()
-        };
-        let mut index = 0;
-        while index < args.len() {
-            match args[index].to_str().unwrap_or("") {
-                "--host" => {
-                    result.host = true;
-                    index += 1;
-                }
-                "--port" => {
-                    result.port = true;
-                    index += 1;
-                }
-                "--password" => {
-                    result.password = true;
-                    index += 1;
-                }
-                "--web" => result.web = true,
-                "--no-open" => result.open = true,
-                "--open" | "--no-web" => {
-                    result.web = true;
-                    result.open = true;
-                }
-                _ => {}
-            }
-            index += 1;
-        }
-        result
-    }
 }
 
 #[derive(Clone)]
 pub(super) struct Document {
     path: PathBuf,
     original: Option<Vec<u8>>,
-    json: Value,
-    args: Vec<OsString>,
-    environment: EnvironmentConfig,
+    recovery: bool,
     pub values: Values,
-    pub overrides: Overrides,
 }
+
 impl Document {
-    pub fn load(
-        directory: &Path,
-        args: &[OsString],
-        environment: EnvironmentConfig,
-    ) -> Result<Self> {
-        let path = directory.join("codex-remote.json");
+    pub fn load(directory: &Path) -> Result<Self> {
+        Self::read(directory, false)
+    }
+
+    /// 只有编辑页允许用默认值准备恢复草稿。缺少记录或记录损坏时必须由用户明确保存，
+    /// 读取权限错误仍直接返回，防止在不知道原内容时覆盖已有设置。
+    pub fn for_editing(directory: &Path) -> Result<Self> {
+        Self::read(directory, true)
+    }
+
+    pub fn needs_recovery(&self) -> bool {
+        self.recovery
+    }
+
+    fn read(directory: &Path, editing: bool) -> Result<Self> {
+        let path = directory.join(FILE_NAME);
         let original = read_file(&path)?;
-        let content = match &original {
-            Some(bytes) => std::str::from_utf8(bytes)
-                .map_err(|_| Failure::new(Field::General, "配置文件需要使用 UTF-8 编码。"))?,
-            None => "{}",
+        let (values, recovery) = match original.as_deref().map(Values::decode) {
+            Some(Ok(values)) => (values, false),
+            Some(Err(error)) if !editing => return Err(error),
+            // 保留原字节，恢复保存时也要检查磁盘内容是否在编辑过程中发生变化。
+            _ => (Values::default(), editing),
         };
-        let content = content.trim_start_matches('\u{feff}');
-        // 先用原有严格结构验证未知字段、重复字段和类型，再保留原 JSON 的说明与顺序。
-        let config: FileConfig = serde_json::from_str(content).map_err(|_| {
-            Failure::new(Field::General, "配置文件格式有误，请检查字段名称和类型。")
-        })?;
-        let json = serde_json::from_str(content)
-            .map_err(|_| Failure::new(Field::General, "配置文件格式有误。"))?;
-        let values = options_with_environment(args, config, environment.clone())
-            .map(Values::from_options)
-            .map_err(|error| Failure::new(Field::General, error.to_string()))?;
-        let overrides = Overrides::detect(args, &environment);
         Ok(Self {
             path,
             original,
-            json,
-            args: args.to_vec(),
-            environment,
+            recovery,
             values,
-            overrides,
         })
     }
 
-    /// 失败时不清空原生控件；只返回出错字段，界面可以保留全部输入并定位焦点。
+    /// 失败时不清空原生控件，界面可以保留输入并将焦点放回有问题的字段。
     pub fn validate(&self, draft: &Draft) -> Result<Values> {
-        let locks = &self.overrides;
-        let host = if locks.host {
-            self.values.host.clone()
-        } else {
-            draft.host.trim().to_owned()
-        };
-        if host.is_empty() {
-            return Err(Failure::new(
-                Field::Host,
-                "请填写监听地址，例如 0.0.0.0 或 127.0.0.1。",
-            ));
-        }
-        let port = if locks.port {
-            self.values.port
-        } else {
-            draft
-                .port
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port != 0)
-                .ok_or_else(|| Failure::new(Field::Port, "端口必须是 1–65535 的整数。"))?
-        };
-        let password = if locks.password {
-            self.values.password.clone()
-        } else if draft.password.is_empty() {
-            None
-        } else {
-            Some(draft.password.clone())
-        };
-        if let Some(password) = &password {
-            auth::validate_password(password).map_err(|_| {
-                Failure::new(
-                    Field::Password,
-                    "固定口令需要 12–512 个字符；留空则使用随机口令。",
-                )
-            })?;
-        }
-        let web = if locks.web {
-            self.values.web
-        } else {
-            draft.web
-        };
-        let open = if locks.open {
-            self.values.open
-        } else {
-            draft.open
-        };
-        if open && !web {
-            return Err(Failure::new(Field::Web, "自动打开网页需要先开启网页访问。"));
-        }
-        Ok(Values {
-            host,
+        let port = draft
+            .port
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| Failure::new(Field::Port, "端口必须是 1–65535 的整数。"))?;
+        Values {
+            host: draft.host.clone(),
             port,
-            password,
-            web,
-            open,
-        })
+            password: (!draft.password.is_empty()).then(|| draft.password.clone()),
+        }
+        .checked()
     }
 
-    /// 只覆盖本次允许编辑的连接项。pause/check/help 和各 *_desc 都原样保留。
-    /// 文件被外部修改时停止保存；临时文件与目标同目录，写完同步后一次性替换。
+    /// 不重写未变更的设置。用户编辑期间如已发生其他保存，拒绝用旧快照覆盖。
+    /// 临时文件与目标在同一个目录，完整写入并同步之后再一次性替换旧文件。
     pub fn save(&self, values: Values) -> Result<Self> {
+        let values = values.checked()?;
+        let bytes = values.encode();
         if read_file(&self.path)? != self.original {
             return Err(Failure::new(
                 Field::General,
-                "配置文件已被其他程序修改，请重新加载后再保存。",
+                "连接设置已修改，请重新加载后再保存。",
             ));
         }
-        let mut json = self.json.clone();
-        let fields = json
-            .as_object_mut()
-            .ok_or_else(|| Failure::new(Field::General, "配置文件需要是 JSON 对象。"))?;
-        patch(
-            fields,
-            "host",
-            Value::String(values.host.clone()),
-            self.values.host != values.host,
-            self.overrides.host,
-        );
-        patch(
-            fields,
-            "port",
-            Value::from(values.port),
-            self.values.port != values.port,
-            self.overrides.port,
-        );
-        patch(
-            fields,
-            "web",
-            Value::Bool(values.web),
-            self.values.web != values.web,
-            self.overrides.web,
-        );
-        patch(
-            fields,
-            "open",
-            Value::Bool(values.open),
-            self.values.open != values.open,
-            self.overrides.open,
-        );
-        if !self.overrides.password && self.values.password != values.password {
-            if let Some(password) = &values.password {
-                fields.insert("password".into(), Value::String(password.clone()));
-            } else {
-                fields.remove("password");
-            }
+        if self.original.as_ref() == Some(&bytes) {
+            return Ok(self.clone());
         }
-        let config: FileConfig = serde_json::from_value(json.clone())
-            .map_err(|_| Failure::new(Field::General, "保存的配置格式无效。"))?;
-        let effective = options_with_environment(&self.args, config, self.environment.clone())
-            .map(Values::from_options)
-            .map_err(|error| Failure::new(Field::General, error.to_string()))?;
-        let mut result = self.clone();
-        result.values = effective;
-        if json == self.json {
-            return Ok(result);
-        }
-        let mut bytes = serde_json::to_vec_pretty(&json)
-            .map_err(|_| Failure::new(Field::General, "无法编码连接配置。"))?;
-        bytes.push(b'\n');
         let parent = self
             .path
             .parent()
-            .ok_or_else(|| Failure::new(Field::General, "配置目录无效。"))?;
-        let temporary = parent.join(format!(
-            ".codex-remote-settings-{}.tmp",
-            uuid::Uuid::new_v4()
-        ));
+            .ok_or_else(|| Failure::new(Field::General, "用户目录无效。"))?;
+        let temporary = parent.join(format!(".connection-{}.tmp", uuid::Uuid::new_v4()));
         let written = (|| -> io::Result<()> {
+            let mut directories = fs::DirBuilder::new();
+            directories.recursive(true);
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                directories.mode(0o700);
                 options.mode(0o600);
             }
+            directories.create(parent)?;
             let mut file = options.open(&temporary)?;
+            // 与运行口令使用同一套 ACL。先限制新建空文件的访问权限，再写固定口令。
+            #[cfg(windows)]
+            codex_remote::platform::private_directory(&temporary).map_err(io::Error::other)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
@@ -314,20 +259,31 @@ impl Document {
             let _ = fs::remove_file(&temporary);
             return Err(Failure::new(
                 Field::General,
-                "无法保存配置，请检查程序目录是否可写。",
+                "无法保存连接设置，请检查当前用户目录的写入权限。",
             ));
         }
-        result.original = Some(bytes);
-        result.json = json;
-        Ok(result)
+        Ok(Self {
+            path: self.path.clone(),
+            original: Some(bytes),
+            recovery: false,
+            values,
+        })
     }
 }
 
-fn patch(fields: &mut Map<String, Value>, name: &str, value: Value, changed: bool, locked: bool) {
-    if changed && !locked {
-        fields.insert(name.into(), value);
+/// 首次启动就建立当前用户的设置，之后移动、替换程序都不会重新导入旁边的旧文件。
+/// 返回值中的布尔值仅控制首次自动启动，旧诊断模式不会转化为新的持久设置。
+pub(super) fn initialize(directory: &Path, previous: &Path) -> Result<(Values, bool)> {
+    let document = Document::load(directory)?;
+    if document.original.is_some() {
+        return Ok((document.values, true));
     }
+    let (values, auto_start) = legacy::import(previous)?;
+    let saved = document.save(values)?;
+    legacy::import_address(directory, previous);
+    Ok((saved.values, auto_start))
 }
+
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -380,145 +336,150 @@ mod tests {
             host: v.host.clone(),
             port: v.port.to_string(),
             password: v.password.clone().unwrap_or_default(),
-            web: v.web,
-            open: v.open,
         }
     }
     fn load(directory: &Path) -> Document {
-        Document::load(directory, &[], EnvironmentConfig::default())
-            .unwrap_or_else(|error| panic!("{}", error.message))
+        Document::load(directory).unwrap_or_else(|error| panic!("{}", error.message))
     }
 
     #[test]
-    fn form_preserves_descriptions_other_options_and_password_whitespace() {
+    fn defaults_and_saved_fields_follow_the_user_without_an_external_config() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("codex-remote.json");
-        fs::write(&path,r#"{"host":"127.0.0.1","port":3210,"password":"existing-password","pause":false,"check":false,"help":false,"port_desc":"端口说明"}"#).unwrap();
-        let document = load(root.path());
-        let mut input = draft(&document);
-        input.port = "4321".into();
-        input.password = "  pass+&中文#2026  ".into();
-        input.web = true;
-        let saved = document
-            .save(
-                document
-                    .validate(&input)
-                    .unwrap_or_else(|e| panic!("{}", e.message)),
-            )
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        assert_eq!(saved.values.port, 4321);
+        let user = root.path().join("用户目录");
+        let previous = root.path().join("旧版本");
+        let (initial, start) = initialize(&user, &previous).unwrap();
+        assert!(start && initial == Values::default());
+        assert!(!previous.exists());
+        let doc = load(&user);
+        let mut input = draft(&doc);
+        input.host = "[::1]".into();
+        input.port = " 4411 ".into();
+        input.password = "  中文 💡#&%  \nend  ".into();
+        doc.save(doc.validate(&input).unwrap()).unwrap();
+        let saved = load(&user);
+        assert_eq!(saved.values.host, "::1");
+        assert_eq!(saved.values.port, 4411);
         assert_eq!(
             saved.values.password.as_deref(),
-            Some("  pass+&中文#2026  ")
+            Some(input.password.as_str())
         );
-        let json: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(json["port_desc"], "端口说明");
-        assert_eq!(json["pause"], false);
-        assert_eq!(json["check"], false);
-        assert_eq!(json["help"], false);
+        input.password.clear();
+        saved.save(saved.validate(&input).unwrap()).unwrap();
+        assert_eq!(load(&user).values.password, None);
+        assert_eq!(fs::read_dir(&user).unwrap().count(), 1);
+        assert!(user.join(FILE_NAME).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(user.join(FILE_NAME))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]
-    fn invalid_values_keep_original_file_and_never_echo_password() {
+    fn host_input_rejects_connection_links_and_normalizes_ipv6_before_confirmation() {
         let root = tempfile::tempdir().unwrap();
         let document = load(root.path());
         let mut input = draft(&document);
-        for port in ["0", "65536", "not-a-port"] {
-            input.port = port.into();
-            assert_eq!(document.validate(&input).err().unwrap().field, Field::Port);
+        for invalid in [
+            "",
+            "bad host",
+            "https://example.com/#token=private",
+            "127.0.0.1:3210",
+            "name@host",
+        ] {
+            input.host = invalid.into();
+            let error = document.validate(&input).err().unwrap();
+            assert_eq!(error.field, Field::Host);
+            assert!(!error.message.contains("private"));
         }
-        input.port = "3210".into();
-        input.password = "secret".into();
-        let error = document.validate(&input).err().unwrap();
-        assert_eq!(error.field, Field::Password);
-        assert!(!error.message.contains("secret"));
+        for (raw, expected) in [
+            (" :: ", "::"),
+            ("[::1]", "::1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("localhost", "localhost"),
+        ] {
+            input.host = raw.into();
+            let values = document
+                .validate(&input)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(values.host, expected);
+        }
         assert!(!root.path().join("codex-remote.json").exists());
     }
 
     #[test]
-    fn clearing_fixed_password_returns_to_random_without_removing_description() {
+    fn invalid_settings_do_not_leak_secrets_or_write_partial_files() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("codex-remote.json");
-        fs::write(
-            &path,
-            r#"{"password":"fixture-password-2026","password_desc":"口令说明"}"#,
-        )
-        .unwrap();
-        let document = load(root.path());
-        let mut input = draft(&document);
-        input.password.clear();
-        document
-            .save(
-                document
-                    .validate(&input)
-                    .unwrap_or_else(|e| panic!("{}", e.message)),
-            )
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        let json: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert!(json.get("password").is_none());
-        assert_eq!(json["password_desc"], "口令说明");
+        let doc = load(root.path());
+        let mut input = draft(&doc);
+        for port in ["", "0", "65536", "-1", "3.2"] {
+            input.port = port.into();
+            assert_eq!(doc.validate(&input).err().unwrap().field, Field::Port);
+        }
+        input.port = "3210".into();
+        input.password = "secret".into();
+        let error = doc.validate(&input).err().unwrap();
+        assert_eq!(error.field, Field::Password);
+        assert!(!error.message.contains("secret"));
+        let mut bad = doc.values.clone();
+        bad.password = Some(input.password);
+        assert!(doc.save(bad).is_err());
+        assert!(!doc.path.exists());
     }
 
     #[test]
-    fn external_edits_are_not_overwritten_and_unchanged_save_keeps_bytes() {
+    fn recovery_is_explicit_and_never_starts_or_overwrites_other_changes() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("codex-remote.json");
-        let original = b"{\"port\":3210}\r\n";
-        fs::write(&path, original).unwrap();
-        let document = load(root.path());
-        document
-            .save(document.values.clone())
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        assert_eq!(fs::read(&path).unwrap(), original);
-        fs::write(&path, b"{\"port\":4321}").unwrap();
-        let error = document.save(document.values.clone()).err().unwrap();
-        assert!(error.message.contains("重新加载"));
-        assert_eq!(fs::read(path).unwrap(), b"{\"port\":4321}");
+        let path = root.path().join(FILE_NAME);
+        assert!(Document::for_editing(root.path()).unwrap().needs_recovery());
+        fs::write(&path, b"broken").unwrap();
+        assert!(Document::load(root.path()).is_err());
+        let draft = Document::for_editing(root.path()).unwrap();
+        assert!(draft.needs_recovery());
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        fs::write(&path, b"changed").unwrap();
+        assert!(draft.save(draft.values.clone()).is_err());
+        let draft = Document::for_editing(root.path()).unwrap();
+        let saved = draft.save(draft.values.clone()).unwrap();
+        assert!(!saved.needs_recovery());
+        assert!(Document::load(root.path()).unwrap().values == Values::default());
     }
 
     #[test]
-    fn overrides_show_actual_values_and_cannot_be_saved_over_startup_options() {
+    fn stale_edits_and_corruption_never_replace_existing_settings() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("codex-remote.json");
-        fs::write(
-            &path,
-            r#"{"host":"0.0.0.0","port":3210,"password":"fixture-file-password"}"#,
-        )
-        .unwrap();
-        let args = ["--port", "4321", "--open"].map(OsString::from);
-        let document = Document::load(
-            root.path(),
-            &args,
-            EnvironmentConfig {
-                host: Some("127.0.0.1".into()),
-                ..EnvironmentConfig::default()
-            },
-        )
-        .unwrap_or_else(|e| panic!("{}", e.message));
-        assert!(
-            document.overrides.host
-                && document.overrides.port
-                && document.overrides.web
-                && document.overrides.open
-        );
-        assert_eq!(document.values.port, 4321);
-        let mut input = draft(&document);
-        input.host = "invalid".into();
-        input.port = "bad".into();
-        input.web = false;
-        input.open = false;
-        let values = document
-            .validate(&input)
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        assert_eq!(values.host, "127.0.0.1");
-        assert_eq!(values.port, 4321);
-        assert!(values.web && values.open);
-        document
-            .save(values)
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        let json: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(json["port"], 3210);
-        assert_eq!(json["host"], "0.0.0.0");
+        let doc = load(root.path());
+        let saved = doc
+            .save(Values {
+                password: Some("fixture-secret-123".into()),
+                ..Values::default()
+            })
+            .unwrap();
+        assert!(doc.save(doc.values.clone()).is_err());
+        let bytes = fs::read(&saved.path).unwrap();
+        saved.save(saved.values.clone()).unwrap();
+        assert_eq!(fs::read(&saved.path).unwrap(), bytes);
+        // 即使损坏后的口令仍有足够长度，也要在启动服务前拒绝。
+        let mut altered = bytes.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        for bad in [
+            &bytes[..0],
+            &bytes[..8],
+            &bytes[..bytes.len() - 1],
+            &altered[..],
+        ] {
+            fs::write(&saved.path, bad).unwrap();
+            assert!(initialize(root.path(), root.path()).is_err());
+            assert!(saved.save(Values::default()).is_err());
+            assert_eq!(fs::read(&saved.path).unwrap(), bad);
+        }
     }
 
     #[test]
@@ -528,8 +489,6 @@ mod tests {
             host: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
             password: None,
-            web: false,
-            open: false,
         };
         assert_eq!(preflight(&values, None).err().unwrap().field, Field::Port);
         assert!(preflight(&values, Some(&(values.host.clone(), values.port))).is_ok());
@@ -543,8 +502,6 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             password: None,
-            web: false,
-            open: false,
         };
         assert!(preflight(&values, Some(&("0.0.0.0".into(), port))).is_ok());
     }
@@ -552,11 +509,13 @@ mod tests {
     #[test]
     fn failed_write_reports_a_form_error_without_creating_partial_config() {
         let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("missing-directory");
-        let document = load(&missing);
-        let mut values = document.values.clone();
-        values.port = 4321;
-        assert_eq!(document.save(values).err().unwrap().field, Field::General);
-        assert!(!missing.exists());
+        let blocked = root.path().join("不可写目录");
+        let document = load(&blocked);
+        fs::write(&blocked, b"existing").unwrap();
+        assert_eq!(
+            document.save(Values::default()).err().unwrap().field,
+            Field::General
+        );
+        assert_eq!(fs::read(&blocked).unwrap(), b"existing");
     }
 }

@@ -4,14 +4,16 @@
 
 ## Windows 桌面端
 
-2026-12-06 整理，使用当前 0.3.2 代码生成的原生窗口验收截图：
+2026-12-14 更新。截图来自 Windows 原生主机窗口测试，使用与 App 一致的像素天线图标和配色。
 
 | 文件 | 展示内容 | 来源 |
 | --- | --- | --- |
-| [host-connection.png](host-connection.png) | 服务已就绪、二维码、地址选择与收起到托盘 | `.tmp/host-gui-ready.png` |
+| [host-connection.png](host-connection.png) | 左侧服务状态与托盘入口、右侧二维码与地址选择 | `.tmp/host-gui-ready.png` |
+| [host-connection-dark.png](host-connection-dark.png) | 深色模式下的夜景和扫码连接 | `.tmp/host-gui-dark.png` |
+| [host-preferences.png](host-preferences.png) | 外观、开机启动与托盘行为 | `.tmp/host-gui-preferences.png` |
 | [host-configuration.png](host-configuration.png) | 连接配置表单、遮挡口令与保存并重启服务 | `.tmp/host-gui-configuration.png` |
 
-两图由[原生窗口验收](../../../src/host_window.rs)的 `native_window_ready_stop_error_and_tray_lifecycle` 生成。窗口使用临时配置、合成的服务就绪状态、演示主机名“我的工作电脑”和地址 `192.168.1.100`；二维码仅含测试口令 `isolated-gui-fixture`，没有真实主机凭据。截图中的地址和二维码不能用于连接读者的电脑。
+四张图由[原生窗口验收](../../../src/host_window.rs)的 `native_window_ready_stop_error_and_tray_lifecycle` 生成。窗口使用临时配置、合成的服务就绪状态和演示地址。二维码只含测试口令，没有真实主机凭据。截图中的地址和二维码不能用于连接读者的电脑。
 
 ## Android 当前界面
 

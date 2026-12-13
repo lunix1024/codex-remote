@@ -3,12 +3,16 @@
 .env
 .env.local
 codex-remote.json
+connection.dat
+connection-address
+.connection-*.tmp
 target/
 # 本机发布安装包、源码交付压缩包及校验文件属于生成产物，保留在本地且不进入版本库。
 /dist/
 /*.exe
-web/node_modules/
-web/tsconfig.tsbuildinfo
+# 旧工作区可能仍留有本机依赖缓存和增量编译记录。
+node_modules/
+*.tsbuildinfo
 # 版本维护脚本的 Python 缓存属于本机生成文件。
 __pycache__/
 
@@ -16,4 +20,3 @@ __pycache__/
 /.tmp/
 verification/android-emulator/
 verification/*.log
-verification/web-app-alignment/

@@ -1,26 +1,21 @@
-//! 两端控制台共用的手机地址偏好与默认网卡选择。磁盘只保留无口令的服务根地址。
+//! 两端主机窗口共用的手机地址偏好与默认网卡选择。磁盘只保留无口令的服务根地址。
 use codex_remote::connection_qr::normalize_access_address;
 use std::{fs, io::Write, path::Path};
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredAddress {
-    address: String,
-}
-
-/// 偏好跟随主机配置目录；与运行凭据分开保存且绝不保存 token。
+/// 自定义地址只是单个服务根地址，直接存入用户目录，与运行凭据分开保存。
 fn preference_path(directory: &Path) -> std::path::PathBuf {
-    directory.join(".runtime").join("connection-address.json")
+    directory.join("connection-address")
 }
 
 pub(super) fn load(directory: &Path) -> std::result::Result<Option<String>, &'static str> {
-    let bytes = match fs::read(preference_path(directory)) {
-        Ok(bytes) => bytes,
+    let address = match fs::read_to_string(preference_path(directory)) {
+        Ok(address) => address,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("无法读取已保存的地址，请重新填写后保存。"),
     };
-    let stored: StoredAddress =
-        serde_json::from_slice(&bytes).map_err(|_| "已保存的地址格式有误，请重新填写后保存。")?;
-    normalize_access_address(&stored.address).map(Some)
+    normalize_access_address(&address)
+        .map(Some)
+        .map_err(|_| "已保存的地址格式有误，请重新填写后保存。")
 }
 
 /// 同目录临时文件写完并落盘后再替换，保存失败时保留原地址和当前连接。
@@ -31,21 +26,18 @@ pub(super) fn save(directory: &Path, input: &str) -> std::result::Result<String,
     let temporary = parent.join(format!(".connection-address-{}.tmp", uuid::Uuid::new_v4()));
     let written = (|| -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
-        let bytes = serde_json::to_vec_pretty(&StoredAddress {
-            address: address.clone(),
-        })?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(address.as_bytes())?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, &path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
-        return Err("无法保存地址，请检查程序目录是否可写。当前连接保持不变。");
+        return Err("无法保存地址，请检查用户目录是否可写。当前连接保持不变。");
     }
     Ok(address)
 }
@@ -107,13 +99,13 @@ mod tests {
     #[test]
     fn corrupt_and_unwritable_preferences_report_actionable_errors() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".runtime")).unwrap();
         fs::write(preference_path(root.path()), b"invalid").unwrap();
         assert!(load(root.path()).unwrap_err().contains("格式"));
         // 将父目录的位置换成普通文件，稳定模拟不可写路径，而不改动系统权限。
         let blocked = tempfile::tempdir().unwrap();
-        fs::write(blocked.path().join(".runtime"), b"blocked").unwrap();
-        assert!(save(blocked.path(), "https://remote.example.com")
+        let path = blocked.path().join("blocked");
+        fs::write(&path, b"blocked").unwrap();
+        assert!(save(&path, "https://remote.example.com")
             .unwrap_err()
             .contains("保持不变"));
     }

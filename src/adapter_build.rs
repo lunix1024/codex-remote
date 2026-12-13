@@ -15,7 +15,7 @@ pub(crate) const SOURCE_FILES: &[&str] = &[
 ];
 
 /// 长度分隔每项输入，避免不同文件边界产生相同拼接内容；结果只依赖桥接相关输入。
-/// 依赖或共享基础模块变化时保守提示，单独改网页、HTTP 接口或应用版本号不触发。
+/// 依赖或共享基础模块变化时保守提示，单独改主机界面、HTTP 接口或应用版本号不触发。
 pub(crate) fn fingerprint(
     mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     target: &str,
@@ -85,8 +85,8 @@ mod tests {
             "src/server.rs",
             "src/bridge.rs",
             "src/main.rs",
-            "web/src/App.tsx",
-            "public/app.js",
+            "src/host_window.rs",
+            "src/host_macos.m",
         ] {
             files.insert(path.into(), b"updated host or UI".to_vec());
         }

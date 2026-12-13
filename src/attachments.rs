@@ -1,5 +1,5 @@
 //! 附件只读通道：预览和小文件沿用 app-server；大文件经同样路径与元数据校验后分块读取。
-//! 不能依赖扩展名选择浏览器 MIME；HTML/SVG 等 UTF-8 内容只作为纯文本展示。
+//! 不能依赖扩展名选择附件 MIME；HTML/SVG 等 UTF-8 内容只作为纯文本展示。
 use crate::{
     error::{AppError, Result},
     rpc::Rpc,
@@ -17,7 +17,7 @@ pub struct Attachment {
     pub content_type: &'static str,
 }
 
-/// 不把网页提供的字符串当成 URI 或相对路径解析，也不允许 UNC/设备命名空间。
+/// 不把客户端提供的字符串当成 URI 或相对路径解析，也不允许 UNC/设备命名空间。
 /// Windows 设备名即使放在普通目录下也可能绕过普通文件语义，因此逐段检查。
 pub fn validate_path(path: &str) -> Result<()> {
     let invalid = || {
@@ -102,7 +102,7 @@ fn io_error(error: std::io::Error) -> AppError {
 }
 
 /// RPC 当前只保留上游 message，故按常见 OS 错误标记兼容 Windows/Unix；
-/// 不向网页直接转发上游路径或协议细节。读取超时没有写入副作用，不使用 RESULT_UNKNOWN。
+/// 不向客户端直接转发上游路径或协议细节。读取超时没有写入副作用，不使用 RESULT_UNKNOWN。
 fn rpc_error(error: AppError) -> AppError {
     let message = error.message.to_lowercase();
     if [

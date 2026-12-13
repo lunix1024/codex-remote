@@ -142,7 +142,7 @@ fn bundled_binaries(executable: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// 供内部 serve 和独立桥接共用，禁止把普通命令行安装当作内置后端。
+/// 供内部桌面连接校验和独立桥接共用，禁止把普通命令行安装当作内置后端。
 pub(crate) fn is_bundled_binary(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
@@ -197,7 +197,7 @@ fn validate_record(record: &ConnectionRecord) -> Result<()> {
     if record.pid == 0 || record.engine_pid == 0 || !record.binary.is_absolute() {
         return Err(AppError::internal("桌面共享连接内容无效。"));
     }
-    // 内部 serve 入口也不能附加任意全局 CLI；后端必须来自桌面安装目录的 resources。
+    // 加载桌面记录时不能附加任意全局 CLI；后端必须来自桌面安装目录的 resources。
     if !is_bundled_binary(&record.binary) {
         return Err(AppError::internal(
             "共享后端必须来自 Codex App 的 resources 目录。",
@@ -642,12 +642,12 @@ pub async fn desktop_command(
             | windows_sys::Win32::System::Threading::DETACHED_PROCESS,
     );
     #[cfg(target_os = "macos")]
-    // 独立进程组避免终端的 Ctrl+C 同时传到 Codex 桌面和运行中的任务。
+    // 独立进程组避免主机进程组的退出信号中断桌面及运行中的任务。
     command.process_group(0).env_remove("ELECTRON_RUN_AS_NODE");
     Ok(command)
 }
 
-/// 内部适配器和桌面保留独立进程组；用户关闭网页终端不会结束桌面及其后端。
+/// 内部适配器和桌面保留独立进程组；退出主机窗口不会结束桌面及其后端。
 pub async fn prepare(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
     tokio::fs::create_dir_all(runtime).await?;
     let runtime = tokio::fs::canonicalize(runtime).await?;
@@ -721,7 +721,6 @@ async fn recover_connection<T, F: std::future::Future<Output = Result<T>>>(
 /// 只有桌面退出后才删除当前指针，历史会话目录保留，随后仍走正常共享启动与握手流程。
 async fn restart(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
     let installation = check().await?;
-    println!("\n  🔄 好的，正在帮你重启 Codex App……");
     crate::desktop_process::stop(&installation.executable).await?;
     assert_desktop_stopped(&installation)?;
     match tokio::fs::remove_file(runtime.join("desktop-current.json")).await {
@@ -733,7 +732,6 @@ async fn restart(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
             ))
         }
     }
-    println!("  ✨ 正在重新打开桌面，连接就绪后会继续进入工作台。\n");
     start_desktop(runtime, exe, &installation).await
 }
 

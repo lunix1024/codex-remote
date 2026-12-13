@@ -1,6 +1,6 @@
 import 'api.dart';
 
-/// 与网页版采用相同的目录身份规则：Windows 统一分隔符与大小写，POSIX 保留原文。
+/// 按主机系统统一目录身份规则：Windows 统一分隔符与大小写，POSIX 保留原文。
 /// 不解析父目录、符号链接或 ..，防止把不同工作目录误标成同一个项目。
 String? _pathIdentity(dynamic value) {
   if (value is! String || value.isEmpty) return null;

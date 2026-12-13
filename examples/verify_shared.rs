@@ -76,11 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gateway = tokio::spawn(server::run(
         server::Config {
             runtime: gateway_runtime.clone(),
-            host: "127.0.0.1".into(),
-            port,
             tls: None,
-            web_enabled: false,
-            open_browser: false,
             password: None,
         },
         record,
@@ -141,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     // 使用测试自己创建的文件验证真实 App 文件协议，不读取用户附件或发送模型任务。
-    // 中文与空格路径经查询参数编码，确保手机拿到的内容来自主机而非浏览器本地磁盘。
+    // 中文与空格路径经查询参数编码，确保手机拿到的内容来自指定的主机文件。
     let attachment_dir = directory.path().join("附件验证");
     tokio::fs::create_dir(&attachment_dir).await?;
     let text_path = attachment_dir.join("说明 文件.txt");

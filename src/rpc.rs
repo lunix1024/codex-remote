@@ -179,9 +179,9 @@ impl Rpc {
         .map_err(|_| AppError::new(503, "连接桌面后端超时"))?
         .map_err(|_| AppError::new(503, "无法连接桌面后端"))?;
         let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let init_id = format!("web-init-{epoch}");
+        let init_id = format!("host-init-{epoch}");
         socket.send(Message::Text(json!({ "id":init_id, "method":"initialize", "params": {
-            "clientInfo": {"name":"codex_remote_web", "title":"Codex 远程操作端", "version":env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name":"codex_remote_host", "title":"Codex Remote", "version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true,"requiredHumanApproval":true}
         }}).to_string().into())).await.map_err(|_| AppError::new(503, "桌面初始化发送失败"))?;
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -294,7 +294,7 @@ impl Rpc {
             .filter(|_| self.connected())
             .ok_or_else(|| AppError::new(503, "Codex 尚未连接"))?;
         let id = format!(
-            "web-{epoch}-{}",
+            "host-{epoch}-{}",
             self.inner.serial.fetch_add(1, Ordering::SeqCst)
         );
         let (sender, receiver) = oneshot::channel();

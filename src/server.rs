@@ -33,31 +33,25 @@ use tokio_stream::wrappers::ReceiverStream;
 /// 监听器由启动入口提前绑定，确保端口冲突在打开桌面前被发现。
 pub struct Config {
     pub runtime: PathBuf,
-    pub host: String,
-    pub port: u16,
     pub tls: Option<(PathBuf, PathBuf)>,
-    /// 默认主机只向 APP 提供 API；显式启用后才向浏览器提供内嵌网页及静态资源。
-    pub web_enabled: bool,
-    pub open_browser: bool,
     /// None 表示本次启动生成随机口令；固定值由入口解析，网关不再隐式读取环境。
     pub password: Option<String>,
 }
 
 #[derive(Clone)]
-struct WebState {
+struct ApiState {
     auth: Arc<Auth>,
     bridge: Arc<Bridge>,
     operations: Arc<OperationStore>,
     uploads: Arc<crate::uploads::UploadStore>,
     download_streams: Arc<tokio::sync::Semaphore>,
     secure: bool,
-    web_enabled: bool,
     host_name: String,
     session_changed: Arc<Notify>,
     stopping: watch::Receiver<bool>,
 }
 
-impl WebState {
+impl ApiState {
     async fn status(&self) -> Value {
         let mut status = self.bridge.status().await;
         status["hostName"] = Value::String(self.host_name.clone());
@@ -163,7 +157,7 @@ fn download_response(body: Body, size: u64, path: &str) -> Result<Response> {
 }
 
 /// SSE 每个连接使用独立有界队列；失去事件时要求重新读取快照，不补发写操作。
-async fn events(state: WebState, session_cookie: String, timeline: bool) -> Response {
+async fn events(state: ApiState, session_cookie: String, timeline: bool) -> Response {
     let mut incoming = state.bridge.subscribe();
     let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     tokio::spawn(async move {
@@ -218,7 +212,7 @@ async fn events(state: WebState, session_cookie: String, timeline: bool) -> Resp
             if *stopping.borrow() || !state.auth.authenticated(&session_cookie).await {
                 break;
             }
-            // 慢客户端不能无限占用内存；关闭流后浏览器会重新建立连接并校准历史。
+            // 慢客户端不能无限占用内存；关闭流后 App 会重新建立连接并校准历史。
             if sender
                 .try_send(Ok(Event::default().data(value.to_string())))
                 .is_err()
@@ -232,7 +226,13 @@ async fn events(state: WebState, session_cookie: String, timeline: bool) -> Resp
         .into_response()
 }
 
-async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result<Response> {
+async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result<Response> {
+    // 主机只提供 App 接口。非 API 路径统一返回 JSON 404，连同 HEAD 和带查询参数的
+    // 请求一起在鉴权与查询解析前结束，避免暴露文件或让不存在的路径要求用户登录。
+    if !request.uri().path().starts_with("/api/") {
+        return Err(AppError::new(404, "接口不存在"));
+    }
+    verify_origin(request.headers(), state.secure)?;
     let path = request.uri().path().to_string();
     let query: Value = Value::Object(
         url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
@@ -240,45 +240,6 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
             .collect(),
     );
     let method = request.method().as_str().to_string();
-    if !path.starts_with("/api/") {
-        // APP 直接调用 /api/，不需要下载网页。默认在静态资源匹配前拒绝整个网页入口，
-        // 同时关闭首页、脚本和样式，避免只是不打开浏览器但仍然对外提供完整网页。
-        if !state.web_enabled {
-            return Err(AppError::new(404, "当前仅提供 APP 连接，网页入口未开启。"));
-        }
-        if method != "GET" && method != "HEAD" {
-            return Err(AppError::new(405, "不支持此请求方法"));
-        }
-        // 编译时嵌入固定三份静态资源，任何 URL 都无法读取运行记录、源码或主机文件。
-        let (bytes, content_type): (&'static [u8], &str) = match path.as_str() {
-            "/" | "/index.html" => (
-                include_bytes!("../public/index.html"),
-                "text/html; charset=utf-8",
-            ),
-            "/app.js" => (
-                include_bytes!("../public/app.js"),
-                "text/javascript; charset=utf-8",
-            ),
-            "/styles.css" => (
-                include_bytes!("../public/styles.css"),
-                "text/css; charset=utf-8",
-            ),
-            _ => return Err(AppError::new(404, "页面不存在")),
-        };
-        let mut response = Response::new(if method == "HEAD" {
-            Body::empty()
-        } else {
-            Body::from(bytes)
-        });
-        response
-            .headers_mut()
-            .insert("content-type", HeaderValue::from_str(content_type).unwrap());
-        response
-            .headers_mut()
-            .insert("cache-control", HeaderValue::from_static("no-cache"));
-        return Ok(response);
-    }
-    verify_origin(request.headers(), state.secure)?;
     let session_cookie = cookie(request.headers());
     if path == "/api/session" && method == "GET" {
         return Ok(json_response(
@@ -668,7 +629,7 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
                     _ => return Err(AppError::new(400, "附件列表格式无效")),
                 };
                 let uploads = state.uploads.clone();
-                // 空附件保持旧台账指纹，旧网页重试已有操作仍能命中原结果。
+                // 空附件保持旧台账指纹，客户端重试已有操作仍能命中原结果。
                 let mut payload = json!({"action":"send","id":id,"text":text,"expectedTurnId":expected_turn,"expectedControlTarget":target});
                 if !attachment_ids.is_empty() {
                     payload["attachments"] = json!(attachment_ids);
@@ -765,7 +726,7 @@ fn percent_decode(value: &str) -> Result<String> {
 }
 
 async fn handle(
-    State(state): State<WebState>,
+    State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response {
@@ -779,9 +740,13 @@ async fn handle(
         HeaderValue::from_static("nosniff"),
     );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    // Radix 浮层定位、滚动锁定和 ScrollArea 会写入动态样式，自托管字体内嵌为 data URI。
-    // 仅允许内联样式；脚本与接口继续限于本机来源，Markdown 不接收原始 HTML。
-    headers.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; img-src 'self' data: blob: http: https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    // 接口响应无需执行脚本或渲染页面，意外在浏览器中打开附件也不允许加载外部资源。
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ),
+    );
     if !headers.contains_key("cache-control") {
         headers.insert("cache-control", HeaderValue::from_static("no-store"));
     }
@@ -799,7 +764,7 @@ pub async fn run(
 }
 
 /// 窗口直接接收已完成鉴权初始化的连接链接，不读取日志或重复生成口令。
-/// 回调只在桌面连接成功且即将监听时执行一次；原命令行和测试入口继续使用 run。
+/// 回调只在桌面连接成功且即将监听时执行一次；无需通知的测试入口继续使用 run。
 pub async fn run_with_ready(
     config: Config,
     attached: AttachedConnection,
@@ -818,10 +783,8 @@ pub async fn run_with_ready(
         None
     };
     let (auth, password) = Auth::open_with_password(&config.runtime, config.password).await?;
-    // 地址也在创建连接和后台任务前检查，配置错误不会留下轮询或关闭等待任务。
-    let address = login_address(&config.host, config.port, tls.is_some(), &password)?;
-    // 使用已绑定的地址族筛选网卡，避免将 IPv6 地址打印给只监听 IPv4 的服务。
-    // 枚举失败不影响服务启动，至少仍显示可以在本机打开的登录链接。
+    // 以已绑定的套接字为准，避免重复解析主机名或展示实际未监听的端口和地址族。
+    // 枚举失败不影响服务启动，通配监听至少仍保留本机回环链接。
     let bound = listener.local_addr()?;
     let interfaces = match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces
@@ -830,14 +793,17 @@ pub async fn run_with_ready(
             .filter(|interface| interface.is_oper_up())
             .map(|interface| interface.ip())
             .collect(),
-        Err(_) => {
-            eprintln!("无法枚举本机网卡，请使用主机实际 IP 和监听端口访问。");
-            Vec::new()
-        }
+        Err(_) => Vec::new(),
     };
     let addresses = access_hosts(bound.ip(), interfaces)
-        .iter()
-        .map(|host| login_address(&host.to_string(), bound.port(), tls.is_some(), &password))
+        .into_iter()
+        .map(|host| {
+            login_address(
+                SocketAddr::new(host, bound.port()),
+                tls.is_some(),
+                &password,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     drop(password);
     let operations = OperationStore::open(config.runtime.join("operations.json")).await?;
@@ -849,14 +815,13 @@ pub async fn run_with_ready(
         return Err(error);
     }
     let (stopping_tx, stopping_rx) = watch::channel(false);
-    let state = WebState {
+    let state = ApiState {
         auth,
         bridge: bridge.clone(),
         operations,
         uploads,
         download_streams: Arc::new(tokio::sync::Semaphore::new(2)),
         secure: tls.is_some(),
-        web_enabled: config.web_enabled,
         host_name: hostname::get()
             .unwrap_or_default()
             .to_string_lossy()
@@ -884,26 +849,8 @@ pub async fn run_with_ready(
             }
         }
     });
-    println!("\n  ✨ Codex Remote · 已就绪，开工吧！\n");
-    if config.web_enabled {
-        println!("  🌐 网页访问已开启，本机链接：\n     {address}\n");
-    } else {
-        println!("  📱 APP 连接已就绪，将下方链接粘贴到 APP 的主机地址即可。\n");
-    }
-    println!("  📱 当前监听网卡的访问链接（可直接粘贴到 APP）：");
-    for address in &addresses {
-        println!("     {address}");
-    }
-    println!("     其他设备请选择可互通的局域网或 VPN 地址；连接仍受网络与防火墙影响。\n");
-    println!("  💡 保持这个窗口开启，就能随时远程操作。");
-    println!("     按 Ctrl+C 停止连接服务，桌面任务会继续运行。\n");
-    if config.web_enabled && config.open_browser {
-        open_browser(&address);
-    }
-    ready(addresses.clone());
-    // 启动链接只用于终端与打开浏览器，长期运行的鉴权状态不持有该明文链接。
-    drop(address);
-    drop(addresses);
+    // 将带口令的链接直接移交给主机窗口，不在网关长期运行的任务中保留副本。
+    ready(addresses);
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let result = if let Some(tls) = tls {
         axum_server::from_tcp_rustls(listener, tls)
@@ -924,7 +871,7 @@ pub async fn run_with_ready(
 
 /// 通配监听时列出同地址族的全部本机单播 IP，包含局域网、VPN 和虚拟网卡。
 /// 指定网卡时只列出真正绑定的地址，不宣称其他网卡也能接收连接；排序去重保证输出稳定。
-/// IPv6 链路本地地址需要作用域编号，普通浏览器链接无法通用表达，因此不生成误导链接。
+/// IPv6 链路本地地址需要作用域编号，手机无法直接复用，因此不生成误导链接。
 fn access_hosts(bound: IpAddr, interfaces: Vec<IpAddr>) -> Vec<IpAddr> {
     if !bound.is_unspecified() {
         return vec![bound];
@@ -947,70 +894,17 @@ fn access_hosts(bound: IpAddr, interfaces: Vec<IpAddr>) -> Vec<IpAddr> {
     hosts
 }
 
-/// 自动登录口令放入 URL 片段，浏览器不会把它随静态页面请求发送给服务器。
-/// 表单编码必须与浏览器 URLSearchParams 对称，保证中文、空格和 & + # 等字符不被改写。
-fn login_address(host: &str, port: u16, secure: bool, password: &str) -> Result<String> {
-    let host = match host {
-        "0.0.0.0" => "127.0.0.1",
-        "::" => "::1",
-        other => other,
-    };
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    let address = format!(
-        "{}://{}:{}",
-        if secure { "https" } else { "http" },
-        host,
-        port
-    );
+/// 手机 App 从 URL 片段中解析口令，不把口令放入请求路径或查询参数。
+/// SocketAddr 自动为 IPv6 地址补方括号，片段沿用与 App 对称的表单编码。
+fn login_address(endpoint: SocketAddr, secure: bool, password: &str) -> Result<String> {
+    let address = format!("{}://{endpoint}", if secure { "https" } else { "http" });
     let mut address = url::Url::parse(&address)
-        .map_err(|_| AppError::new(400, "网页地址格式不正确，请检查 --host 和 --port。"))?;
+        .map_err(|_| AppError::new(400, "连接地址格式不正确，请检查监听地址和端口。"))?;
     let fragment = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("token", password)
         .finish();
     address.set_fragment(Some(&fragment));
     Ok(address.into())
-}
-
-fn open_browser(address: &str) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        // 通过系统 URL 关联打开默认浏览器，目标始终是上方生成的 HTTP(S) 链接。
-        // 不启动 explorer.exe，也不传目录或 shell 命令，避免资源管理器解释失败后弹出文件夹。
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = address.encode_utf16().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if result as isize <= 32 {
-            eprintln!("请手动打开网页：{address}");
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn cr_open_browser(address: *const std::ffi::c_char) -> std::ffi::c_int;
-        }
-        // 系统直接接收 URL，带口令的片段不会出现在其他进程的命令行里。
-        if !std::ffi::CString::new(address)
-            .is_ok_and(|url| unsafe { cr_open_browser(url.as_ptr()) != 0 })
-        {
-            eprintln!("无法打开默认浏览器，请使用本机连接链接。");
-        }
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    eprintln!("请手动打开网页：{address}");
 }
 
 #[cfg(test)]
@@ -1057,11 +951,12 @@ mod tests {
     fn login_link_round_trips_special_passwords_without_query_secrets() {
         let password = "青春出发 密码&+?#%= /2026";
         for (host, secure, expected_host) in [
-            ("0.0.0.0", false, "127.0.0.1"),
-            ("::", true, "[::1]"),
+            ("127.0.0.1", false, "127.0.0.1"),
+            ("::1", true, "[::1]"),
             ("192.168.1.10", false, "192.168.1.10"),
         ] {
-            let address = login_address(host, 3210, secure, password).unwrap();
+            let endpoint = SocketAddr::new(host.parse().unwrap(), 3210);
+            let address = login_address(endpoint, secure, password).unwrap();
             let parsed = url::Url::parse(&address).unwrap();
             assert_eq!(parsed.host_str(), Some(expected_host));
             assert_eq!(parsed.scheme(), if secure { "https" } else { "http" });

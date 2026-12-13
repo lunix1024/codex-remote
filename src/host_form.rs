@@ -1,9 +1,6 @@
 //! 原生连接配置表单控制器。读取和保存通过数据层完成，窗口线程只管理输入与状态。
 //! 保存成功后才停止旧服务；等待旧线程释放端口后再启动，整个过程不关闭 Codex 桌面。
-use super::super::{
-    host_settings::{self, Document, Draft, Failure, Field},
-    EnvironmentConfig,
-};
+use super::super::host_settings::{self, Document, Draft, Failure, Field};
 use super::*;
 use std::path::PathBuf;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -12,8 +9,6 @@ pub(super) const HOST: usize = 120;
 pub(super) const PORT: usize = 121;
 pub(super) const PASSWORD: usize = 122;
 pub(super) const REVEAL: usize = 123;
-pub(super) const WEB: usize = 124;
-pub(super) const OPEN: usize = 125;
 pub(super) const SAVE: usize = 126;
 pub(super) const RELOAD: usize = 127;
 pub(super) const MESSAGE: i32 = 251;
@@ -28,8 +23,6 @@ pub(super) struct Editor {
     pub directory: PathBuf,
     pub document: Option<Document>,
     pub phase: Phase,
-    pub web: bool,
-    pub open: bool,
     pub revealed: bool,
     pub error: Option<Field>,
     pub restart_requested: bool,
@@ -42,8 +35,6 @@ impl Editor {
             directory,
             document: None,
             phase: Phase::Idle,
-            web: false,
-            open: false,
             revealed: false,
             error: None,
             restart_requested: false,
@@ -54,19 +45,26 @@ impl Editor {
     pub fn busy(&self) -> bool {
         self.phase != Phase::Idle
     }
+
+    fn recovering(&self) -> bool {
+        self.document.as_ref().is_some_and(Document::needs_recovery)
+    }
 }
 
 pub(super) unsafe fn load(w: &mut Window, force: bool) {
     w.visual.navigate(visual::Page::Configuration);
-    if w.form.document.is_some() && !force {
+    // 用户从故障页重试后，旧设置可能已成功导入。重新进入空白恢复页时重新读取，
+    // 但有真实编辑的草稿仍须保留，除非用户明确同意重新加载。
+    if w.form.document.is_some() && !force && (!w.form.recovering() || changed(w)) {
         w.layout();
         return;
     }
     if w.form.busy() {
         return;
     }
-    let environment = EnvironmentConfig::current();
-    match Document::load(&w.form.directory, &w.args, environment) {
+    // 只有编辑页允许在设置缺失或损坏时提供待确认的默认值。启动线程仍严格读取，
+    // 用户点下确认前，不写盘、不使用默认值开启监听。
+    match Document::for_editing(&w.form.directory) {
         Ok(document) => populate(w, document),
         Err(error) => {
             show_failure(w, error);
@@ -78,6 +76,7 @@ pub(super) unsafe fn load(w: &mut Window, force: bool) {
 
 unsafe fn populate(w: &mut Window, document: Document) {
     conceal(w);
+    // 标题在创建控件时已固定，刷新只替换三个可编辑值。口令始终先遮挡，再写回控件。
     for (id, value) in [
         (HOST, document.values.host.clone()),
         (PORT, document.values.port.to_string()),
@@ -88,61 +87,28 @@ unsafe fn populate(w: &mut Window, document: Document) {
     ] {
         SetWindowTextW(GetDlgItem(w.hwnd, id as i32), wide(value).as_ptr());
     }
-    w.form.web = document.values.web;
-    w.form.open = document.values.open;
-    let locked = &document.overrides;
-    SetWindowTextW(
-        GetDlgItem(w.hwnd, 240),
-        wide(if locked.host {
-            "监听地址（只读）"
-        } else {
-            "监听地址"
-        })
-        .as_ptr(),
+    SendMessageW(
+        GetDlgItem(w.hwnd, PASSWORD as i32),
+        EM_SETCUEBANNER,
+        1,
+        wide("留空则每次启动自动生成").as_ptr() as isize,
     );
-    SetWindowTextW(
-        GetDlgItem(w.hwnd, 241),
-        wide(if locked.port {
-            "端口（只读）"
-        } else {
-            "端口"
-        })
-        .as_ptr(),
-    );
-    SetWindowTextW(
-        GetDlgItem(w.hwnd, 242),
-        wide(if locked.password {
-            "固定访问口令（只读）"
-        } else {
-            "固定访问口令（可选）"
-        })
-        .as_ptr(),
-    );
-    for (id, locked, title) in [
-        (247, locked.web, "网页访问"),
-        (249, locked.open, "启动时打开网页"),
-    ] {
-        SetWindowTextW(
-            GetDlgItem(w.hwnd, id),
-            wide(if locked {
-                format!("{title}（只读）")
-            } else {
-                title.to_owned()
-            })
-            .as_ptr(),
-        );
-    }
-    let note = if locked.any() {
-        "标有“只读”的项目由启动参数或环境变量控制。"
-    } else {
-        ""
-    };
+    note(w, document.values.password.is_some());
     w.form.document = Some(document);
     w.form.error = None;
-    visual::form_message(w, note, false);
+    draft_message(w);
     sync(w);
 }
 
+/// 说明应与用户将要保存的口令策略一致，固定口令不会每次重启都随机变化。
+unsafe fn note(w: &Window, fixed: bool) {
+    let message = if fixed {
+        "重启时手机会断开。地址或口令更改后，请用手机重新扫码。"
+    } else {
+        "重启后会生成新口令，旧链接将失效。请用手机重新扫码。"
+    };
+    SetWindowTextW(GetDlgItem(w.hwnd, 244), wide(message).as_ptr());
+}
 pub(super) unsafe fn conceal(w: &mut Window) {
     w.form.revealed = false;
     SendMessageW(
@@ -155,59 +121,54 @@ pub(super) unsafe fn conceal(w: &mut Window) {
     InvalidateRect(GetDlgItem(w.hwnd, PASSWORD as i32), null(), 0);
 }
 
+/// 直接对比原生编辑框和加载时的快照。即使输入后又改回原值也不会误触重启或丢弃提示。
+pub(super) unsafe fn changed(w: &Window) -> bool {
+    let Some(document) = &w.form.document else {
+        return false;
+    };
+    let values = &document.values;
+    visual::text(GetDlgItem(w.hwnd, HOST as i32)) != values.host
+        || visual::text(GetDlgItem(w.hwnd, PORT as i32)) != values.port.to_string()
+        || visual::text(GetDlgItem(w.hwnd, PASSWORD as i32))
+            != values.password.as_deref().unwrap_or("")
+}
+
+/// 恢复模式允许直接采纳默认值。离开页面仍只比较三个实际字段，未编辑时无需确认放弃。
+unsafe fn can_save(w: &Window) -> bool {
+    w.form.recovering() || changed(w)
+}
+
+unsafe fn draft_message(w: &Window) {
+    if w.form.recovering() {
+        visual::form_message(w, "原设置未载入，请核对监听地址、端口和口令后保存。", true);
+    } else if changed(w) {
+        visual::form_message(w, "有未保存的更改。", false);
+    } else {
+        visual::form_message(w, "", false);
+    }
+}
+
 pub(super) unsafe fn sync(w: &Window) {
     let busy = w.form.busy() || w.connection.busy();
-    let document = w.form.document.as_ref();
+    // 未成功读取设置时没有可供比较的快照。此时允许重试读取，防止空表单覆盖已有值。
+    let loaded = w.form.document.is_some();
     for (id, editable) in [
-        (HOST, document.is_some_and(|d| !d.overrides.host)),
-        (PORT, document.is_some_and(|d| !d.overrides.port)),
-        (PASSWORD, document.is_some_and(|d| !d.overrides.password)),
-        (WEB, document.is_some_and(|d| !d.overrides.web)),
-        (
-            OPEN,
-            document.is_some_and(|d| !d.overrides.open) && w.form.web,
-        ),
+        (HOST, loaded),
+        (PORT, loaded),
+        (PASSWORD, loaded),
         (
             REVEAL,
-            GetWindowTextLengthW(GetDlgItem(w.hwnd, PASSWORD as i32)) > 0,
+            loaded && GetWindowTextLengthW(GetDlgItem(w.hwnd, PASSWORD as i32)) > 0,
         ),
-        (SAVE, document.is_some()),
+        (SAVE, can_save(w)),
         (RELOAD, true),
     ] {
         EnableWindow(GetDlgItem(w.hwnd, id as i32), (!busy && editable) as i32);
     }
-    for (id, checked, name) in [
-        (WEB, w.form.web, "网页访问"),
-        (OPEN, w.form.open, "启动时打开网页"),
-    ] {
-        let handle = GetDlgItem(w.hwnd, id as i32);
-        SetPropW(
-            handle,
-            wide("remote-checked").as_ptr(),
-            checked as usize as HANDLE,
-        );
-        SetWindowTextW(
-            handle,
-            wide(format!(
-                "{name}：{}",
-                if checked { "已开启" } else { "已关闭" }
-            ))
-            .as_ptr(),
-        );
-        InvalidateRect(handle, null(), 0);
-    }
-    SetWindowTextW(
-        GetDlgItem(w.hwnd, 250),
-        wide(if !w.form.web {
-            "开启网页访问后可用"
-        } else {
-            "服务就绪后打开本机网页"
-        })
-        .as_ptr(),
-    );
     SetWindowTextW(
         GetDlgItem(w.hwnd, SAVE as i32),
         wide(match w.form.phase {
+            Phase::Idle if w.form.recovering() && w.stop.is_none() => "保存并启动服务",
             Phase::Idle => "保存并重启服务",
             Phase::Saving => "正在保存…",
             Phase::Restarting => "正在重启服务…",
@@ -228,11 +189,14 @@ pub(super) unsafe fn input_changed(w: &mut Window, id: usize, notification: usiz
     }
     if notification == EN_CHANGE as usize && !w.form.busy() {
         w.form.error = None;
-        visual::form_message(w, "有未保存的更改。", false);
+        draft_message(w);
+        if id == PASSWORD {
+            let fixed = GetWindowTextLengthW(GetDlgItem(w.hwnd, PASSWORD as i32)) > 0;
+            note(w, fixed);
+        }
         sync(w);
         InvalidateRect(w.hwnd, null(), 0);
     }
-    let _ = id;
 }
 
 pub(super) unsafe fn command(w: &mut Window, id: usize) {
@@ -241,7 +205,7 @@ pub(super) unsafe fn command(w: &mut Window, id: usize) {
     }
     match id {
         RELOAD => load(w, true),
-        SAVE => save(w),
+        SAVE => save(w, false),
         REVEAL => {
             w.form.revealed = !w.form.revealed;
             SendMessageW(
@@ -256,28 +220,14 @@ pub(super) unsafe fn command(w: &mut Window, id: usize) {
             );
             InvalidateRect(GetDlgItem(w.hwnd, PASSWORD as i32), null(), 0);
         }
-        WEB => {
-            w.form.web = !w.form.web;
-            if !w.form.web {
-                w.form.open = false;
-            }
-            w.form.error = None;
-            visual::form_message(w, "有未保存的更改。", false);
-            sync(w);
-        }
-        OPEN => {
-            if w.form.web {
-                w.form.open = !w.form.open;
-                w.form.error = None;
-                visual::form_message(w, "有未保存的更改。", false);
-                sync(w);
-            }
-        }
         _ => {}
     }
 }
 
-unsafe fn save(w: &mut Window) {
+pub(super) unsafe fn save(w: &mut Window, confirmed: bool) {
+    if w.form.busy() || w.connection.busy() || w.closing || !can_save(w) {
+        return;
+    }
     let Some(document) = w.form.document.clone() else {
         return;
     };
@@ -285,8 +235,6 @@ unsafe fn save(w: &mut Window) {
         host: visual::text(GetDlgItem(w.hwnd, HOST as i32)),
         port: visual::text(GetDlgItem(w.hwnd, PORT as i32)),
         password: visual::text(GetDlgItem(w.hwnd, PASSWORD as i32)),
-        web: w.form.web,
-        open: w.form.open,
     };
     let values = match document.validate(&draft) {
         Ok(values) => values,
@@ -295,7 +243,29 @@ unsafe fn save(w: &mut Window) {
             return;
         }
     };
+    // 校验错误先在原字段旁反馈。只有用户确认断开手机后，才执行预检和原子保存。
     conceal(w);
+    if !confirmed {
+        if document.needs_recovery() {
+            // 恢复时即使完全未编辑也必须先确认，不能把损坏的设置静默替换为默认值。
+            visual::ask(
+                w,
+                SAVE,
+                "保存并启用新设置？",
+                "原设置未载入。确认后会用当前地址、端口和口令替换原设置，并启动服务。",
+                "保存并启用",
+            );
+        } else {
+            visual::ask(
+                w,
+                SAVE,
+                "保存并重启服务？",
+                &visual::text(GetDlgItem(w.hwnd, 244)),
+                "保存并重启",
+            );
+        }
+        return;
+    }
     w.form.phase = Phase::Saving;
     w.form.error = None;
     visual::form_message(w, "正在校验监听地址并保存配置…", false);
@@ -317,7 +287,6 @@ pub(super) unsafe fn show_failure(w: &mut Window, error: Failure) {
         Field::Host => HOST,
         Field::Port => PORT,
         Field::Password => PASSWORD,
-        Field::Web => WEB,
         Field::General => SAVE,
     };
     SetFocus(GetDlgItem(w.hwnd, id as i32));
@@ -335,6 +304,7 @@ pub(super) unsafe fn saved(w: &mut Window, result: std::result::Result<Document,
                 w.form.phase = Phase::Idle;
             } else {
                 w.form.phase = Phase::Restarting;
+                w.visual.navigate(visual::Page::Connection);
                 visual::form_message(w, "配置已保存，正在重启连接服务…", false);
                 if w.stop.is_some() {
                     w.form.restart_requested = true;

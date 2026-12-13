@@ -1,4 +1,4 @@
-//! 会话控制与网页事件的业务层。控制权只来自当前 app-server 的 loaded 快照，
+//! 会话控制与移动端事件的业务层。控制权只来自当前 app-server 的 loaded 快照，
 //! 仅打开详情时尝试恢复未加载历史；审批与追加均绑定连接代次和目标轮次。
 use crate::{
     attachments::{self, Attachment},
@@ -165,7 +165,7 @@ impl Bridge {
                     }
                     Ok(RpcEvent::Message(epoch, message)) => bridge.receive(epoch, message).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // 请求消息被丢弃后不能继续沿用旧控制状态；清空并要求浏览器重新读取。
+                        // 请求消息被丢弃后不能继续沿用旧控制状态；清空并要求 App 重新读取。
                         bridge.reset(bridge.rpc.epoch()).await;
                         bridge.emit(json!({"kind":"resync"}));
                     }
@@ -297,7 +297,7 @@ impl Bridge {
             return;
         }
         if let Some(rpc_id) = message.get("id") {
-            // 宿主认证等无 threadId 请求不会发送到浏览器，避免泄漏凭据或产生越权入口。
+            // 宿主认证等无 threadId 请求不会发送到 App，避免泄漏凭据或产生越权入口。
             let Some(thread_id) = params["threadId"].as_str().filter(|id| !id.is_empty()) else {
                 return;
             };
@@ -534,7 +534,7 @@ impl Bridge {
             }
         }
         // 历史接口可能没有项目 ID；把 Git 登记的 Worktree 纳入公共根目录，
-        // 让 App、网页展示和 Catalog 目录筛选取得同一份关联信息。
+        // 让 App 展示和 Catalog 目录筛选取得同一份关联信息。
         // 辅助读取最多并发四个项目，避免项目较多时同时启动大量 Git 进程。
         let data = stream::iter(data)
             .map(crate::project_roots::enrich)
@@ -779,7 +779,7 @@ impl Bridge {
         } else {
             None
         };
-        // 新客户端显式请求增强摘要，旧网页与旧客户端保持原来的列表读取成本。
+        // 新客户端显式请求增强摘要，旧客户端保持原来的列表读取成本。
         let activity = options["activity"] == "1" || options["activity"] == true;
         let page = self.catalog.list(options, project.as_ref()).await?;
         // 整页共享补充读取预算；慢主机仍先返回列表，下次刷新再补齐尚未取得的摘要。
@@ -802,7 +802,7 @@ impl Bridge {
         self.subscribe_thread(id, false).await
     }
 
-    /// 手机和网页打开详情时才允许主动恢复。复用每个会话的订阅锁，让多端同时
+    /// 手机打开详情时才允许主动恢复。复用每个会话的订阅锁，让多端同时
     /// 打开、桌面通知触发的刷新以及列表订阅共用一次成功的 resume。
     async fn subscribe_thread(&self, id: &str, open_history: bool) -> Result<()> {
         {
@@ -1318,7 +1318,7 @@ impl Bridge {
         if target == "desktop" {
             return Err(AppError::new(
                 409,
-                "旧桌面连接已停用，请通过本项目入口启动桌面并刷新网页后确认发送",
+                "旧桌面连接已停用，请在电脑上重新启动 Codex Remote，再回到手机刷新会话后确认发送",
             ));
         }
         if target != "shared" {
@@ -2106,7 +2106,7 @@ mod tests {
         let (rpc, _, calls, task) = test_support::mock(|method, params| {
             let result = match method {
                 "thread/start" => {
-                    // 这是模拟上游默认目录，不是测试或网页端注入的工作目录。
+                    // 这是模拟上游默认目录，不是测试或客户端注入的工作目录。
                     assert_eq!(params, &json!({"approvalsReviewer":"auto_review","approvalPolicy":"on-request"}));
                     json!({"thread":{"id":"unassigned","projectId":null,"cwd":"D:/app-server-default","status":{"type":"idle"}}})
                 }

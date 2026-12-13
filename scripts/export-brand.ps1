@@ -1,5 +1,4 @@
-# 安卓独立使用选定的像素天线。传入 -AppOnly 时只读写 APP 内的图标资源，
-# 默认全量导出时也分开读取母版，避免以后更新其他端的图标时覆盖安卓的选择。
+# 桌面主机与安卓共用 B 版像素天线母版。只更新 App 时不覆盖桌面图标。
 param([switch]$AppOnly)
 
 [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -31,26 +30,16 @@ function Export-BrandPng {
     }
 }
 
-if (-not $AppOnly) {
-    $icon = [System.Drawing.Bitmap]::new((Join-Path $projectRoot 'assets/brand/icon.png'))
-    try {
-        $iconRegion = [System.Drawing.Rectangle]::new(0, 0, $icon.Width, $icon.Height)
-        Export-BrandPng $icon $iconRegion 128 'assets/brand/icon-preview.png'
-        Export-BrandPng $icon $iconRegion 48 'web/src/assets/favicon.png'
-        Export-BrandPng $icon $iconRegion 128 'web/src/assets/brand-mark.png'
-    } finally {
-        $icon.Dispose()
-    }
-
-    # Windows EXE 和任务栏沿用原有母版与多尺寸导出流程。
-    & (Join-Path $PSScriptRoot 'export-windows-icon.ps1')
-}
-
 # 使用用户选定的 B 版原图作为唯一来源。设计稿不加入 Flutter 的资源清单，
 # APK 仅携带页面实际使用的缩略图与安卓系统按密度选择的桌面图标。
 $icon = [System.Drawing.Bitmap]::new((Join-Path $projectRoot 'APP/design/logo/2026-12-14/icon-b.png'))
 try {
     $iconRegion = [System.Drawing.Rectangle]::new(0, 0, $icon.Width, $icon.Height)
+    if (-not $AppOnly) {
+        # 桌面程序自带资源，不依赖安装目录下存在 Flutter 工程或原型文件。
+        Export-BrandPng $icon $iconRegion 192 'assets/brand/host-logo.png'
+        & (Join-Path $PSScriptRoot 'export-windows-icon.ps1')
+    }
     # 最大显示尺寸为 48dp，按四倍屏幕密度导出，圆角交给 Flutter 组件处理。
     Export-BrandPng $icon $iconRegion 192 'APP/assets/brand/mark.png'
 

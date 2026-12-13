@@ -1,4 +1,4 @@
-//! 主机按钮图标：复用网页端已有的 Lucide 原始路径，由 GDI+ 按实际 DPI 矢量绘制。
+//! 主机按钮图标：离线嵌入 Lucide 原始路径，由 GDI+ 按实际 DPI 矢量绘制。
 //! 图标颜色跟随按钮文字，保持普通、悬停、选中、禁用和主操作反白状态一致。
 #[path = "host_icon_data.rs"]
 mod data;
@@ -8,7 +8,6 @@ use windows_sys::Win32::Graphics::GdiPlus::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
-    Connection,
     Settings,
     Start,
     Stop,
@@ -24,9 +23,18 @@ pub(super) enum Icon {
     Reload,
     Power,
     Globe,
-    ExternalLink,
     Network,
     Loading,
+    Monitor,
+    Sun,
+    Moon,
+    Wifi,
+    Lock,
+    Info,
+    Expand,
+    Alert,
+    Radio,
+    Unplug,
 }
 
 /// 数据已在导出时展开圆弧；绘制不解析 SVG，也不加载字体或访问磁盘。
@@ -74,17 +82,6 @@ pub(super) unsafe fn draw(
                 GdipClosePathFigure(path);
             }
         }
-    }
-    // 停止操作使用实心方块，符合媒体控制的通用语义，避免被误认为复选框。
-    // 填充色仍由按钮状态提供，禁用时随文字一起变淡，不引入固定的额外强调色。
-    if matches!(icon, Icon::Stop) {
-        let mut brush = null_mut();
-        if GdipCreateSolidFill(0xFF000000 | color, &mut brush) == 0 {
-            GdipFillPath(graphics, brush.cast(), path);
-            GdipDeleteBrush(brush.cast());
-        }
-        GdipDeletePath(path);
-        return;
     }
     let mut pen = null_mut();
     if GdipCreatePen1(

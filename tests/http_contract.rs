@@ -201,7 +201,7 @@ async fn long_history_summary_is_small_and_items_are_loaded_on_demand() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn window_ready_links_authenticate_and_shutdown_releases_listener() {
     // 穿过真实鉴权与监听器，保证窗口拿到当前口令，停止后能立即重新绑定同一端口。
-    let mut app = Harness::start_with_web(false).await;
+    let mut app = Harness::start().await;
     assert_eq!(app.ready_links.len(), 1);
     let link = url::Url::parse(&app.ready_links[0]).unwrap();
     assert_eq!(link.origin().ascii_serialization(), app.base);
@@ -1553,6 +1553,11 @@ fn handle_rpc(
     Some(json!({"id":id,"result":result}))
 }
 
+// 每个独立的模拟主机都会用正式参数执行 scrypt。多核机器在调试模式下一次启动
+// 二十个主机，会让这些互不相关的测试争抢内存带宽，挤占登录请求自身的超时预算。
+// 只对夹具启动和登录准备排队，保持真实口令校验、请求超时和单个用例的并发行为不变。
+static AUTH_SETUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 struct Harness {
     _directory: tempfile::TempDir,
     backend: Backend,
@@ -1570,16 +1575,13 @@ impl Harness {
         if self.task.is_some() {
             self.shutdown().await;
         }
+        let _slot = AUTH_SETUP.acquire().await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let config = server::Config {
             runtime: self._directory.path().to_owned(),
-            host: "127.0.0.1".into(),
-            port,
             tls: None,
-            web_enabled: true,
-            open_browser: false,
             password: Some(self.password.clone()),
         };
         let attached = AttachedConnection {
@@ -1620,11 +1622,7 @@ impl Harness {
         .expect("重启后的网关未就绪");
     }
     async fn start() -> Self {
-        // 原有静态资源契约显式启用网页；APP 默认模式由独立用例验证。
-        Self::start_with_web(true).await
-    }
-
-    async fn start_with_web(web_enabled: bool) -> Self {
+        let _slot = AUTH_SETUP.acquire().await.unwrap();
         let directory = tempfile::tempdir().unwrap();
         // 直接传入测试口令，隔离用户环境变量与真实运行目录中的凭据。
         let password = PASSWORD.to_owned();
@@ -1634,11 +1632,7 @@ impl Harness {
         let port = listener.local_addr().unwrap().port();
         let config = server::Config {
             runtime: directory.path().to_owned(),
-            host: "127.0.0.1".into(),
-            port,
             tls: None,
-            web_enabled,
-            open_browser: false,
             password: Some(password.clone()),
         };
         let attached = AttachedConnection {
@@ -1697,6 +1691,7 @@ impl Harness {
     }
 
     async fn login(&self) -> String {
+        let _slot = AUTH_SETUP.acquire().await.unwrap();
         let response = self
             .client
             .post(format!("{}/api/login", self.base))
@@ -1845,7 +1840,7 @@ async fn ok_json(response: Response) -> Value {
 /// 穿过真实 HTTP、鉴权、RPC 与 SSE 验证账户额度，不读取个人运行目录或请求模型。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_info_contract_projects_quota_and_only_invalidates_on_sparse_notifications() {
-    let mut app = Harness::start_with_web(false).await;
+    let mut app = Harness::start().await;
     assert_eq!(
         app.get("/api/codex-info", "").await.status(),
         StatusCode::UNAUTHORIZED
@@ -1911,11 +1906,26 @@ async fn codex_info_contract_projects_quota_and_only_invalidates_on_sparse_notif
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_only_mode_disables_all_web_assets_but_keeps_authenticated_api_and_events() {
-    let mut app = Harness::start_with_web(false).await;
-    // 从真实 HTTP 入口验证首页、直接资源链接和 HEAD 都被关闭，而不只是少开一个浏览器窗口。
-    for path in ["/", "/index.html", "/app.js", "/styles.css"] {
-        assert_eq!(app.get(path, "").await.status(), StatusCode::NOT_FOUND);
+async fn gateway_has_no_static_routes_but_keeps_authenticated_api_and_events() {
+    let mut app = Harness::start().await;
+    // 用真实 HTTP 请求覆盖旧首页、资源、带查询参数的链接和 HEAD。
+    // 路径不存在时只允许返回统一的 JSON 错误，响应和错误说明都不能回显请求参数。
+    let paths = [
+        "/",
+        "/index.html",
+        "/app.js",
+        "/styles.css",
+        "/?token=fixture",
+    ];
+    for path in paths {
+        let missing = app.get(path, "").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()["content-type"], "application/json");
+        assert_eq!(missing.headers()["cache-control"], "no-store");
+        assert_eq!(
+            missing.json::<Value>().await.unwrap()["error"],
+            "接口不存在"
+        );
         assert_eq!(
             app.client
                 .head(format!("{}{path}", app.base))
@@ -1931,7 +1941,9 @@ async fn app_only_mode_disables_all_web_assets_but_keeps_authenticated_api_and_e
         StatusCode::UNAUTHORIZED
     );
     let cookie = app.login().await;
-    assert_eq!(app.get("/", &cookie).await.status(), StatusCode::NOT_FOUND);
+    for path in paths {
+        assert_eq!(app.get(path, &cookie).await.status(), StatusCode::NOT_FOUND);
+    }
     ok_json(app.get("/api/projects", &cookie).await).await;
     ok_json(app.get("/api/threads", &cookie).await).await;
     let mut events = app.sse(&cookie).await;
@@ -1942,7 +1954,7 @@ async fn app_only_mode_disables_all_web_assets_but_keeps_authenticated_api_and_e
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_auth_static_limits_events_and_logout_contract() {
+async fn http_auth_limits_events_and_logout_contract() {
     let mut app = Harness::start().await;
     assert_eq!(
         app.get("/api/projects", "").await.status(),
@@ -1952,10 +1964,13 @@ async fn http_auth_static_limits_events_and_logout_contract() {
         app.get("/.runtime/access.txt", "").await.status(),
         StatusCode::NOT_FOUND
     );
-    let html = app.get("/", "").await;
-    assert_eq!(html.status(), StatusCode::OK);
-    assert_eq!(html.headers()["x-content-type-options"], "nosniff");
-    assert!(!html.text().await.unwrap().contains("local-handoff"));
+    let session = app.get("/api/session", "").await;
+    assert_eq!(session.status(), StatusCode::OK);
+    assert_eq!(session.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        session.json::<Value>().await.unwrap(),
+        json!({"authenticated":false})
+    );
     let cross = app
         .client
         .post(format!("{}/api/login", app.base))

@@ -192,7 +192,6 @@ mod windows {
             )
         };
         if !wait_closed(&processes, grace).await? {
-            println!("  ⏳ Codex App 还没有退出，正在完成重启准备……");
             for process in &processes {
                 if !process.exited()?
                     && unsafe { TerminateProcess(process.raw(), 1) } == 0
