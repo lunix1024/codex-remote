@@ -308,7 +308,7 @@ Host settings and runtime data can contain passwords, connection tokens, and log
 
 ## Building from source
 
-GitHub Actions packages the Windows EXE, universal macOS ZIP, and signed Android APK. Push to `main` or trigger a workflow manually to download artifacts from Actions. Pushing a version tag beginning with `v` publishes a Release automatically. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
+GitHub Actions builds the Windows EXE, universal macOS ZIP, and signed Android APK only when you run the workflow manually or push a version tag beginning with `v`. Download manual builds from Actions. Tag pushes publish a GitHub Release once all three builds succeed. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
 
 The root `VERSION` file manages versions across all components. With Python 3.11+, run `python scripts/version.py <new-version>` (replace the placeholder with the intended version) to update the host, Android app, and Cargo lockfile while maintaining Android's internal build number. Run `python scripts/version.py --check` before a release.
 

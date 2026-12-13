@@ -308,7 +308,7 @@ Codex Remote
 
 ## 源码构建
 
-GitHub Actions 可同时打包 Windows EXE、macOS 通用 ZIP 和正式签名 APK。推送到 `main` 或手动触发后，可在 Actions 下载产物；推送 `v` 开头的版本标签会自动发布到 Release。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
+GitHub Actions 仅在手动运行或推送 `v` 开头的版本标签时构建 Windows EXE、macOS 通用 ZIP 和正式签名 APK。手动构建的安装包可在 Actions 下载。推送版本标签后，三端构建全部成功才会发布 GitHub Release。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
 
 各端版本统一由根目录 `VERSION` 管理。更新版本时使用 Python 3.11+ 执行 `python scripts/version.py <新版本号>`（将占位符替换为目标版本），脚本会同步主机、安卓及 Cargo 锁文件，并自动维护安卓内部构建编号；发布前执行 `python scripts/version.py --check`。
 

@@ -1,9 +1,8 @@
 name: 构建 Windows、macOS 和 Android
 
-# main 提交自动生成测试包；版本标签同时发布 Release，也支持页面手动触发。
+# 仅推送版本标签或手动运行时打包。普通分支推送不触发，手动打包不发布 Release。
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 

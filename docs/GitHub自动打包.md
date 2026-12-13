@@ -4,9 +4,11 @@
 
 ## 触发和下载
 
-- 推送到 `main` 后可在 Actions 对应运行的 Artifacts 中下载各平台产物，保留 30 天。Mac 选择 `codex-remote-macos-universal`。
-- 在 GitHub 中选择 Actions → 构建 Windows、macOS 和 Android → Run workflow，手动打包当前所选分支。
+- 推送到 `main` 或其他分支不会自动构建。
+- 在 GitHub 中选择 Actions → 构建 Windows、macOS 和 Android → Run workflow，手动打包所选分支。手动构建不会发布 Release。
 - 推送以 `v` 开头的版本标签后，工作流等待三项构建全部成功，再创建或更新同名 GitHub Release，上传安装包和 SHA-256 校验文件。
+
+构建完成后，可在对应运行的 Artifacts 中下载各平台产物，保留 30 天。Mac 选择 `codex-remote-macos-universal`。
 
 ### 发布文件
 
