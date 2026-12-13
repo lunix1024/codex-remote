@@ -1,7 +1,7 @@
 //! 使用桌面内置后端和空 CODEX_HOME 验证修复后的本地共享启动流程。
-//! 只发送 initialize，不读取账号、会话，也不发送模型请求或关闭现有桌面。
+//! 只使用测试生成的数据，不读取个人账号和会话，也不发送模型请求或关闭现有桌面。
 
-use codex_remote::{desktop, storage};
+use codex_remote::{bridge::Bridge, desktop, rpc::Rpc, storage};
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -93,6 +93,57 @@ async fn stop_adapter(child: &mut Child) {
     {
         let _ = child.kill().await;
     }
+}
+
+/// 在隔离目录预置一段已结束的本地历史，模拟桌面重启后首次从手机打开。
+/// 测试只读取详情、核对订阅和加载快照，不调用 turn/start，也不复制登录态。
+#[tokio::test]
+#[ignore = "需要已安装的 Windows Codex App；仅恢复测试生成的历史"]
+async fn mobile_resumes_isolated_desktop_history() {
+    let installation = desktop::check().await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let runtime = root.path().join("runtime");
+    let sessions = home.join("sessions/2026/01/01");
+    tokio::fs::create_dir_all(&sessions).await.unwrap();
+    tokio::fs::create_dir(&runtime).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let timestamp = "2026-01-01T00:00:00.000Z";
+    let meta = json!({"timestamp":timestamp,"type":"session_meta","payload":{
+        "id":id,"timestamp":timestamp,"cwd":root.path(),"originator":"codex_cli_rs",
+        "cli_version":"0.100.0","source":"cli","model_provider":"openai"
+    }});
+    let user = json!({"timestamp":timestamp,"type":"event_msg","payload":{
+        "type":"user_message","message":"隔离历史验证","images":[],"local_images":[],"text_elements":[]
+    }});
+    let path = sessions.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl"));
+    tokio::fs::write(path, format!("{meta}\n{user}\n"))
+        .await
+        .unwrap();
+    let mut local = start_adapter(&installation.binary, &runtime, &home, &["app-server"]).await;
+    initialize(&mut local, "adapter_resume_regression")
+        .await
+        .unwrap();
+    let record = desktop::load_attached(&runtime.join("connection.json"))
+        .await
+        .unwrap();
+    let rpc = Rpc::new(record.url, record.token);
+    rpc.connect().await.unwrap();
+    let bridge = Bridge::new(rpc.clone());
+    let before = rpc.call("thread/loaded/list", json!({})).await.unwrap();
+    let detail = bridge.timeline_detail(&id).await;
+    let after = rpc.call("thread/loaded/list", json!({})).await.unwrap();
+    rpc.close();
+    stop_adapter(&mut local).await;
+    assert_eq!(before["data"], json!([]));
+    let detail = detail.unwrap();
+    assert_eq!(detail["thread"]["id"], id);
+    assert_eq!(
+        detail["thread"]["capabilities"]["send"], true,
+        "{:?}",
+        detail["thread"]["controlReason"]
+    );
+    assert_eq!(after["data"], json!([id]));
 }
 
 #[tokio::test]

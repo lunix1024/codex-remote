@@ -26,6 +26,34 @@ use tokio_tungstenite::{
 const TOKEN: &str = "http-contract-fixture-private-token-123456789";
 const PASSWORD: &str = "only-for-rust-http-contract-2026";
 
+/// 模拟桌面重启后仅剩磁盘历史。手机并发打开和刷新同一会话时只恢复一次，
+/// 恢复后必须能通过发送前的加载快照复核，且不能提前派发任何任务。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_open_resumes_only_selected_history_and_allows_sending() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let path = "/api/threads/history-01?view=timeline";
+    let list = ok_json(app.get("/api/threads?activity=1", &cookie).await).await;
+    assert_eq!(list["data"][1]["id"], "history-01");
+    assert_eq!(app.backend.count("thread/resume"), 0);
+    let (first, refresh) = tokio::join!(app.get(path, &cookie), app.get(path, &cookie));
+    for response in [first, refresh] {
+        let detail = ok_json(response).await;
+        assert_eq!(detail["thread"]["controlTarget"], "shared");
+        assert_eq!(detail["thread"]["capabilities"]["send"], true);
+        assert_eq!(detail["thread"]["controlReason"], Value::Null);
+        assert_eq!(detail["turns"][0]["id"], "historic-turn");
+    }
+    assert_eq!(app.backend.count("thread/resume"), 1);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    ok_json(app.post("/api/threads/history-01/send", &cookie, json!({
+        "operationId":"operation-resume-001","text":"继续原会话","expectedControlTarget":"shared"
+    })).await).await;
+    assert_eq!(app.backend.count("turn/start"), 1);
+    assert_eq!(app.backend.count("thread/resume"), 1);
+    app.shutdown().await;
+}
+
 /// 两层展开合同：首屏保留说明和标题，单条点击才返回完整正文；原生 entry 包装也要规范化。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_keeps_public_progress_and_loads_only_the_clicked_item() {
@@ -1328,6 +1356,11 @@ fn handle_rpc(
             json!({})
         }
         "thread/resume" => {
+            // 只有这一条旧会话可以由共享实例恢复，其余未加载历史模拟其他实例占用。
+            if params["threadId"] == "history-01" {
+                assert_eq!(params["excludeTurns"], true);
+                state.loaded.insert("history-01".into());
+            }
             if !state.loaded.contains(params["threadId"].as_str().unwrap()) {
                 return Some(
                     json!({"id":id,"error":{"code":-32600,"message":"thread already has an active writer"}}),
@@ -2108,10 +2141,15 @@ async fn http_session_pagination_deduplication_turns_and_approval_contract() {
         .map(|item| item["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids.len(), 45);
+    assert_eq!(app.backend.count("thread/resume"), 0);
     let history = ok_json(app.get("/api/threads/history-00", &cookie).await).await;
     assert_eq!(history["thread"]["managed"], false);
     assert_eq!(history["turns"][0]["items"][0]["text"], "已有历史可读");
-    assert_eq!(app.backend.count("thread/resume"), 0);
+    assert!(history["thread"]["controlReason"]
+        .as_str()
+        .unwrap()
+        .contains("其他 Codex 实例占用"));
+    assert_eq!(app.backend.count("thread/resume"), 1);
     let external = app
         .post(
             "/api/threads/history-00/send",

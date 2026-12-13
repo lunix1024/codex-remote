@@ -1,5 +1,5 @@
 //! 会话控制与网页事件的业务层。控制权只来自当前 app-server 的 loaded 快照，
-//! 历史可见不代表可写；审批与追加均绑定连接代次和目标轮次。
+//! 仅打开详情时尝试恢复未加载历史；审批与追加均绑定连接代次和目标轮次。
 use crate::{
     attachments::{self, Attachment},
     catalog::Catalog,
@@ -399,12 +399,17 @@ impl Bridge {
     }
 
     pub async fn sync_loaded(&self) -> Result<()> {
+        self.sync_loaded_snapshot(false).await
+    }
+
+    /// 恢复会话后的校验必须发生在 resume 回执之后，不能复用此前已经发出的轮询。
+    async fn sync_loaded_snapshot(&self, force: bool) -> Result<()> {
         self.require_connected()?;
         let revision = self.sync_revision.load(Ordering::SeqCst);
         let _sync = self.sync_lock.lock().await;
         self.require_connected()?;
         // 并发请求等待的是同一份完整快照；成功后已排队的调用直接复用该结果。
-        if self.sync_revision.load(Ordering::SeqCst) != revision {
+        if !force && self.sync_revision.load(Ordering::SeqCst) != revision {
             return Ok(());
         }
         let epoch = self.rpc.epoch();
@@ -711,10 +716,17 @@ impl Bridge {
         self.verify_generation(epoch, generation).await?;
         Ok(json!({"data":data,"nextCursor":page["nextCursor"]}))
     }
+    /// 列表、设置和写操作只能订阅已加载会话，不能顺带恢复未打开的历史。
     async fn watch(&self, id: &str) -> Result<()> {
+        self.subscribe_thread(id, false).await
+    }
+
+    /// 手机和网页打开详情时才允许主动恢复。复用每个会话的订阅锁，让多端同时
+    /// 打开、桌面通知触发的刷新以及列表订阅共用一次成功的 resume。
+    async fn subscribe_thread(&self, id: &str, open_history: bool) -> Result<()> {
         {
             let state = self.state.lock().await;
-            if !state.loaded.contains(id) || state.subscribed.contains(id) {
+            if (!open_history && !state.loaded.contains(id)) || state.subscribed.contains(id) {
                 return Ok(());
             }
         }
@@ -726,27 +738,60 @@ impl Bridge {
                 .clone()
         };
         let _gate = gate.lock().await;
-        let (epoch, generation) = {
+        let (epoch, generation, revision, restoring) = {
             let state = self.state.lock().await;
-            if !state.loaded.contains(id) || state.subscribed.contains(id) {
+            let restoring = !state.loaded.contains(id);
+            if (!open_history && restoring) || state.subscribed.contains(id) {
                 return Ok(());
             }
-            (self.rpc.epoch(), state.generation)
+            (
+                state.epoch,
+                state.generation,
+                state.settings_revision,
+                restoring,
+            )
         };
-        let revision = self.state.lock().await.settings_revision;
+        self.verify_generation(epoch, generation).await?;
+        // 只按原编号恢复，既不创建副本，也不覆盖原目录、模型和审批配置。
         let result = self
             .rpc
             .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
             .await;
         self.verify_generation(epoch, generation).await?;
+        // 回执编号和共享实例的实际加载状态都必须匹配。即使复核失败也保留历史，
+        // 且不能把后端错误正文直接放到手机的只读提示里。
+        let confirmed = match &result {
+            Ok(reply) if reply["thread"]["id"] != id => false,
+            Ok(_) if restoring => self.sync_loaded_snapshot(true).await.is_ok(),
+            _ => true,
+        };
         let mut state = self.state.lock().await;
+        if !self.rpc.connected()
+            || self.rpc.epoch() != epoch
+            || state.epoch != epoch
+            || state.generation != generation
+        {
+            return Err(AppError::new(503, "连接已变化，请等待会话状态重新同步"));
+        }
         match result {
+            Ok(_) if !confirmed => {
+                state.reasons.insert(
+                    id.into(),
+                    "当前仅查看：尚未确认会话已恢复，请刷新重试。".into(),
+                );
+            }
+            // 最新快照仍未加载时，使用默认只读提示。不能写入占用标记，否则后续
+            // 桌面真正加载会话时，轮询会忽略这次变化，手机也收不到刷新通知。
+            Ok(_) if restoring && !state.loaded.contains(id) => {}
             Ok(result) => {
                 if !state.loaded.contains(id) {
                     return Err(AppError::new(409, "会话已离开共享实例，请刷新"));
                 }
                 state.subscribed.insert(id.into());
-                state.reasons.remove(id);
+                if state.reasons.remove(id).is_some() {
+                    // 已知冲突会抑制快照广播，重试成功后需主动通知其他客户端。
+                    self.emit(json!({"kind":"resync"}));
+                }
                 if state.settings_revision == revision {
                     state
                         .settings
@@ -765,8 +810,14 @@ impl Bridge {
                 state.active.remove(id);
                 state.reasons.insert(
                     id.into(),
-                    "当前仅查看：会话由其他 Codex 实例占用，请在通过本项目启动的桌面中打开。"
-                        .into(),
+                    "当前仅查看：会话由其他 Codex 实例占用，请在原实例释放后刷新重试。".into(),
+                );
+            }
+            Err(_) if open_history => {
+                // 自动恢复属于详情的附加步骤，失败不阻断历史读取。下次刷新仍可重试。
+                state.reasons.insert(
+                    id.into(),
+                    "当前仅查看：自动恢复会话失败，请刷新重试，或在共享的 Codex 桌面打开。".into(),
                 );
             }
             Err(error) => return Err(error),
@@ -928,7 +979,11 @@ impl Bridge {
             .rpc
             .call("thread/read", json!({"threadId":id,"includeTurns":false}))
             .await?;
-        self.watch(id).await?;
+        // 先验证历史存在且编号匹配，避免对不存在的会话或错误的读取结果执行恢复。
+        if read["thread"]["id"] != id {
+            return Err(AppError::new(502, "Codex 返回的会话编号不匹配，请刷新重试"));
+        }
+        self.subscribe_thread(id, true).await?;
         let page = match self.history_page(id, None, view).await {
             Ok(page) => page,
             Err(error)
@@ -1538,9 +1593,11 @@ fn clear_state(state: &mut State, epoch: u64) {
 }
 
 fn control_reason(state: &State, id: &str) -> String {
-    state.reasons.get(id).cloned().unwrap_or_else(|| {
-        "当前仅查看：此会话未接入共享实例，请在通过本项目启动的 Codex 桌面中打开。".into()
-    })
+    state
+        .reasons
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| "当前仅查看：此会话未接入共享实例，请打开或刷新会话以尝试恢复。".into())
 }
 fn id_text(value: &Value) -> String {
     value
@@ -2069,10 +2126,15 @@ mod tests {
         (rpc, bridge, events, calls, task, turns)
     }
     #[tokio::test]
-    async fn external_history_never_acquires_writer_or_sends_tasks() {
+    async fn unconfirmed_resume_preserves_history_and_rejects_writes() {
         let (rpc, bridge, _, calls, task, _) = setup(false, false).await;
+        // 上游返回成功但始终没有把编号加入加载列表时，不允许仅凭回执开放发送。
         let detail = bridge.detail("thread").await.unwrap();
         assert_eq!(detail["thread"]["managed"], false);
+        assert!(detail["thread"]["controlReason"]
+            .as_str()
+            .unwrap()
+            .contains("刷新"));
         assert_eq!(detail["turns"].as_array().unwrap().len(), 1);
         assert_eq!(
             bridge
@@ -2090,12 +2152,47 @@ mod tests {
                 .status,
             409
         );
+        // 发送、停止接口都不能顺带恢复或重试，只有打开详情触发过一次。
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c["method"] == "thread/resume")
+                .count(),
+            1
+        );
         assert!(!calls
-            .lock()
-            .unwrap()
             .iter()
-            .any(|c| c["method"] == "thread/resume"
-                || c["method"].as_str().is_some_and(|m| m.starts_with("turn/"))));
+            .any(|c| c["method"].as_str().is_some_and(|m| m.starts_with("turn/"))));
+        rpc.close();
+        task.abort();
+    }
+
+    /// 订阅失败只影响控制权。刷新原会话可再次恢复，且对外不返回后端诊断正文。
+    #[tokio::test]
+    async fn failed_resume_keeps_history_and_refresh_retries() {
+        let attempts = AtomicU64::new(0);
+        let (rpc, _, _, task) = test_support::mock(move |method, _| {
+            let result = match method {
+                "thread/loaded/list" => json!({"data":if attempts.load(Ordering::SeqCst) >= 2 {vec!["thread"]} else {vec![]}}),
+                "thread/read" => json!({"thread":{"id":"thread","name":"历史"}}),
+                "thread/turns/list" => json!({"data":[{"id":"old","status":"completed","items":[]}]}),
+                "thread/resume" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    return json!({"error":{"code":-32603,"message":"private diagnostic"}})
+                }
+                "thread/resume" => json!({"thread":{"id":"thread"}}),
+                _ => panic!("意外调用：{method}"),
+            };
+            json!({"result":result})
+        }).await;
+        let bridge = Bridge::new(rpc.clone());
+        let failed = bridge.summary_detail("thread").await.unwrap();
+        assert_eq!(failed["thread"]["managed"], false);
+        assert_eq!(failed["turns"][0]["id"], "old");
+        assert!(!failed.to_string().contains("private diagnostic"));
+        let retry = bridge.summary_detail("thread").await.unwrap();
+        assert_eq!(retry["thread"]["capabilities"]["send"], true);
+        assert_eq!(retry["thread"]["controlReason"], Value::Null);
         rpc.close();
         task.abort();
     }
