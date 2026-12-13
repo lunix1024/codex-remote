@@ -105,6 +105,8 @@ pub struct Bridge {
     sync_revision: AtomicU64,
     watch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     attachment_reads: Semaphore,
+    /// 同一主机上的手机共享登记锁，避免两次不同操作同时检查到目录尚未登记。
+    project_creation: Mutex<()>,
     /// 同一会话的模式修改与启动串行，不阻塞其他会话的独立任务。
     write_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// 账户或额度通知使在途快照失效，不让旧账户的读取结果越过变更事件。
@@ -127,6 +129,7 @@ impl Bridge {
             sync_revision: AtomicU64::new(0),
             watch_locks: Mutex::new(HashMap::new()),
             attachment_reads: Semaphore::new(4),
+            project_creation: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             codex_info_revision: AtomicU64::new(0),
         });
@@ -542,6 +545,84 @@ impl Bridge {
             return Err(AppError::new(503, "连接已变化，请刷新项目列表"));
         }
         Ok(json!({"data":data}))
+    }
+    /// 目录来自手机的选择结果，提交时必须重新核实。复用桌面已有项目时保留其名称和 ID。
+    pub async fn create_project(
+        &self,
+        name: String,
+        path: String,
+        operation: String,
+    ) -> Result<Value> {
+        let _guard = self.project_creation.lock().await;
+        self.require_connected()?;
+        let epoch = self.rpc.epoch();
+        let projects = self
+            .projects()
+            .await
+            .map_err(|_| AppError::new(409, "无法核对项目，请刷新后重试。"))?;
+        let path = crate::project_directories::project_path(path).await?;
+        // Windows 别名可能需要文件系统查询，不能让较慢的目录阻塞实时消息。
+        let (existing, path) = tokio::task::spawn_blocking(move || {
+            let mut matched = None;
+            for project in projects["data"].as_array().unwrap() {
+                let mut roots = project["roots"].as_array().into_iter().flatten();
+                if !roots.any(|r| {
+                    r["path"].as_str().is_some_and(|p| {
+                        attachments::validate_path(p).is_ok()
+                            && crate::project_roots::same_root(p, &path)
+                    })
+                }) {
+                    continue;
+                }
+                // 已有项目的非主根（例如 Worktree）不能悄悄换成主目录运行。
+                if matched.is_some()
+                    || !project["path"]
+                        .as_str()
+                        .is_some_and(|p| crate::project_roots::same_root(p, &path))
+                {
+                    return Err(AppError::new(
+                        409,
+                        "该目录已关联项目，请切换到“已有项目”确认工作目录。",
+                    ));
+                }
+                matched = Some(project.clone());
+            }
+            Ok((matched, path))
+        })
+        .await
+        .map_err(|_| AppError::internal("核对项目失败"))??;
+        if self.rpc.epoch() != epoch || !self.rpc.connected() {
+            return Err(AppError::new(409, "连接已变化，请重新选择项目。"));
+        }
+        if let Some(project) = existing {
+            return Ok(json!({"project":project,"reused":true}));
+        }
+        // 同一个操作编号也作为原生幂等键。只登记根目录，不导入或重新分配历史会话。
+        let result = self
+            .rpc
+            .call(
+                "project/create",
+                json!({
+                    "name":name, "roots":[{"path":path}], "idempotencyKey":operation
+                }),
+            )
+            .await?;
+        let project = &result["project"];
+        if self.rpc.epoch() != epoch
+            || !self.rpc.connected()
+            || !project["id"].as_str().is_some_and(|id| !id.is_empty())
+            || !project["roots"][0]["path"]
+                .as_str()
+                .is_some_and(|p| crate::project_roots::same_root(p, &path))
+        {
+            return Err(AppError::unknown(
+                502,
+                "项目创建结果待确认，请刷新项目列表。",
+            ));
+        }
+        Ok(
+            json!({"project":{"id":project["id"],"name":project["name"],"path":project["roots"][0]["path"],"roots":project["roots"]},"reused":false}),
+        )
     }
     async fn normalize(&self, thread: &Value) -> Value {
         let state = self.state.lock().await;
@@ -1123,7 +1204,7 @@ impl Bridge {
         if let Some(effort) = config["model_reasoning_effort"].as_str() {
             defaults["effort"] = json!(effort);
         }
-        Ok(json!({"models":models,"defaults":defaults}))
+        Ok(json!({"models":models,"defaults":defaults,"projectCreation":true}))
     }
 
     /// 更新持久化会话设置并重新取得实际值；执行中的步骤和已弹出的审批保持原设置。

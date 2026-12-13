@@ -24,7 +24,7 @@ fn identity(path: &str) -> String {
 
 /// 先做无 IO 的字符串比较；仅在 Windows 的别名拼写不同时确认实际目录。
 /// 必须匹配登记根本身，不能因为祖先目录相同就扩张项目范围。
-fn same_root(left: &str, right: &str) -> bool {
+pub(crate) fn same_root(left: &str, right: &str) -> bool {
     if identity(left) == identity(right) {
         return true;
     }

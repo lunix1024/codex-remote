@@ -137,6 +137,7 @@ class Workbench extends ChangeNotifier {
   bool archived = false;
   String? threadCursor, turnCursor;
   int _session = 0, _list = 0, _detail = 0, _stream = 0;
+  int _projectRevision = 0;
   int _liveRevision = 0;
   int _settingsRevision = 0;
   int _sidebarRevision = 0;
@@ -546,8 +547,9 @@ class Workbench extends ChangeNotifier {
         }
       }),
       guard(() async {
+        final revision = ++_projectRevision;
         final result = await api!.json('/api/projects');
-        if (generation == _session) {
+        if (generation == _session && revision == _projectRevision) {
           projects = objects(result['data']);
           emit();
         }
@@ -1361,12 +1363,53 @@ class Workbench extends ChangeNotifier {
     _scheduleDetail();
   }
 
-  Future<void> create(String project, {Json? settings}) async {
-    if (!connected || pending('__new__') != null) return;
+  /// 只查询主机当前层目录，手机自己的文件选择器无法访问电脑磁盘。
+  Future<Json> directories(String path) async {
+    final generation = _session;
+    if (!connected) throw ApiException('请先连接主机。');
+    final result = await api!.json(
+      '/api/project-directories?path=${Uri.encodeQueryComponent(path)}',
+    );
+    if (generation != _session) throw ApiException('主机已切换，请重新选择。');
+    return result;
+  }
+
+  /// 立即合并主机确认的项目，旧的列表请求不能再覆盖这条回执。
+  String? _rememberProject(Json result) {
+    final project = object(result['project']);
+    final id = project['id'];
+    if (id is! String || id.isEmpty) {
+      notice = '项目回执缺少编号，请刷新后核对。';
+      emit();
+      return null;
+    }
+    _projectRevision++;
+    projects = [...projects.where((p) => p['id'] != id), project];
+    emit();
+    return id;
+  }
+
+  /// 登记项目和创建会话各有独立回执。登记成功就保存真实 ID，
+  /// 后续会话失败时只需要重试第二步；网络结果未知时沿用原有查询机制。
+  Future<String?> registerProject(String name, String path) async {
+    if (!connected || pending('__new__') != null) return null;
+    final generation = _session;
+    final result = await _write(
+      '/api/projects',
+      {'name': name, 'path': path},
+      {'id': _id(), 'threadId': '__new__', 'kind': 'create-project'},
+    );
+    if (result == null || generation != _session) return null;
+    if (result['reused'] == true) notice = '该文件夹已登记，已使用已有项目。';
+    return _rememberProject(result);
+  }
+
+  Future<bool> create(String project, {Json? settings}) async {
+    if (!connected || pending('__new__') != null) return false;
     if (project.isNotEmpty && !projects.any((p) => p['id'] == project)) {
       notice = '所选项目已不可用，请重新选择。';
       emit();
-      return;
+      return false;
     }
     final generation = _session;
     final chosen = {...newSettings, ...?settings};
@@ -1378,18 +1421,22 @@ class Workbench extends ChangeNotifier {
     if (result != null && generation == _session) {
       newSettings = chosen;
       await prefs.setString('${_scope}session-settings', jsonEncode(chosen));
+      if (generation != _session) return false;
       await _created(object(result['thread']));
+      return true;
     }
+    return false;
   }
 
   Future<void> _created(Json thread) async {
     if (thread['id'] == null) return;
+    final generation = _session;
     projectId = thread['projectId'] ?? '';
     search = '';
     archived = false;
     _searchTimer?.cancel();
     await loadThreads();
-    if (ready) await select(thread['id']);
+    if (ready && generation == _session) await select(thread['id']);
   }
 
   bool requestEnabled(Json request) =>
@@ -1443,6 +1490,7 @@ class Workbench extends ChangeNotifier {
         ].contains(result['status'])) {
           operations.removeWhere((item) => item['id'] == op['id']);
           await _saveOperations();
+          if (generation != _session) return;
           final success = !['failed', 'rejected'].contains(result['status']);
           if (op['kind'] == 'send') {
             _updateSteerEcho(
@@ -1455,7 +1503,12 @@ class Workbench extends ChangeNotifier {
               ? '已确认：操作已被接受。'
               : '操作未成功：${readable(result['error'])}';
           if (success && op['kind'] == 'send') _finishDraft(op);
-          if (success && op['kind'] == 'create') {
+          if (success && op['kind'] == 'create-project') {
+            // 查询只恢复项目，不擅自补发一个创建会话的写请求。
+            if (_rememberProject(object(result['result'])) != null) {
+              notice = '项目已登记，请在“已有项目”中选择并创建会话。';
+            }
+          } else if (success && op['kind'] == 'create') {
             await _created(object(object(result['result'])['thread']));
           } else {
             await refreshDetail();

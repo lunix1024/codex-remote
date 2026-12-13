@@ -329,6 +329,33 @@ async fn dispatch(state: WebState, peer: SocketAddr, request: Request) -> Result
     if path == "/api/projects" && method == "GET" {
         return Ok(json_response(state.bridge.projects().await?));
     }
+    // 只在登录校验后开放目录浏览，不复用可读取文件内容的附件接口。
+    if path == "/api/project-directories" && method == "GET" {
+        let directory = query["path"].as_str().unwrap_or_default().to_owned();
+        return Ok(json_response(
+            crate::project_directories::list(directory).await?,
+        ));
+    }
+    if path == "/api/projects" && method == "POST" {
+        let value = body(request).await?;
+        let operation = field(&value, "operationId")?;
+        let directory = field(&value, "path")?;
+        let name = field(&value, "name")?.trim().to_owned();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(AppError::new(400, "请输入有效的项目名称。"));
+        }
+        let payload = json!({"action":"create-project","path":directory,"name":name});
+        let bridge = state.bridge.clone();
+        let key = operation.clone();
+        return Ok(json_response(
+            state
+                .operations
+                .execute(&operation, payload, async move {
+                    bridge.create_project(name, directory, key).await
+                })
+                .await?,
+        ));
+    }
     if path == "/api/files/info" && method == "GET" {
         let size = state
             .bridge

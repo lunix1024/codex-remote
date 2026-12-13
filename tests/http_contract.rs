@@ -1138,6 +1138,8 @@ struct BackendState {
     rate_limits_error: bool,
     loaded: HashSet<String>,
     created_threads: HashMap<String, Value>,
+    // 模拟原生项目存储。上游允许不同操作重复登记同一目录，由网关负责合并。
+    created_projects: Vec<Value>,
     // 模拟上游持久化设置及受管策略，测试回执不能被本地选择冒充。
     settings: HashMap<String, Value>,
     enforced_reviewer: Option<String>,
@@ -1328,7 +1330,19 @@ fn handle_rpc(
             json!({})
         }
         "project/list" => {
-            json!({"data":[{"id":"project","name":"fixture","roots":[{"path":"D:/fixture"}]}],"nextCursor":null})
+            let mut projects =
+                vec![json!({"id":"project","name":"fixture","roots":[{"path":"D:/fixture"}]})];
+            projects.extend(state.created_projects.clone());
+            json!({"data":projects,"nextCursor":null})
+        }
+        "project/create" => {
+            assert!(params["idempotencyKey"]
+                .as_str()
+                .unwrap()
+                .starts_with("mobile-project-"));
+            let project = json!({"id":format!("native-{}",state.created_projects.len()),"name":params["name"],"roots":params["roots"]});
+            state.created_projects.push(project.clone());
+            json!({"project":project})
         }
         "thread/loaded/list" => {
             json!({"data":state.loaded.iter().collect::<Vec<_>>(),"nextCursor":null})
@@ -2022,6 +2036,80 @@ async fn http_auth_static_limits_events_and_logout_contract() {
     let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
     assert_eq!(response["result"]["userAgent"], "http-contract-app-server");
     socket.close(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_project_directory_and_creation_contract() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let browse = "/api/project-directories";
+    assert_eq!(app.get(browse, "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.post("/api/projects", "", json!({})).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(ok_json(app.get(browse, &cookie).await).await["directories"].is_array());
+    assert_eq!(
+        ok_json(app.get("/api/session-options", &cookie).await).await["projectCreation"],
+        true
+    );
+    // 在真实临时目录中放置同级文件、嵌套目录，确保只返回一层文件夹。
+    let parent = app._directory.path().join("父目录 + 空格");
+    let folder = parent.join("示例工程");
+    std::fs::create_dir_all(folder.join("子目录")).unwrap();
+    let file = parent.join("普通文件.txt");
+    std::fs::write(&file, "测试").unwrap();
+    let url = format!(
+        "{browse}?path={}",
+        url::form_urlencoded::byte_serialize(parent.to_str().unwrap().as_bytes())
+            .collect::<String>()
+    );
+    let page = ok_json(app.get(&url, &cookie).await).await;
+    assert_eq!(page["directories"], json!(["示例工程"]));
+    for path in ["relative", r"\\server\share", file.to_str().unwrap()] {
+        let invalid = json!({
+            "operationId":format!("mobile-project-invalid-{}",path.len()),
+            "name":"测试","path":path
+        });
+        let response = app.post("/api/projects", &cookie, invalid).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(app.backend.count("project/create"), 0);
+    let body = json!({"operationId":"mobile-project-001","name":" 新项目 ","path":folder});
+    let mut other = body.clone();
+    other["operationId"] = json!("mobile-project-002");
+    // 同一次点击重试和两台手机同时登记，都只能产生一个原生项目。
+    let (a, b, c) = tokio::join!(
+        app.post("/api/projects", &cookie, body.clone()),
+        app.post("/api/projects", &cookie, body),
+        app.post("/api/projects", &cookie, other)
+    );
+    let first = ok_json(a).await;
+    assert_eq!(first, ok_json(b).await);
+    let second = ok_json(c).await;
+    assert_ne!(first["reused"], second["reused"]);
+    assert_eq!(first["project"], second["project"]);
+    assert_eq!(first["project"]["name"], "新项目");
+    assert_eq!(app.backend.count("project/create"), 1);
+    assert_eq!(app.backend.count("thread/start"), 0);
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({
+                "operationId":"mobile-thread-001","projectId":first["project"]["id"]
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(created["thread"]["projectId"], "native-0");
+    assert_eq!(created["thread"]["cwd"], first["project"]["path"]);
+    assert_eq!(
+        std::fs::canonicalize(created["thread"]["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(folder).unwrap()
+    );
+    app.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

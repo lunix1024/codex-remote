@@ -23,6 +23,13 @@ class SelectionOption {
 class SelectionHost extends StatefulWidget {
   const SelectionHost({super.key, required this.child});
   final Widget child;
+
+  /// 目录选择需要异步下钻，复用搜索列表的返回栈和表单保活机制。
+  static Future<String?> openPage(
+    BuildContext context,
+    Widget Function(ValueChanged<String?> close) builder,
+  ) =>
+      context.findAncestorStateOfType<_SelectionHostState>()!.openPage(builder);
   @override
   State<SelectionHost> createState() => _SelectionHostState();
 }
@@ -39,6 +46,18 @@ class _SelectionHostState extends State<SelectionHost> {
     String title,
     List<SelectionOption> options,
     String selected,
+  ) => openPage(
+    (close) => _SelectionPage(
+      title: title,
+      options: options,
+      selected: selected,
+      onBack: () => close(null),
+      onSelected: close,
+    ),
+  );
+
+  Future<String?> openPage(
+    Widget Function(ValueChanged<String?> close) builder,
   ) {
     if (_result != null) return _result!.future;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -62,15 +81,7 @@ class _SelectionHostState extends State<SelectionHost> {
       },
     );
     ModalRoute.of(context)!.addLocalHistoryEntry(_entry!);
-    setState(
-      () => _page = _SelectionPage(
-        title: title,
-        options: options,
-        selected: selected,
-        onBack: close,
-        onSelected: close,
-      ),
-    );
+    setState(() => _page = builder(close));
     return result.future;
   }
 

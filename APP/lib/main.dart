@@ -7,10 +7,10 @@ import 'api.dart';
 import 'host_management.dart';
 import 'scan_connection.dart';
 import 'workbench.dart';
-import 'session_settings.dart';
 import 'conversation.dart';
 import 'projects.dart';
 import 'ui/theme/remote_theme.dart';
+import 'ui/components/new_thread_sheet.dart';
 import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
 import 'ui/components/thread_status_icon.dart';
@@ -83,68 +83,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       w.selected,
       w.projects,
     )?['id']?.toString();
-    var project = w.selected != null
+    final project = w.selected != null
         ? currentProject ?? ''
         : (w.projects.any((p) => p['id'] == w.projectId) ? w.projectId : '');
-    var settings = {...w.newSettings};
-    final chosen = await showRemoteSheet<({String project, Json settings})>(
+    await showRemoteSheet<void>(
       context: context,
       builder: (context) => SelectionHost(
-        child: StatefulBuilder(
-          builder: (context, update) => RemoteFormSheet(
-            title: const Text('开始新会话'),
-            content: SingleChildScrollView(
-              child: SizedBox(
-                width: 360,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SelectionField(
-                      label: '项目',
-                      value: project,
-                      options: [
-                        const SelectionOption('', '无项目'),
-                        for (final p in w.projects)
-                          SelectionOption(
-                            p['id'].toString(),
-                            projectName(p),
-                            description: p['path']?.toString(),
-                          ),
-                      ],
-                      onChanged: (value) => update(() => project = value),
-                    ),
-                    const SizedBox(height: 16),
-                    SessionSettingsFields(
-                      options: w.sessionOptions,
-                      value: settings,
-                      onChanged: (value) => update(() => settings = value),
-                    ),
-                    const SizedBox(height: 16),
-                    const Text('任务将在主机上执行。无项目会话使用后端默认工作目录。'),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context, (
-                  project: project,
-                  settings: settings,
-                )),
-                child: const Text('创建会话'),
-              ),
-            ],
-          ),
-        ),
+        child: NewThreadSheet(w: w, initialProject: project),
       ),
     );
-    if (chosen != null) {
-      await w.create(chosen.project, settings: chosen.settings);
-    }
   }
 
   @override

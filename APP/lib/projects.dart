@@ -19,6 +19,15 @@ String? _pathIdentity(dynamic value) {
   return 'posix:${normalized.isEmpty ? '/' : normalized}';
 }
 
+/// 登记项目只复用唯一匹配的主目录。多个同目录项目或工作树交由主机核对，
+/// 防止在用户未确认时自动选中其中一个项目，或把任务切到另一个工作目录。
+Json? projectAtMainPath(String path, List<Json> projects) {
+  final key = _pathIdentity(path);
+  if (key == null) return null;
+  final matches = projects.where((p) => _pathIdentity(p['path']) == key);
+  return matches.singleOrNull;
+}
+
 /// 显式项目 ID 优先；桌面历史缺少 ID 时才按全部项目根目录精确匹配。
 /// 多个项目共享根目录时保留未知归属，展示推导结果不改写后端 projectId。
 Json? threadProject(Json? thread, List<Json> projects) {
