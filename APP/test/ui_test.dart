@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:codex_remote/main.dart';
+import 'package:codex_remote/ui/components/brand_mark.dart';
 import 'package:codex_remote/workbench.dart';
 
 void main() {
@@ -120,10 +121,42 @@ void main() {
       });
     }
 
+    // 真实解码安卓品牌资源后再截图，防止测试时钟先走完而只截到空白占位。
+    // 登录和宽屏空会话分别使用 44dp、48dp，切换深浅色继续保留原图。
+    final mark = find.byType(BrandMark);
+    await tester.runAsync(
+      () => precacheImage(
+        const AssetImage('assets/brand/mark.png'),
+        tester.element(mark),
+      ),
+    );
+    await tester.pumpAndSettle();
+    void checkMark(double size) {
+      expect(tester.getSize(mark), Size.square(size));
+      final image = tester.widget<RawImage>(
+        find.descendant(of: mark, matching: find.byType(RawImage)),
+      );
+      expect(image.image, isNotNull);
+      expect(image.color, isNull);
+    }
+
+    checkMark(44);
     await capture('login');
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    await tester.pumpAndSettle();
+    checkMark(44);
+    await capture('login-dark');
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
     w.ready = true;
     w.streamConnected = true;
     w.status = {'connected': true};
+    tester.view.physicalSize = const Size(1100, 800);
+    w.emit();
+    await tester.pumpAndSettle();
+    checkMark(48);
+    await capture('workspace-empty');
+    tester.view.physicalSize = const Size(390, 844);
     w.projects = [
       {'id': 'project', 'name': '远程工作台', 'path': r'D:\work\repo'},
     ];
@@ -170,7 +203,6 @@ void main() {
     await capture('conversation');
     // 同一真实控件树验证深色、宽屏与会话首页；亮度变化不替换业务状态。
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
-    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     await capture('conversation-dark');

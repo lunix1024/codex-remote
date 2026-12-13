@@ -1,5 +1,7 @@
-# 用户确认的母版保存在 assets/brand；此脚本只导出不同使用尺寸，
-# 保留冰川蓝浅底、青蓝与靛蓝连接环，确保网页和安卓使用同一张原图。
+# 安卓独立使用选定的像素天线。传入 -AppOnly 时只读写 APP 内的图标资源，
+# 默认全量导出时也分开读取母版，避免以后更新其他端的图标时覆盖安卓的选择。
+param([switch]$AppOnly)
+
 [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
 $ErrorActionPreference = 'Stop'
@@ -29,25 +31,36 @@ function Export-BrandPng {
     }
 }
 
-$icon = [System.Drawing.Bitmap]::new((Join-Path $projectRoot 'assets/brand/icon.png'))
+if (-not $AppOnly) {
+    $icon = [System.Drawing.Bitmap]::new((Join-Path $projectRoot 'assets/brand/icon.png'))
+    try {
+        $iconRegion = [System.Drawing.Rectangle]::new(0, 0, $icon.Width, $icon.Height)
+        Export-BrandPng $icon $iconRegion 128 'assets/brand/icon-preview.png'
+        Export-BrandPng $icon $iconRegion 48 'web/src/assets/favicon.png'
+        Export-BrandPng $icon $iconRegion 128 'web/src/assets/brand-mark.png'
+    } finally {
+        $icon.Dispose()
+    }
+
+    # Windows EXE 和任务栏沿用原有母版与多尺寸导出流程。
+    & (Join-Path $PSScriptRoot 'export-windows-icon.ps1')
+}
+
+# 使用用户选定的 B 版原图作为唯一来源。设计稿不加入 Flutter 的资源清单，
+# APK 仅携带页面实际使用的缩略图与安卓系统按密度选择的桌面图标。
+$icon = [System.Drawing.Bitmap]::new((Join-Path $projectRoot 'APP/design/logo/2026-12-14/icon-b.png'))
 try {
     $iconRegion = [System.Drawing.Rectangle]::new(0, 0, $icon.Width, $icon.Height)
-    Export-BrandPng $icon $iconRegion 128 'assets/brand/icon-preview.png'
-    Export-BrandPng $icon $iconRegion 48 'web/src/assets/favicon.png'
-
-    # 界面保留冰川蓝母版的底色与玻璃光泽，不裁切，也不随深浅色主题重新着色。
-    Export-BrandPng $icon $iconRegion 128 'web/src/assets/brand-mark.png'
-    $appAssetDirectory = Join-Path $projectRoot 'APP/assets/brand'
-    [void][System.IO.Directory]::CreateDirectory($appAssetDirectory)
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'web/src/assets/brand-mark.png') -Destination (Join-Path $appAssetDirectory 'mark.png')
+    # 最大显示尺寸为 48dp，按四倍屏幕密度导出，圆角交给 Flutter 组件处理。
+    Export-BrandPng $icon $iconRegion 192 'APP/assets/brand/mark.png'
 
     # 安卓旧版启动器按密度选取位图；新版自适应图标复用同一图像和安全留白。
     foreach ($density in @{ mdpi = 48; hdpi = 72; xhdpi = 96; xxhdpi = 144; xxxhdpi = 192 }.GetEnumerator()) {
         Export-BrandPng $icon $iconRegion $density.Value "APP/android/app/src/main/res/mipmap-$($density.Key)/ic_launcher.png"
     }
 
-    # 自适应图标沿用四边各 18% 的前景留白，系统放大裁切后仍能完整显示连接环。
-    # 留白由独立背景层填充；取母版四角的平均色，避免沿用旧绿色或取到主体高光。
+    # 自适应图标沿用四边各 18% 的前景留白，给信号波纹与底座保留空间。
+    # 留白由独立背景层填充，取母版四角的平均色，避免采样到天线主体的高光。
     # 每次导出同时更新背景资源，使后续更换母版时不会遗漏安卓桌面的外圈颜色。
     $corners = @(
         $icon.GetPixel(0, 0)
@@ -61,7 +74,7 @@ try {
     $background = '#{0:X2}{1:X2}{2:X2}' -f $red, $green, $blue
     $backgroundXml = @"
 <resources>
-    <!-- 自适应图标外圈使用母版四角平均色，由 scripts/export-brand.ps1 同步导出。 -->
+    <!-- 自适应图标外圈使用安卓母版四角平均色，由 scripts/export-brand.ps1 -AppOnly 导出。 -->
     <color name="launcher_background">$background</color>
 </resources>
 "@
@@ -69,6 +82,3 @@ try {
 } finally {
     $icon.Dispose()
 }
-
-# Windows EXE 和任务栏共用同一母版，并为不同屏幕缩放保留原生尺寸。
-& (Join-Path $PSScriptRoot 'export-windows-icon.ps1')

@@ -1,4 +1,4 @@
 <resources>
-    <!-- 自适应图标外圈使用母版四角平均色，由 scripts/export-brand.ps1 同步导出。 -->
-    <color name="launcher_background">#DCEDFC</color>
+    <!-- 自适应图标外圈使用安卓母版四角平均色，由 scripts/export-brand.ps1 -AppOnly 导出。 -->
+    <color name="launcher_background">#614EE8</color>
 </resources>

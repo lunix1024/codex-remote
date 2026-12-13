@@ -1,0 +1,29 @@
+{
+  "description": "Codex Remote 安卓 App 图标方案，选定 B 版像素天线。预览和其他候选图仅供设计存档。",
+  "selected": "B",
+  "generator": "内置 imagegen",
+  "date": "2026-12-14",
+  "concepts": [
+    {
+      "name": "流光双环",
+      "id": "A",
+      "file": "icon-a.png",
+      "reference": "assets/brand/icon.png",
+      "prompt": "Use case: logo-brand, precise palette adaptation.\nAsset: Actual square Android launcher icon artwork for Codex Remote. Edit the supplied original master artwork. Preserve its geometry EXACTLY: the two chunky interwoven horizontal C-shaped links, original silhouette, same scale and position, with the same graceful folded crossings, open center channel and polished satin glass sheen. Only change its colors to connect the mark to a newly redesigned purple UI.\nArt direction: A luminous soft iris-violet top-left link with highlights in lilac ice, rich violet midtones and a saturated purple fold. A distinctly deeper ink-indigo lower-right link with periwinkle edge highlights. Beautiful separation at both crossings; rich premium material depth with restrained soft speculars. Main purple #6651EF. Replace light blue background with a completely clean very pale lavender near-white #F0EDFF edge to edge, uniform at all four corners. Preserve a delicate local contact shadow. The mark occupies the central 66% WIDTH, centered optically. Background shows through both counters. No turquoise or cyan.\nDeliver a single full-bleed square icon 1:1. No pre-rounded tile, no frame, no text, no stars, no extra shapes, no mockup, no outer backdrop or margins. Keep it recognizable at 32px."
+    },
+    {
+      "name": "像素天线",
+      "id": "B",
+      "file": "icon-b.png",
+      "reference": "APP/assets/pixel/sky.png",
+      "prompt": "Use case: logo-brand. One premium, playfully technical pixel-art Android app logo, square full bleed. Codex Remote connects a phone to a computer.\nUse only the little satellite receiver on the RIGHT of the supplied UI banner as reference for shape and orientation. Reimagine it as a single bold collectible pixel-art sprite centered on a solid vibrant violet #6350EF square background going all the way to all four corners. Omit the entire landscape, sky, stars, sunset and all scenery. Beautiful super-clean retro console brand icon. True disciplined low-resolution pixel art drawn on a square 40x40 logical pixel grid and printed large with razor-sharp integer stair steps, chunky pixels, no smoothing.\nSubject: One iconic white and pale lavender parabolic ground dish on a short sturdy little pedestal, tilted up to the LEFT. Seen in three-quarter view, conspicuous oval lip angled diagonally from bottom left to upper right, cool periwinkle shadow on the curved underside, chunky midnight-indigo stepped keyline. A short diagonal feed arm in deep navy goes from the bowl center to a single bright amber yellow square receiver. TWO crisp, thick, separate white pixelated quarter-circle signal arcs radiate out towards upper left from this yellow receiver. Striking contrast. A single unified compact symbol, confident simple silhouette. Intentionally extremely few large color shapes. Make the white dish and antenna read instantly at 32 pixels.\nCenter the WHOLE motif including both signal waves, with about 17% clear violet background on each side, total symbol occupying around 66% of the width and height for circular Android crop. Edges and corners full violet, square canvas. No rounded corners, no gradient, no separate tile, no glow, no floating particles, no lettering, no type, no text, no watermark, no mockup, no device, no border."
+    },
+    {
+      "name": "终端小助手",
+      "id": "C",
+      "file": "icon-c.png",
+      "reference": "APP/assets/pixel/bot.png",
+      "prompt": "Use case: logo-brand. One actual Android app launcher icon, 1:1 full bleed, elegant cinematic but very simple. An original little remote coding companion inspired by the supplied tiny pixel avatar, reimagined as a soft, sculpted industrial-design object. Build an instantly memorable mascot icon. \nCentered perfectly front-facing floating compact robot HEAD ONLY. Squat wide violet enamel helmet shell in vivid periwinkle purple #7657F7 with short blocky side ear pads and ONE short central antenna with a small glowing butter-yellow rounded cube at its tip. Generous single inset near-black rounded rectangular face screen across the front. On the screen two large, clean luminous ivory glyphs: a right pointing chevron and short horizontal low line, reading exactly \">_\" like a terminal prompt and a playful winking face. Only those TWO simple, extremely bold glyphs. Make them the focal point. No mouth, no additional eyes. Deliberately minimal: a soft 3D interpretation of the sprite, rounded bevels reminiscent of premium keyboards, satisfying tactile purple surfaces, refined white and lavender edge lights with clean shadows. Distinct chunky and readable even at 32px. \nBackground: uniform midnight blue-black #19182E filling the entire square to every edge, smooth solid dark corners, no floor. Robot occupies 67% of canvas width including both ear pads. Entire head and antenna centered optically and fully within circular safe area, with generous margins. No body, no neck, no arms, no mic, no extra decorations, no gaming headset arch, no tiny details or decorative stars. Avoid outside rounded square container, pre-masked corners, text other than the two screen glyphs, brand name, labels, watermark, frame, device, or product mockups. Output just one square artwork."
+    }
+  ]
+}
