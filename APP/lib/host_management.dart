@@ -3,82 +3,42 @@ import 'package:flutter/material.dart';
 import 'api.dart';
 import 'connection_store.dart';
 import 'scan_connection.dart';
+import 'ui/components/selection_controls.dart';
 import 'ui/theme/remote_theme.dart';
 import 'workbench.dart';
 import 'ui/motion/remote_motion.dart';
 
-/// 所有入口共用同一个面板；即使当前主机离线，也能管理本机保存的主机列表。
+/// 登录页和快捷切换仍使用面板。即使当前主机离线，也能管理本机保存的列表。
 Future<void> showHostManagement(BuildContext context, Workbench w) =>
     showRemoteSheet<void>(
       context: context,
       builder: (_) => _HostManagement(w: w),
     );
 
-/// Emoji 使用与名称相同的文字样式，齿轮按同一字号经过系统 TextScaler 计算。
-/// 不使用固定行高，让系统大字号自然撑开点击区域，名称始终保持单行省略。
-class HostManagementEntry extends StatelessWidget {
-  const HostManagementEntry({super.key, required this.w});
+/// 主机标签页由工作台提供安全区域与底部导航。连接成功时交还导航控制权，
+/// 不能沿用底部面板的 pop，否则会把承载整个应用的根路由一起关闭。
+class HostPage extends StatelessWidget {
+  const HostPage({super.key, required this.w, required this.onConnected});
   final Workbench w;
+  final VoidCallback onConnected;
 
   @override
-  Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.bodyMedium!;
-    final iconSize = MediaQuery.textScalerOf(context).scale(style.fontSize!);
-    void open() => showHostManagement(context, w);
-    return Padding(
-      padding: const EdgeInsets.all(12),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: open,
-          borderRadius: BorderRadius.circular(16),
-          child: Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: Row(
-              children: [
-                ExcludeSemantics(
-                  child: Text(
-                    '🖥️',
-                    style: style.copyWith(
-                      // 采用各系统现有的 emoji 字体，字号与右侧主机名完全一致。
-                      fontFamilyFallback: const [
-                        'Noto Color Emoji',
-                        'Apple Color Emoji',
-                        'Segoe UI Emoji',
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    w.hostLabel,
-                    style: style,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                IconButton(
-                  tooltip: '主机管理',
-                  onPressed: open,
-                  icon: Icon(
-                    Icons.settings_outlined,
-                    size: iconSize,
-                    applyTextScaling: false,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) =>
+      _HostManagement(w: w, onConnected: onConnected);
+}
+
+/// 列表展示简短地址，保留 IPv6 方括号和显式端口。确认切换时再展示完整协议。
+String hostDisplayAddress(String address) {
+  final uri = Uri.tryParse(address);
+  if (uri == null || uri.host.isEmpty) return address;
+  final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+  return uri.hasPort ? '$host:${uri.port}' : host;
 }
 
 class _HostManagement extends StatefulWidget {
-  const _HostManagement({required this.w});
+  const _HostManagement({required this.w, this.onConnected});
   final Workbench w;
+  final VoidCallback? onConnected;
   @override
   State<_HostManagement> createState() => _HostManagementState();
 }
@@ -87,13 +47,24 @@ class _HostManagementState extends State<_HostManagement> {
   String error = '';
   Workbench get w => widget.w;
 
+  /// 只有通过校验的连接才离开主机管理。取消、失败和主动退出均不跳去会话。
+  void _connected() {
+    if (!mounted) return;
+    final callback = widget.onConnected;
+    if (callback == null) {
+      Navigator.pop(context);
+    } else {
+      callback();
+    }
+  }
+
   /// 直接退出当前登录，保留列表与口令；成功后返回连接页，失败时面板内保留重试提示。
   Future<void> logout() async {
     setState(() => error = '');
     await w.logout();
     if (!mounted) return;
     if (!w.canLogout) {
-      Navigator.pop(context);
+      if (widget.onConnected == null) Navigator.pop(context);
     } else {
       setState(() => error = w.notice);
     }
@@ -104,7 +75,7 @@ class _HostManagementState extends State<_HostManagement> {
       context: context,
       builder: (_) => _HostEditor(w: w, host: host),
     );
-    if (connected == true && mounted) Navigator.pop(context);
+    if (connected == true) _connected();
   }
 
   /// 直接进入扫码，成功后收起管理面板；取消或失败保持当前主机与列表上下文。
@@ -114,20 +85,20 @@ class _HostManagementState extends State<_HostManagement> {
       w,
       replacingAddress: host?.address,
     );
-    if (connected == true && mounted) Navigator.pop(context);
+    if (connected == true) _connected();
   }
 
   Future<void> connect(ConnectionCredentials host) async {
     if (host.token.isEmpty) return edit(host);
     // 当前主机直接返回，避免无意义地重连并打断正在阅读的会话。
     if (w.ready && w.address == host.address) {
-      Navigator.pop(context);
+      _connected();
       return;
     }
     setState(() => error = '');
     try {
       await w.connectHost(host);
-      if (mounted) Navigator.pop(context);
+      _connected();
     } catch (e) {
       if (mounted) setState(() => error = _connectionError(e));
     }
@@ -163,11 +134,191 @@ class _HostManagementState extends State<_HostManagement> {
     }
   }
 
+  /// 主机页只展示名称、地址与连接状态。点击后核对目标电脑，再决定是否切换。
+  /// 先关闭本层再打开编辑、扫码或删除确认，避免表单盖住仍可提交的旧面板。
+  Future<void> _hostActions(ConnectionCredentials host) async {
+    final current = w.address == host.address && w.canLogout;
+    final action = await showRemoteSheet<String>(
+      context: context,
+      builder: (sheet) {
+        void choose(String action) => Navigator.pop(sheet, action);
+        return RemoteFormSheet(
+          title: Text(current ? '当前主机' : '切换主机'),
+          content: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (host.name.isNotEmpty)
+                  Text(host.name, style: Theme.of(sheet).textTheme.titleMedium),
+                Text(host.address, style: Theme.of(sheet).textTheme.bodyMedium),
+                if (!current && w.ready) ...[
+                  const SizedBox(height: 12),
+                  Text('连接成功后将断开与「${w.hostLabel}」的连接。电脑上的任务会继续运行。'),
+                ],
+                const SizedBox(height: 12),
+                for (final option in [
+                  ('edit', Icons.edit_outlined, '编辑'),
+                  ('scan', Icons.qr_code_scanner, '重新扫码'),
+                  if (current) ('logout', Icons.logout_rounded, '退出登录'),
+                  ('delete', Icons.delete_outline_rounded, '删除'),
+                ])
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(option.$2),
+                    title: Text(option.$3),
+                    onTap: () => choose(option.$1),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            SizedBox(
+              width: double.infinity,
+              child: current
+                  ? OutlinedButton(
+                      onPressed: () => Navigator.pop(sheet),
+                      child: const Text('关闭'),
+                    )
+                  : FilledButton(
+                      onPressed: () => choose('connect'),
+                      child: Text(host.token.isEmpty ? '更新口令并连接' : '连接并切换'),
+                    ),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || action == null || w.hostBusy || w.loginBusy) return;
+    // 登录过期或列表在后台重载时，只允许继续操作当前仍有效的那条记录。
+    if (!w.hosts.contains(host)) return;
+    switch (action) {
+      case 'connect':
+        await connect(host);
+      case 'edit':
+        await edit(host);
+      case 'scan':
+        await scan(host);
+      case 'delete':
+        await remove(host);
+      case 'logout':
+        if (w.address == host.address && w.canLogout) await logout();
+    }
+  }
+
+  Widget _hostRow(ConnectionCredentials host, bool busy) {
+    final colors = Theme.of(context).colorScheme;
+    final current = w.canLogout && w.address == host.address;
+    final online = current && w.connected;
+    final statusColor = online
+        ? RemoteTheme.success(context)
+        : colors.onSurfaceVariant;
+    final status = online ? '已连接' : '连接中断';
+    // 放大字体时将文字状态移入副标题，给主机名称和网址保留足够宽度。
+    final compact =
+        MediaQuery.textScalerOf(context).scale(13) > 17 ||
+        MediaQuery.sizeOf(context).width < 350;
+    return SelectionSummary(
+      key: ValueKey(host.address),
+      icon: Icons.desktop_windows_outlined,
+      iconColor: current ? colors.primary : null,
+      iconBackground: current ? colors.primary.withValues(alpha: .1) : null,
+      title: host.name.isEmpty ? hostDisplayAddress(host.address) : host.name,
+      subtitle: [
+        if (host.name.isNotEmpty) hostDisplayAddress(host.address),
+        if (host.token.isEmpty) '请更新口令',
+        if (current && compact) status,
+      ].join('\n'),
+      onTap: busy ? null : () => _hostActions(host),
+      trailing: !current
+          ? null
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!compact) ...[
+                  Text(
+                    status,
+                    style: TextStyle(color: statusColor, fontSize: 13),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                Icon(
+                  online
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.cloud_off_outlined,
+                  size: 19,
+                  color: statusColor,
+                ),
+              ],
+            ),
+    );
+  }
+
+  Widget _page(bool busy) {
+    final colors = Theme.of(context).colorScheme;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: RemoteTheme.readingWidth),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+          children: [
+            Semantics(
+              header: true,
+              child: const Text(
+                '主机',
+                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(height: 24),
+            Text(
+              w.hosts.isEmpty ? '还没有保存的电脑' : '已保存的电脑',
+              style: TextStyle(
+                color: colors.onSurfaceVariant,
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            const SizedBox(height: 10),
+            for (final host in w.hosts) _hostRow(host, busy),
+            if (busy) const LinearProgressIndicator(minHeight: 2),
+            if (error.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(error, style: TextStyle(color: colors.error)),
+              ),
+            const SizedBox(height: 22),
+            FilledButton.icon(
+              onPressed: busy ? null : scan,
+              icon: const Icon(Icons.qr_code_scanner, size: 20),
+              label: const Text('扫码添加'),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton(
+              onPressed: busy ? null : () => edit(),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: colors.onSurface,
+              ),
+              child: const Text('手动添加'),
+            ),
+            // 系统安全存储出错时，当前主机可能没有对应列表项，仍需允许退出。
+            if (w.canLogout &&
+                !w.hosts.any((host) => host.address == w.address))
+              TextButton(
+                onPressed: busy ? null : logout,
+                child: const Text('退出登录'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: w,
     builder: (context, _) {
       final busy = w.hostBusy || w.loginBusy;
+      if (widget.onConnected != null) return _page(busy);
       final iconSize = MediaQuery.textScalerOf(context)
           .scale(Theme.of(context).textTheme.bodyLarge!.fontSize!);
       return PopScope(

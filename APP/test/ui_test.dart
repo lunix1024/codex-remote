@@ -60,7 +60,7 @@ void main() {
     await tester.pumpWidget(RemoteApp(workbench: w));
     await tester.pumpAndSettle();
     expect(find.text('远程开发项目'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.menu));
+    await tester.tap(find.byTooltip('返回会话列表'));
     await tester.pumpAndSettle();
     expect(find.text('远程开发项目 · 就绪'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -168,7 +168,7 @@ void main() {
     expect(find.text('Codex'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await capture('conversation');
-    // 同一真实控件树验证深色、宽屏与抽屉；亮度变化不替换业务状态。
+    // 同一真实控件树验证深色、宽屏与会话首页；亮度变化不替换业务状态。
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     await tester.pumpAndSettle();
@@ -176,11 +176,12 @@ void main() {
     await capture('conversation-dark');
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
     await tester.pumpAndSettle();
-    await tester.tap(find.byIcon(Icons.menu));
+    await tester.tap(find.byTooltip('返回会话列表'));
     await tester.pumpAndSettle();
-    await capture('thread-drawer');
-    Navigator.of(tester.element(find.text('会话'))).pop();
-    await tester.pumpAndSettle();
+    await capture('thread-home');
+    // 模拟桌面新建后切换到不同的会话。无需通过网络重新拉取测试夹具。
+    w.selected = {...w.selected!, 'id': 'thread-b'};
+    w.emit();
     tester.view.physicalSize = const Size(1100, 800);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -233,7 +234,7 @@ void main() {
     w.requests = [
       {
         'id': 'r',
-        'threadId': 'thread-a',
+        'threadId': 'thread-b',
         'method': 'item/tool/requestUserInput',
         'params': {
           'questions': [

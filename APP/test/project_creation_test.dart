@@ -90,23 +90,49 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> mount(WidgetTester tester, {String project = 'old'}) async {
-    tester.view.physicalSize = const Size(390, 844);
+  Future<void> mount(
+    WidgetTester tester, {
+    String project = 'old',
+    bool fullPage = false,
+    bool startWithProject = false,
+    ValueChanged<bool?>? onResult,
+    Size size = const Size(390, 844),
+    double scale = 1,
+  }) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
       MaterialApp(
         theme: RemoteTheme.build(Brightness.light),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(scale)),
+          child: child!,
+        ),
         home: Scaffold(
           body: Builder(
             builder: (context) => TextButton(
-              onPressed: () => showRemoteSheet<void>(
-                context: context,
-                builder: (_) => SelectionHost(
-                  child: NewThreadSheet(w: w, initialProject: project),
-                ),
-              ),
+              onPressed: () async {
+                Widget form(BuildContext context) => SelectionHost(
+                  child: NewThreadSheet(
+                    w: w,
+                    initialProject: project,
+                    fullPage: fullPage,
+                    startWithProject: startWithProject,
+                  ),
+                );
+                if (fullPage) {
+                  final result = await Navigator.push<bool>(
+                    context,
+                    MaterialPageRoute<bool>(builder: form),
+                  );
+                  onResult?.call(result);
+                } else {
+                  await showRemoteSheet<void>(context: context, builder: form);
+                }
+              },
               child: const Text('打开'),
             ),
           ),
@@ -115,6 +141,84 @@ void main() {
     );
     await tap(tester, '打开');
   }
+
+  testWidgets('独立页面选择无项目、保存偏好并且仅在创建成功后返回 true', (tester) async {
+    w.newSettings = {
+      'model': 'fixture',
+      'effort': 'high',
+      'approvalsReviewer': 'user',
+    };
+    final results = <bool?>[];
+    await mount(tester, fullPage: true, onResult: results.add);
+    expect(find.text('新建会话'), findsOneWidget);
+    expect(find.text(r'D:\代码\已有'), findsOneWidget);
+    await tap(tester, '已有工程');
+    await tap(tester, '无项目');
+    expect(find.text('使用主机默认工作目录'), findsOneWidget);
+    await tap(tester, 'fixture · 高');
+    expect(find.text('Plan'), findsNothing);
+    await tap(tester, '帮我批准');
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('请求批准'), findsOneWidget);
+    await tap(tester, 'fixture · 高');
+    await tap(tester, '帮我批准');
+    await tap(tester, '保存设置');
+    expect(w.newSettings['approvalsReviewer'], 'user');
+    expect(host.writes, isEmpty);
+    await tap(tester, '开始会话');
+    expect(results, [true]);
+    expect(host.writes.single.containsKey('projectId'), isFalse);
+    expect(host.writes.single['settings']['approvalsReviewer'], 'auto_review');
+    expect(w.selected?['id'], 'new');
+  });
+
+  testWidgets('项目入口直达主机目录，退出目录不提交，选定后先登记再新建', (tester) async {
+    final results = <bool?>[];
+    await mount(
+      tester,
+      fullPage: true,
+      startWithProject: true,
+      onResult: results.add,
+    );
+    expect(find.text('选择电脑文件夹'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('新建会话'), findsOneWidget);
+    expect(host.writes, isEmpty);
+    expect(results, isEmpty);
+    await tap(tester, '从电脑文件夹添加项目');
+    await tap(tester, '示例 + 项目');
+    await tap(tester, '选择此文件夹');
+    expect(find.text('添加项目'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '新名称');
+    await tap(tester, '添加项目并开始');
+    expect(host.writes, hasLength(2));
+    expect(host.writes.first['name'], '新名称');
+    expect(host.writes.last['projectId'], 'native');
+    expect(results, [true]);
+  });
+
+  testWidgets('无项目创建能力的旧主机可在窄屏大字号下使用全屏页并取消', (tester) async {
+    w.sessionOptions = {};
+    final results = <bool?>[];
+    await mount(
+      tester,
+      fullPage: true,
+      startWithProject: true,
+      size: const Size(320, 640),
+      scale: 2.4,
+      onResult: results.add,
+    );
+    expect(find.text('从电脑文件夹添加项目'), findsNothing);
+    expect(find.text('开始会话').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(results, [null]);
+    expect(host.writes, isEmpty);
+    expect(host.visits, isEmpty);
+  });
 
   testWidgets('从当前项目上级目录搜索，切换保留名称，会话失败重试不重复登记', (tester) async {
     await mount(tester);

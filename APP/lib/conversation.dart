@@ -16,7 +16,7 @@ import 'user_message.dart';
 import 'image_preview.dart';
 import 'session_settings.dart';
 import 'ui/theme/remote_theme.dart';
-import 'ui/components/measure_size.dart';
+import 'ui/components/file_change_preview.dart';
 import 'ui/components/press_feedback.dart';
 import 'ui/components/composer_send_button.dart';
 import 'ui/components/attachment_tile.dart';
@@ -26,8 +26,7 @@ export 'attachments.dart' show hostPath;
 
 /// 对话列表保存滚动位置；只有用户接近底部时才跟随流式回复，阅读历史不会被抢走。
 class Conversation extends StatefulWidget {
-  const Conversation({super.key, required this.w, this.topInset = 0});
-  final double topInset;
+  const Conversation({super.key, required this.w});
   final Workbench w;
   @override
   State<Conversation> createState() => _ConversationState();
@@ -49,7 +48,6 @@ class _ConversationState extends State<Conversation> {
   int _threadGeneration = 0;
   bool _scrollSyncPending = false;
   bool _readCheckPending = false;
-  double _dockHeight = 0;
   final _showLatest = ValueNotifier(false);
   final _timelineKey = GlobalKey();
   @override
@@ -119,7 +117,7 @@ class _ConversationState extends State<Conversation> {
     _scheduleScrollSync();
   }
 
-  /// 仅在真实视口到达末尾、内容读取成功、且没有抽屉或弹层遮挡时确认已读。
+  /// 仅在真实视口到达末尾、内容读取成功、且没有其他路由或弹层遮挡时确认已读。
   /// 阅读旧消息、应用后台和滚动动画途中都不会提前清除侧栏的未读蓝点。
   void _markLatestVisible() {
     if (!mounted ||
@@ -127,7 +125,7 @@ class _ConversationState extends State<Conversation> {
         scroll.position.extentAfter > 1 ||
         scroll.position.isScrollingNotifier.value ||
         ModalRoute.of(context)?.isCurrent != true ||
-        Scaffold.maybeOf(context)?.isDrawerOpen == true) {
+        !TickerMode.valuesOf(context).enabled) {
       return;
     }
     if (!RemoteEntrance.settledOf(_timelineKey.currentContext ?? context)) {
@@ -167,7 +165,9 @@ class _ConversationState extends State<Conversation> {
     }
     if (notification is ScrollEndNotification && _userScrolling) {
       _userScrolling = false;
-      follow = scroll.hasClients && scroll.position.extentAfter < 120;
+      // 消息只比视口高几十像素时，顶部也是“距离底部很近”。用户将计划拖到顶部后
+      // 仍需点击复制、展开等操作，所以只有实际抵达底部才重新跟随。
+      follow = scroll.hasClients && scroll.position.extentAfter < 1;
     }
     if (notification is ScrollEndNotification) _scheduleReadCheck();
     return false;
@@ -179,11 +179,9 @@ class _ConversationState extends State<Conversation> {
     ({Key key, double dy})? anchor;
     final viewport = _timelineKey.currentContext?.findRenderObject();
     if (viewport is! RenderBox || !viewport.attached) return null;
-    final top = viewport.localToGlobal(Offset.zero).dy + widget.topInset;
+    final top = viewport.localToGlobal(Offset.zero).dy;
     final bottom =
-        viewport.localToGlobal(Offset.zero).dy +
-        viewport.size.height -
-        _dockHeight;
+        viewport.localToGlobal(Offset.zero).dy + viewport.size.height;
     void visit(Element element) {
       final child = element.widget;
       if ((child is Message || child is ToolGroup) && child.key != null) {
@@ -322,7 +320,7 @@ class _ConversationState extends State<Conversation> {
             child: Text(w.loadingOlder ? '正在读取…' : '加载更早的消息'),
           ),
         ),
-      for (final turn in w.turns) ..._turn(turn, w),
+      for (final turn in w.turns) ...[?_timestamp(turn), ..._turn(turn, w)],
       if (w.turns.isEmpty && !w.loadingDetail && w.detailError.isEmpty)
         const Padding(
           padding: EdgeInsets.all(32),
@@ -330,400 +328,461 @@ class _ConversationState extends State<Conversation> {
         ),
     ];
     return LayoutBuilder(
-      builder: (context, constraints) => Stack(
-        children: [
-          // 消息始终拥有完整视口，顶部和底部使用真实覆盖区尺寸留白。
-          // 留白属于可滚动内容，因此上翻时文字会真实经过玻璃下方。
-          Positioned.fill(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(
-                  maxWidth: RemoteTheme.readingWidth,
-                ),
-                child: RepaintBoundary(
-                  child: NotificationListener<ScrollMetricsNotification>(
-                    onNotification: (notification) {
-                      // 只处理消息列表的尺寸变化，忽略 Markdown 内嵌滚动区。
-                      if (notification.depth == 0) _scheduleScrollSync();
-                      return false;
-                    },
-                    child: NotificationListener<ScrollNotification>(
-                      onNotification: _onTimelineScroll,
-                      child: RefreshIndicator(
-                        onRefresh: w.refreshDetail,
-                        child: RemoteEntrance(
-                          identity: (w.address, threadId),
-                          offset: 6,
-                          onComplete: _scheduleReadCheck,
-                          child: KeyedSubtree(
-                            key: _timelineKey,
-                            child: ListView(
-                              key: const ValueKey('chat-timeline'),
-                              controller: scroll,
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              // 上翻正文时收起键盘，草稿保留在工作台中。
-                              keyboardDismissBehavior:
-                                  ScrollViewKeyboardDismissBehavior.onDrag,
-                              padding: EdgeInsets.fromLTRB(
-                                RemoteTheme.gutter,
-                                widget.topInset + 16,
-                                RemoteTheme.gutter,
-                                _dockHeight + 24,
-                              ),
-                              children: [
-                                if (w.loadingDetail && w.turns.isEmpty)
-                                  const LinearProgressIndicator(minHeight: 2),
-                                if (w.detailError.isNotEmpty)
-                                  ListTile(
-                                    title: Text(w.detailError),
-                                    trailing: TextButton(
-                                      onPressed: w.refreshDetail,
-                                      child: const Text('重试'),
-                                    ),
-                                  ),
-                                ...children,
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+      builder: (context, constraints) {
+        final compact =
+            constraints.maxHeight < 520 ||
+            MediaQuery.viewInsetsOf(context).bottom > 0;
+        final pending = w.requests
+            .where((r) => r['status'] != 'resolved')
+            .toList();
+        // 顶栏、消息区和输入区按自然高度排列，键盘出现或切换大字号时无需测量悬浮层。
+        // 只有回到最新消息是覆盖按钮，阅读位置的计算始终基于真实的可用消息高度。
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: RemoteTheme.readingWidth,
             ),
-          ),
-          // 底部设置摘要没有独立卡片，需要同样的渐隐保护，防止历史正文与摘要叠字。
-          // 24dp 的过渡在输入区上方结束，按钮与输入框本身仍由后绘制的玻璃层接收事件。
-          Positioned(
-            bottom: 0,
-            left: 0,
-            right: 0,
-            height: _dockHeight + 24,
-            child: IgnorePointer(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Theme.of(context).colorScheme.surface
-                          .withValues(alpha: 0),
-                      Theme.of(context).colorScheme.surface
-                          .withValues(alpha: .98),
-                      Theme.of(context).colorScheme.surface
-                          .withValues(alpha: .98),
-                    ],
-                    stops: [0, 24 / (_dockHeight + 24), 1],
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            bottom: _dockHeight + 8,
-            right: 16,
-            child: ValueListenableBuilder<bool>(
-              valueListenable: _showLatest,
-              builder: (context, visible, _) => RemoteVisibility(
-                visible: visible,
-                child: PressFeedback(
-                  child: GlassPanel(
-                    radius: 24,
-                    padding: EdgeInsets.zero,
-                    child: IconButton(
-                      tooltip: '回到最新消息',
-                      onPressed: () {
-                        _disclosureAnchor = null;
-                        follow = true;
-                        // 系统要求减少动态效果时直接定位；animateTo 不接受零时长。
-                        if (MediaQuery.disableAnimationsOf(context)) {
-                          scroll.jumpTo(scroll.position.maxScrollExtent);
-                          return;
-                        }
-                        scroll.animateTo(
-                          scroll.position.maxScrollExtent,
-                          duration: RemoteTheme.motion(
-                            context,
-                            RemoteTheme.structural,
-                          ),
-                          curve: Curves.easeOutCubic,
-                        );
-                      },
-                      icon: const Icon(Icons.arrow_downward),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: MeasureSize(
-              onChange: (size) {
-                if (mounted && (_dockHeight - size.height).abs() > .5) {
-                  setState(() => _dockHeight = size.height);
-                }
-              },
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: RemoteTheme.readingWidth,
-                  maxHeight: math.max(
-                    0,
-                    constraints.maxHeight - widget.topInset - 16,
-                  ),
-                ),
-                // 极短视口优先露出底部输入和发送，额外审批可在自己的区域滚动。
-                child: SingleChildScrollView(
-                  reverse: true,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+            child: Column(
+              children: [
+                Expanded(
+                  child: Stack(
                     children: [
-                      RemoteVisibility(
-                        key: ValueKey(('requests', w.address, threadId)),
-                        visible: w.requests.any(
-                          (r) => r['status'] != 'resolved',
-                        ),
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            // 按键盘弹出后的实际可用高度分配审批区，短屏也留出消息输入空间。
-                            maxHeight: constraints.maxHeight * .35,
-                          ),
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            child: RemoteItemGroup(
-                              children: [
-                                for (final r in w.requests.where(
-                                  (r) => r['status'] != 'resolved',
-                                ))
-                                  RequestLauncher(
-                                    key: ValueKey('${threadId}_${r['id']}'),
-                                    w: w,
-                                    request: r,
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      ExecutionStatusBar(
-                        key: ValueKey(('activity', w.address, threadId)),
-                        w: w,
-                        compact:
-                            constraints.maxHeight < 520 ||
-                            MediaQuery.viewInsetsOf(context).bottom > 0,
-                      ),
-                      if (w.capable('send'))
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            child: TextButton.icon(
-                              onPressed: w.canWrite && !w.loadingDetail
-                                  ? () => editSessionSettings(context, w)
-                                  : null,
-                              style: TextButton.styleFrom(
-                                minimumSize: const Size(48, 48),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                              ),
-                              icon: const Icon(Icons.tune, size: 15),
-                              // Plan 独立保留空间，大字号下不能随模型名称一起被省略。
-                              label: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      '${modelDisplayName(w)} · ${effortLabel(object(w.selected?['settings'])['effort']?.toString() ?? '默认')} · ${reviewerLabel(object(w.selected?['settings'])['approvalsReviewer'])}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  if (w.planning) ...[
-                                    const SizedBox(width: 8),
-                                    const Text(
-                                      'Plan',
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.w700,
+                      Positioned.fill(
+                        child: RepaintBoundary(
+                          child: NotificationListener<ScrollMetricsNotification>(
+                            onNotification: (notification) {
+                              // 只对消息列表本身的尺寸变化同步跟随，排除图文和代码块的内部滚动。
+                              if (notification.depth == 0) {
+                                _scheduleScrollSync();
+                              }
+                              return false;
+                            },
+                            child: NotificationListener<ScrollNotification>(
+                              onNotification: _onTimelineScroll,
+                              child: RefreshIndicator(
+                                onRefresh: w.refreshDetail,
+                                child: RemoteEntrance(
+                                  identity: (w.address, threadId),
+                                  offset: 6,
+                                  onComplete: _scheduleReadCheck,
+                                  child: KeyedSubtree(
+                                    key: _timelineKey,
+                                    child: ListView(
+                                      key: const ValueKey('chat-timeline'),
+                                      controller: scroll,
+                                      physics:
+                                          const AlwaysScrollableScrollPhysics(),
+                                      keyboardDismissBehavior:
+                                          ScrollViewKeyboardDismissBehavior
+                                              .onDrag,
+                                      padding: const EdgeInsets.fromLTRB(
+                                        20,
+                                        16,
+                                        20,
+                                        8,
                                       ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                        child: !w.capable('send')
-                            ? Card(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Text(
-                                    w.loadingDetail
-                                        ? '正在确认会话状态…'
-                                        : w.selected?['controlReason'] ??
-                                              '当前会话仅供查看。请在共享 Codex 桌面打开，或新建会话。',
-                                  ),
-                                ),
-                              )
-                            : Center(
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxWidth: RemoteTheme.readingWidth,
-                                  ),
-                                  child: GlassPanel(
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        RemoteVisibility(
-                                          key: ValueKey((
-                                            'drafts',
-                                            w.address,
-                                            threadId,
-                                          )),
-                                          visible:
-                                              w.draftAttachments.isNotEmpty,
-                                          child: DraftAttachmentStrip(w: w),
-                                        ),
-                                        RemoteVisibility(
-                                          key: ValueKey((
-                                            'upload',
-                                            w.address,
-                                            threadId,
-                                          )),
-                                          visible: w.uploadLabel.isNotEmpty,
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 12,
-                                              vertical: 6,
-                                            ),
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Text(
-                                                  w.uploadLabel,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .bodySmall,
-                                                ),
-                                                const SizedBox(height: 4),
-                                                LinearProgressIndicator(
-                                                  value: w.uploadProgress,
-                                                ),
-                                              ],
+                                        if (w.loadingDetail && w.turns.isEmpty)
+                                          const LinearProgressIndicator(
+                                            minHeight: 2,
+                                          ),
+                                        if (w.detailError.isNotEmpty)
+                                          ListTile(
+                                            title: Text(w.detailError),
+                                            trailing: TextButton(
+                                              onPressed: w.refreshDetail,
+                                              child: const Text('重试'),
                                             ),
                                           ),
-                                        ),
-                                        Row(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.end,
-                                          children: [
-                                            IconButton(
-                                              tooltip: '选择附件',
-                                              onPressed:
-                                                  w.canWrite &&
-                                                      !w.preparingSend &&
-                                                      !w.pickingAttachments
-                                                  ? () => _chooseAttachment(
-                                                      context,
-                                                      w,
-                                                    )
-                                                  : null,
-                                              icon: w.pickingAttachments
-                                                  ? const SizedBox(
-                                                      width: 20,
-                                                      height: 20,
-                                                      child:
-                                                          CircularProgressIndicator(
-                                                            strokeWidth: 2,
-                                                          ),
-                                                    )
-                                                  : const Icon(
-                                                      Icons.add_rounded,
-                                                      size: 28,
-                                                    ),
-                                            ),
-                                            Expanded(
-                                              child: TextField(
-                                                controller: input,
-                                                focusNode: _inputFocus,
-                                                minLines: 1,
-                                                maxLines:
-                                                    constraints.maxHeight < 400
-                                                    ? 2
-                                                    : 6,
-                                                maxLength: 50000,
-                                                onChanged: w.setDraft,
-                                                decoration: InputDecoration(
-                                                  counterText: '',
-                                                  hintText: w.active
-                                                      ? '补充指令…'
-                                                      : w.planning
-                                                      ? '描述需求，先制定计划…'
-                                                      : '描述你的任务…',
-                                                  filled: false,
-                                                  border: InputBorder.none,
-                                                  enabledBorder:
-                                                      InputBorder.none,
-                                                  focusedBorder:
-                                                      InputBorder.none,
-                                                  contentPadding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 14,
-                                                        vertical: 12,
-                                                      ),
-                                                ),
-                                              ),
-                                            ),
-                                            if (w.active &&
-                                                w.capable('interrupt'))
-                                              IconButton.filledTonal(
-                                                tooltip: '停止任务',
-                                                onPressed: w.canWrite
-                                                    ? w.stop
-                                                    : null,
-                                                icon: const Icon(
-                                                  Icons.stop_rounded,
-                                                ),
-                                              ),
-                                            const SizedBox(width: 4),
-                                            ComposerSendButton(
-                                              // 切换主机／会话时销毁旧反馈，旧请求回执不会污染新按钮。
-                                              key: ValueKey((
-                                                'composer-send',
-                                                w.address,
-                                                threadId,
-                                                _threadGeneration,
-                                              )),
-                                              enabled: w.canSend,
-                                              appending: w.active,
-                                              uploading:
-                                                  w.uploadLabel.isNotEmpty,
-                                              onSend: () async {
-                                                _disclosureAnchor = null;
-                                                follow = true;
-                                                await w.send();
-                                              },
-                                            ),
-                                          ],
-                                        ),
+                                        ...children,
                                       ],
                                     ),
                                   ),
                                 ),
                               ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        bottom: 8,
+                        right: 16,
+                        child: ValueListenableBuilder<bool>(
+                          valueListenable: _showLatest,
+                          builder: (context, visible, _) => RemoteVisibility(
+                            visible: visible,
+                            child: PressFeedback(
+                              child: Material(
+                                color: Theme.of(context).colorScheme.surface,
+                                shape: CircleBorder(
+                                  side: BorderSide(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .outlineVariant,
+                                  ),
+                                ),
+                                child: IconButton(
+                                  tooltip: '回到最新消息',
+                                  onPressed: () {
+                                    _disclosureAnchor = null;
+                                    follow = true;
+                                    if (MediaQuery.disableAnimationsOf(
+                                      context,
+                                    )) {
+                                      scroll.jumpTo(
+                                        scroll.position.maxScrollExtent,
+                                      );
+                                      return;
+                                    }
+                                    scroll.animateTo(
+                                      scroll.position.maxScrollExtent,
+                                      duration: RemoteTheme.motion(
+                                        context,
+                                        RemoteTheme.structural,
+                                      ),
+                                      curve: Curves.easeOutCubic,
+                                    );
+                                  },
+                                  icon: Icon(
+                                    Icons.arrow_downward,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .primary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ],
                   ),
                 ),
+                ConstrainedBox(
+                  // 小屏、软键盘、大字号叠加时，操作区可以独立滚动；起始位置优先保留发送键。
+                  constraints: BoxConstraints(
+                    maxHeight: math.max(0, constraints.maxHeight - 32),
+                  ),
+                  child: SingleChildScrollView(
+                    reverse: true,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        RemoteVisibility(
+                          key: ValueKey(('requests', w.address, threadId)),
+                          visible: pending.isNotEmpty,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: constraints.maxHeight * .35,
+                            ),
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                              ),
+                              child: RemoteItemGroup(
+                                children: [
+                                  for (final r in pending)
+                                    RequestLauncher(
+                                      key: ValueKey('${threadId}_${r['id']}'),
+                                      w: w,
+                                      request: r,
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        ExecutionStatusBar(
+                          key: ValueKey(('activity', w.address, threadId)),
+                          w: w,
+                          compact: compact,
+                          // 同一条审批只呈现一个入口；断线、未知回执和停止仍由状态栏负责。
+                          hasRequestCards: pending.isNotEmpty,
+                          onShowTool: (turn, item) => _showTool(w, turn, item),
+                        ),
+                        if (w.capable('send'))
+                          _composer(w, compact)
+                        else
+                          Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Text(
+                              w.loadingDetail
+                                  ? '正在确认会话状态…'
+                                  : w.selected?['controlReason'] ??
+                                        '当前会话仅供查看。请在共享 Codex 桌面打开，或新建会话。',
+                              style: TextStyle(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 点状态条时才加载具体工具。面板与会话内的记录共享缓存、错误重试与文件预览入口。
+  /// 只跟踪点开时的工具，避免任务进入下一条命令后把用户正在阅读的输出替换掉。
+  void _showTool(Workbench w, Json turn, Json item) {
+    final address = w.address;
+    final threadId = w.selected?['id'];
+    final turnId = turn['id'];
+    showRemoteSheet<void>(
+      context: context,
+      builder: (sheet) => SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 12, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '执行详情',
+                      style: Theme.of(sheet).textTheme.titleLarge,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => Navigator.pop(sheet),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: ListenableBuilder(
+                    listenable: w,
+                    builder: (_, _) {
+                      if (address != w.address ||
+                          threadId != w.selected?['id']) {
+                        return const Text('已切换会话');
+                      }
+                      final current = w.turns
+                          .where((row) => row['id'] == turnId)
+                          .firstOrNull;
+                      final tool = objects(current?['items'])
+                          .where((row) => row['id'] == item['id'])
+                          .firstOrNull;
+                      if (tool == null) return const Text('该操作已结束');
+                      return ToolRecord(
+                        item: tool,
+                        turnId: turnId?.toString(),
+                        w: w,
+                        initiallyOpen: true,
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 不猜测消息时间。旧主机和刚创建、尚未同步开始时间的轮次不显示分隔符。
+  Widget? _timestamp(Json turn) {
+    final ms = turn['startedAtMs'];
+    final seconds = turn['startedAt'];
+    final time = ms is num
+        ? ms
+        : seconds is num
+        ? seconds * 1000
+        : 0;
+    if (!time.isFinite || time <= 0 || time > 8640000000000000) {
+      return null;
+    }
+    final start = DateTime.fromMillisecondsSinceEpoch(time.toInt());
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    final day = DateUtils.isSameDay(start, now)
+        ? '今天'
+        : DateUtils.isSameDay(start, DateTime(now.year, now.month, now.day - 1))
+        ? '昨天'
+        : '${start.year}/${two(start.month)}/${two(start.day)}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Text(
+        '$day ${two(start.hour)}:${two(start.minute)}',
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 13,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+
+  /// 编辑区先给文字与附件一整行，模型和发送按钮共享下一行，窄屏也不挤占输入宽度。
+  Widget _composer(Workbench w, bool compact) {
+    final scheme = Theme.of(context).colorScheme;
+    final settings = object(w.selected?['settings']);
+    final effort = effortLabel(settings['effort']?.toString() ?? '默认');
+    final reviewer = reviewerLabel(settings['approvalsReviewer']);
+    return Container(
+      margin: EdgeInsets.fromLTRB(15, 4, 15, compact ? 6 : 12),
+      padding: const EdgeInsets.fromLTRB(6, 6, 6, 4),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(21),
+        border: Border.all(color: scheme.outlineVariant),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0d33216e),
+            blurRadius: 12,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          RemoteVisibility(
+            key: ValueKey(('drafts', w.address, threadId)),
+            visible: w.draftAttachments.isNotEmpty,
+            child: DraftAttachmentStrip(w: w),
+          ),
+          RemoteVisibility(
+            key: ValueKey(('upload', w.address, threadId)),
+            visible: w.uploadLabel.isNotEmpty,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    w.uploadLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 4),
+                  LinearProgressIndicator(value: w.uploadProgress),
+                ],
               ),
             ),
+          ),
+          TextField(
+            controller: input,
+            focusNode: _inputFocus,
+            minLines: 1,
+            maxLines: compact ? 2 : 5,
+            maxLength: 50000,
+            onChanged: w.setDraft,
+            decoration: InputDecoration(
+              counterText: '',
+              hintText: w.active
+                  ? w.capable('steer')
+                        ? '追加要求…'
+                        : '任务完成后发送…'
+                  : w.planning
+                  ? '描述需求，先制定计划…'
+                  : '给 Codex 发送消息…',
+              hintMaxLines: 1,
+              filled: false,
+              isDense: true,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 9,
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              IconButton(
+                tooltip: '选择附件',
+                onPressed:
+                    w.canWrite && !w.preparingSend && !w.pickingAttachments
+                    ? () => _chooseAttachment(context, w)
+                    : null,
+                icon: w.pickingAttachments
+                    ? const SizedBox.square(
+                        dimension: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.add_rounded, size: 25),
+              ),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Tooltip(
+                    message: '会话设置',
+                    child: TextButton(
+                      onPressed: w.canWrite && !w.loadingDetail
+                          ? () => editSessionSettings(context, w)
+                          : null,
+                      style: TextButton.styleFrom(
+                        foregroundColor: scheme.onSurface,
+                        minimumSize: const Size(48, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          // 保留真实审核策略和独立的 Plan 标志，不允许长模型名遮蔽本轮模式。
+                          if (w.planning) ...[
+                            Text(
+                              'Plan',
+                              style: TextStyle(
+                                color: scheme.primary,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Flexible(
+                            child: Text(
+                              '${modelDisplayName(w)} · $effort · $reviewer',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                          Icon(
+                            Icons.keyboard_arrow_down_rounded,
+                            size: 17,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ComposerSendButton(
+                // 切换主机或会话后，旧请求的完成事件不能污染新输入框的按钮反馈。
+                key: ValueKey((
+                  'composer-send',
+                  w.address,
+                  threadId,
+                  _threadGeneration,
+                )),
+                enabled: w.canSend,
+                appending: w.active,
+                uploading: w.uploadLabel.isNotEmpty,
+                onSend: () async {
+                  _disclosureAnchor = null;
+                  follow = true;
+                  await w.send();
+                },
+              ),
+            ],
           ),
         ],
       ),
@@ -962,6 +1021,10 @@ class _ConversationState extends State<Conversation> {
                     w: w,
                     turnId: turn['id'].toString(),
                     onDisclosure: _beginDisclosure,
+                    initiallyOpen:
+                        turn['status'] == 'inProgress' &&
+                        item['type'] == 'fileChange' &&
+                        item['detailsDeferred'] != true,
                   ),
             ],
           ),
@@ -1164,42 +1227,37 @@ class Message extends StatelessWidget {
       );
     }
     final text = readable(item['text']);
-    if (!user && text.isEmpty) return const SizedBox.shrink();
+    if (text.isEmpty) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.only(bottom: 24),
-      child: Align(
-        alignment: user ? Alignment.centerRight : Alignment.centerLeft,
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: RemoteTheme.readingWidth),
-          padding: EdgeInsets.all(user ? 16 : 4),
-          decoration: user
-              ? BoxDecoration(
-                  color: Theme.of(context).colorScheme.secondaryContainer,
-                  borderRadius: BorderRadius.circular(20),
-                )
-              : null,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              if (!user)
-                Text(
-                  'Codex',
-                  style: Theme.of(context).textTheme.labelMedium
-                      ?.copyWith(color: Theme.of(context).colorScheme.primary),
+              Image.asset(
+                'assets/pixel/bot.png',
+                width: 30,
+                height: 27,
+                fit: BoxFit.contain,
+                filterQuality: FilterQuality.none,
+                excludeFromSemantics: true,
+              ),
+              const SizedBox(width: 9),
+              const Text(
+                'Codex',
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -.35,
                 ),
-              if (!user) const SizedBox(height: 6),
-              if (text.isNotEmpty) _markdown(context, text, cwd),
-              ChatQuestionReply(w: w, item: item, onSubmitted: onSendReply),
-              for (final part in parts) ...[
-                if (part['type'] == 'text' && readable(part['text']).isNotEmpty)
-                  _markdown(context, readable(part['text']), cwd),
-                if (userAttachment(part, cwd)
-                    case final AttachmentSource attachment)
-                  AttachmentButton.resolved(w: w, attachment: attachment),
-              ],
+              ),
             ],
           ),
-        ),
+          const SizedBox(height: 9),
+          _markdown(context, text, cwd),
+          ChatQuestionReply(w: w, item: item, onSubmitted: onSendReply),
+        ],
       ),
     );
   }
@@ -1216,7 +1274,7 @@ class Message extends StatelessWidget {
       ...attachments.where((source) => !source.image),
     ];
     return Padding(
-      padding: const EdgeInsets.only(bottom: 24),
+      padding: const EdgeInsets.only(bottom: 14),
       child: Align(
         alignment: Alignment.centerRight,
         child: ConstrainedBox(
@@ -1243,13 +1301,25 @@ class Message extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 6),
                     child: Container(
-                      constraints: const BoxConstraints(
-                        maxWidth: RemoteTheme.readingWidth,
+                      // 限制文字气泡宽度，附件栏仍能使用整行空间。
+                      constraints: BoxConstraints(
+                        maxWidth: math.min(
+                          RemoteTheme.readingWidth * .86,
+                          MediaQuery.sizeOf(context).width * .78,
+                        ),
                       ),
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 15,
+                        vertical: 12,
+                      ),
                       decoration: BoxDecoration(
                         color: Theme.of(context).colorScheme.secondaryContainer,
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: const BorderRadius.only(
+                          topLeft: Radius.circular(18),
+                          topRight: Radius.circular(18),
+                          bottomLeft: Radius.circular(18),
+                          bottomRight: Radius.circular(5),
+                        ),
                       ),
                       child: _markdown(context, readable(part['text']), cwd),
                     ),
@@ -1309,28 +1379,32 @@ class TurnProcessPanel extends StatefulWidget {
 }
 
 class _TurnProcessPanelState extends State<TurnProcessPanel> {
-  late bool open = widget.turn['status'] == 'inProgress';
+  bool open = false;
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: ExpansionTile(
-      initiallyExpanded: open,
-      tilePadding: const EdgeInsets.symmetric(horizontal: 4),
-      title: Text(
-        widget.turn['processLabel'] ?? turnDurationLabel(widget.turn),
-        style: TextStyle(
-          fontSize: 13,
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
+  Widget build(BuildContext context) {
+    // 正在处理的公开说明和各条活动直接进入时间线，避免与输入区的实时状态重复。
+    if (widget.turn['status'] == 'inProgress') return widget.builder();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: ExpansionTile(
+        initiallyExpanded: open,
+        tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+        title: Text(
+          widget.turn['processLabel'] ?? turnDurationLabel(widget.turn),
+          style: TextStyle(
+            fontSize: 13,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         ),
+        expansionAnimationStyle: RemoteMotion.style(context),
+        onExpansionChanged: (value) {
+          widget.onDisclosure?.call(context);
+          setState(() => open = value);
+        },
+        children: [if (open) widget.builder()],
       ),
-      expansionAnimationStyle: RemoteMotion.style(context),
-      onExpansionChanged: (value) {
-        widget.onDisclosure?.call(context);
-        setState(() => open = value);
-      },
-      children: [if (open) widget.builder()],
-    ),
-  );
+    );
+  }
 }
 
 /// 上游优先提供毫秒时长；旧协议缺少时长时从轮次时间戳计算，不从消息文字猜测用时。
@@ -1523,7 +1597,7 @@ const _toolNames = {
   'collabAgentToolCall': '协作任务',
 };
 
-/// 收起时仅展示活动名称；状态、退出码和正文都在点击单条后展示。
+/// 收起时只使用轻量标题和文件统计，不为获取数量预取工具详情。
 class ToolRecord extends StatefulWidget {
   const ToolRecord({
     super.key,
@@ -1531,7 +1605,9 @@ class ToolRecord extends StatefulWidget {
     required this.w,
     this.turnId,
     this.onDisclosure,
+    this.initiallyOpen = false,
   });
+  final bool initiallyOpen;
   final Json item;
   final Workbench w;
   final String? turnId;
@@ -1541,7 +1617,10 @@ class ToolRecord extends StatefulWidget {
 }
 
 class _ToolRecordState extends State<ToolRecord> {
-  bool open = false;
+  late bool open = widget.initiallyOpen;
+  // 同一份已加载详情仅解析一次；消息流式增量不能反复切分大型补丁。
+  Object? _previousChanges;
+  List<FilePatch> _patches = const [];
   Workbench get w => widget.w;
   @override
   Widget build(BuildContext context) {
@@ -1555,15 +1634,76 @@ class _ToolRecordState extends State<ToolRecord> {
         }
       });
     }
+    final resolved = deferred ? object(detail?['item']) : item;
+    final changes = resolved['changes'];
+    if (!identical(changes, _previousChanges)) {
+      _previousChanges = changes;
+      _patches = objects(changes).map(FilePatch.fromJson).toList();
+    }
+    final fileChange = item['type'] == 'fileChange';
+    final count = item['fileCount'] ?? _patches.length;
+    final stats = item['added'] is int && item['removed'] is int
+        ? (added: item['added'] as int, removed: item['removed'] as int)
+        : FilePatch.aggregate(_patches);
+    final failed =
+        item['status'] == 'failed' ||
+        (item['exitCode'] is num && item['exitCode'] != 0);
+    final done = item['status'] == 'completed' && !failed;
+    final scheme = Theme.of(context).colorScheme;
+    final name = fileChange && count is int && count > 0 && done
+        ? '已修改 $count 个文件'
+        : item['title'] ??
+              item['tool'] ??
+              item['name'] ??
+              _toolNames[item['type']] ??
+              item['type'] ??
+              '工具活动';
     return ExpansionTile(
-      title: Text(
-        item['title'] ??
-            item['tool'] ??
-            item['name'] ??
-            _toolNames[item['type']] ??
-            item['type'] ??
-            '工具活动',
-        style: const TextStyle(fontSize: 13),
+      initiallyExpanded: open,
+      tilePadding: EdgeInsets.zero,
+      minTileHeight: 46,
+      dense: true,
+      showTrailingIcon: false,
+      title: Row(
+        children: [
+          Icon(
+            failed
+                ? Icons.error_outline_rounded
+                : done
+                ? Icons.check_circle_outline_rounded
+                : Icons.terminal_rounded,
+            size: 18,
+            color: failed
+                ? scheme.error
+                : done
+                ? RemoteTheme.success(context)
+                : scheme.primary,
+          ),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text(
+              name,
+              style: TextStyle(fontSize: 14, color: scheme.onSurface),
+            ),
+          ),
+          if (fileChange && stats != null) ...[
+            const SizedBox(width: 8),
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: ChangeTotals(count: stats),
+              ),
+            ),
+          ],
+          const SizedBox(width: 6),
+          Icon(
+            open
+                ? Icons.keyboard_arrow_down_rounded
+                : Icons.chevron_right_rounded,
+            size: 18,
+            color: scheme.onSurfaceVariant,
+          ),
+        ],
       ),
       expansionAnimationStyle: RemoteMotion.style(context),
       onExpansionChanged: (value) {
@@ -1573,12 +1713,12 @@ class _ToolRecordState extends State<ToolRecord> {
           w.loadItemDetail(widget.turnId!, item['id'].toString());
         }
       },
-      childrenPadding: const EdgeInsets.all(12),
+      childrenPadding: const EdgeInsets.only(left: 28, bottom: 10),
       expandedCrossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (open)
           if (!deferred || detail?['loaded'] == true)
-            _body(context, deferred ? object(detail?['item']) : item)
+            _body(context, resolved)
           else if (detail?['error'] is String && detail?['error'] != '')
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1633,19 +1773,37 @@ class _ToolRecordState extends State<ToolRecord> {
             .join('\n');
       }
     }
-    if (item['type'] == 'fileChange') {
-      output = objects(item['changes'])
-          .map(
-            (change) =>
-                '${change['path']}\n${change['diff'] ?? readable(change['kind'])}',
-          )
-          .join('\n\n');
-    }
     final text = readable(output);
+    // 详情面板可以比原记录存活更久。点击某个文件时必须沿用该记录的主机、会话和目录。
+    final cwd = item['cwd']?.toString() ?? w.selected?['cwd']?.toString();
+    final threadId = w.selected?['id'];
+    final address = w.address;
+    final workbench = w;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (item['status'] != null || item['exitCode'] != null)
+        if (_patches.isNotEmpty)
+          FileChangePreview(
+            patches: _patches,
+            onOpen: (sheet, path) {
+              if (address != workbench.address ||
+                  threadId != workbench.selected?['id']) {
+                Navigator.pop(sheet);
+                return;
+              }
+              final source = fileSource(path, cwd, rawPath: true);
+              showAttachment(
+                sheet,
+                workbench,
+                '',
+                source.name,
+                attachment: source,
+              );
+            },
+          ),
+        if ((_patches.isEmpty && item['status'] != null) ||
+            item['status'] == 'failed' ||
+            item['exitCode'] != null)
           Text(
             '${statusLabel(item['status'])}${item['exitCode'] != null ? ' · 退出码 ${item['exitCode']}' : ''}',
             style: TextStyle(
@@ -1675,16 +1833,6 @@ class _ToolRecordState extends State<ToolRecord> {
           w.selected?['cwd']?.toString(),
         ))
           AttachmentButton.resolved(w: w, attachment: attachment),
-        for (final change in objects(item['changes']))
-          if (change['path'] != null)
-            AttachmentButton.resolved(
-              w: w,
-              attachment: fileSource(
-                change['path'],
-                item['cwd']?.toString() ?? w.selected?['cwd']?.toString(),
-                rawPath: true,
-              ),
-            ),
       ],
     );
   }

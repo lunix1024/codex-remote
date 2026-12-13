@@ -1,8 +1,12 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:codex_remote/api.dart';
 import 'package:codex_remote/connection_store.dart';
+import 'package:codex_remote/host_management.dart';
 import 'package:codex_remote/main.dart';
+import 'package:codex_remote/ui/components/new_thread_sheet.dart';
+import 'package:codex_remote/ui/components/selection_controls.dart';
 import 'package:codex_remote/ui/theme/remote_theme.dart';
 import 'package:codex_remote/workbench.dart';
 import 'package:flutter/material.dart';
@@ -12,14 +16,34 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// 仅在主机页切换测试中模拟认证结果，不访问任何实际网络或已保存的口令。
+class _SwitchingWorkbench extends Workbench {
+  _SwitchingWorkbench(super.prefs);
+  bool fail = true;
+  int attempts = 0;
+
+  @override
+  Future<void> connectHost(
+    ConnectionCredentials host, {
+    String? replacingAddress,
+    bool useHostName = false,
+  }) async {
+    attempts++;
+    if (fail) throw ApiException('目标主机无法访问');
+    address = host.address;
+    emit();
+  }
+}
+
 void main() {
   setUp(() {
     FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({});
   });
 
-  Future<Workbench> create() async {
-    final w = Workbench(await SharedPreferences.getInstance())
+  Future<Workbench> create({bool simulateSwitch = false}) async {
+    final prefs = await SharedPreferences.getInstance();
+    final w = (simulateSwitch ? _SwitchingWorkbench(prefs) : Workbench(prefs))
       ..address = 'http://home:3210/'
       ..ready = true
       ..hosts = const [
@@ -41,6 +65,7 @@ void main() {
     Size size = const Size(390, 844),
     Brightness brightness = Brightness.light,
     GlobalKey? boundary,
+    VoidCallback? onConnected,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -58,10 +83,9 @@ void main() {
             child: RemoteBackdrop(child: child!),
           ),
           home: Scaffold(
-            body: SizedBox(
-              width: 300,
-              child: ThreadList(w: w, onNew: () {}),
-            ),
+            body: onConnected == null
+                ? ThreadList(w: w, onNew: () {})
+                : HostPage(w: w, onConnected: onConnected),
           ),
         ),
       ),
@@ -69,15 +93,13 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('侧栏替换标语，emoji 与齿轮跟随名称字号缩放且长名称保持单行', (tester) async {
+  testWidgets('首页电脑图标与主机管理入口在大字号下保留单行名称', (tester) async {
     final w = await create();
     for (final scale in [1.0, 1.6, 2.4]) {
       await mount(tester, w, scale: scale);
       final text = tester.widget<Text>(find.text('家里电脑'));
-      final emoji = tester.widget<Text>(find.text('🖥️'));
-      final icon = tester.widget<Icon>(find.byIcon(Icons.settings_outlined));
-      expect(emoji.style!.fontSize, text.style!.fontSize);
-      expect(icon.size, text.style!.fontSize! * scale);
+      expect(find.byIcon(Icons.laptop_mac_outlined), findsOneWidget);
+      expect(find.byTooltip('主机管理').hitTestable(), findsOneWidget);
       expect(text.maxLines, 1);
       expect(find.text('与 Codex 桌面共享同一个任务'), findsNothing);
       expect(tester.takeException(), isNull);
@@ -90,8 +112,71 @@ void main() {
       ),
     ];
     await mount(tester, w, scale: 2.4);
+    expect(tester.widget<Text>(find.text(w.hostLabel)).maxLines, 1);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('标签页确认后再切换，失败保留当前主机，成功仅通知上层导航', (tester) async {
+    final w = await create(simulateSwitch: true) as _SwitchingWorkbench;
+    w.streamConnected = true;
+    w.status = {'connected': true};
+    var connected = 0;
+    await mount(tester, w, onConnected: () => connected++);
+    expect(find.text('已连接'), findsOneWidget);
+    expect(find.text('home:3210'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+    expect(find.text('扫码添加').hitTestable(), findsOneWidget);
+    expect(find.text('手动添加').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('公司电脑'));
+    await tester.pumpAndSettle();
+    expect(w.attempts, 0);
+    expect(find.text('退出登录'), findsNothing);
+    expect(find.text('编辑'), findsOneWidget);
+    expect(find.text('重新扫码'), findsOneWidget);
+    expect(find.text('删除'), findsOneWidget);
+    await tester.tap(find.text('连接并切换'));
+    await tester.pumpAndSettle();
+    expect(find.text('目标主机无法访问'), findsOneWidget);
+    expect(w.address, 'http://home:3210/');
+    expect(connected, 0);
+    w.fail = false;
+    await tester.tap(find.text('公司电脑'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('连接并切换'));
+    await tester.pumpAndSettle();
+    expect(connected, 1);
+    expect(w.address, 'http://company:3210/');
+    expect(find.byType(HostPage), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('当前主机离线仍可编辑或退出，退出不会删除主机和口令', (tester) async {
+    final w = await create();
+    for (final host in w.hosts) {
+      await const ConnectionStore().save(host);
+    }
+    await mount(tester, w, onConnected: () => fail('退出不应触发连接成功'));
+    expect(find.text('连接中断'), findsOneWidget);
+    await tester.tap(find.text('家里电脑'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑主机'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('家里电脑'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('退出登录'));
+    await tester.pumpAndSettle();
+    expect(w.ready, isFalse);
+    expect(await const ConnectionStore().read(), isNull);
+    expect(
+      (await const ConnectionStore().readAll()).first.token,
+      'home-secret',
+    );
+    expect(find.byType(HostPage), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('管理列表不显示口令，编辑可提取链接，失败保留输入，删除当前主机可继续管理其他主机', (tester) async {
@@ -185,6 +270,36 @@ void main() {
     }
 
     await capture('host-entry-large-text');
+    // 比较主机页和新建页所展示的同一台电脑。使用测试数据，不读取开发机上的配置或文件。
+    w.streamConnected = true;
+    w.status = {'connected': true};
+    w.projects = [
+      {'id': 'sample', 'name': 'atlas-web', 'path': r'D:\Developer\atlas-web'},
+    ];
+    w.sessionOptions = {'projectCreation': true};
+    w.newSettings = {
+      'model': 'GPT-5.4',
+      'effort': 'high',
+      'approvalsReviewer': 'user',
+    };
+    await mount(tester, w, boundary: boundary);
+    await tester.tap(find.text('主机'));
+    await tester.pumpAndSettle();
+    await capture('host-page');
+    final page = Navigator.of(tester.element(find.byType(HostPage))).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => SelectionHost(
+          child: NewThreadSheet(w: w, initialProject: 'sample', fullPage: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await capture('new-thread-page');
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(await page, isNull);
+    await tester.tap(find.text('会话'));
+    await tester.pumpAndSettle();
     // 先记录普通字号下两个入口与标题同行的实际渲染，再继续检查大字号表单。
     await mount(tester, w, boundary: boundary);
     await tester.tap(find.byTooltip('主机管理'));

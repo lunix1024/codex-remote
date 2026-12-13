@@ -20,8 +20,7 @@ Future<void> showThreadDetails(BuildContext context, Workbench w) async {
 
 /// 兼容主机的 Unix 秒、毫秒和 ISO 时间，统一按手机本地时区显示到分钟。
 /// 缺失或异常值明确显示“暂无记录”，不猜测时间，也不把空值转换成 1970 年。
-String threadDetailsTime(dynamic value) {
-  const missing = '暂无记录';
+DateTime? threadDate(dynamic value) {
   DateTime? date;
   final number = value is num
       ? value
@@ -29,14 +28,19 @@ String threadDetailsTime(dynamic value) {
       ? num.tryParse(value)
       : null;
   if (number != null) {
-    if (!number.isFinite || number <= 0) return missing;
+    if (!number.isFinite || number <= 0) return null;
     final milliseconds = number < 100000000000 ? number * 1000 : number;
-    if (milliseconds > 8640000000000000) return missing;
+    if (milliseconds > 8640000000000000) return null;
     date = DateTime.fromMillisecondsSinceEpoch(milliseconds.round()).toLocal();
   } else if (value is String) {
     date = DateTime.tryParse(value)?.toLocal();
   }
-  if (date == null) return missing;
+  return date;
+}
+
+String threadDetailsTime(dynamic value) {
+  final date = threadDate(value);
+  if (date == null) return '暂无记录';
   String two(int part) => part.toString().padLeft(2, '0');
   return '${date.year.toString().padLeft(4, '0')}-${two(date.month)}-${two(date.day)} '
       '${two(date.hour)}:${two(date.minute)}';

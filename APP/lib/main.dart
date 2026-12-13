@@ -13,10 +13,11 @@ import 'ui/theme/remote_theme.dart';
 import 'ui/components/new_thread_sheet.dart';
 import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
-import 'ui/components/thread_status_icon.dart';
-import 'ui/components/codex_info_sheet.dart';
+import 'ui/workspace_home.dart';
 import 'ui/motion/remote_motion.dart';
 import 'ui/components/selection_controls.dart';
+
+export 'ui/workspace_home.dart' show ThreadList;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,24 +26,62 @@ Future<void> main() async {
   );
 }
 
-/// 原生组件跟随系统深浅色模式，全部页面由同一个工作台状态驱动。
-class RemoteApp extends StatelessWidget {
+/// 主题偏好按设备保存，不随主机切换。没有记录时沿用 Android 的系统设置。
+class RemoteApp extends StatefulWidget {
   const RemoteApp({super.key, required this.workbench});
   final Workbench workbench;
+  @override
+  State<RemoteApp> createState() => _RemoteAppState();
+}
+
+class _RemoteAppState extends State<RemoteApp> {
+  static const _key = 'appearance.theme';
+  late ThemeMode mode =
+      ThemeMode.values
+          .where(
+            (value) => value.name == widget.workbench.prefs.getString(_key),
+          )
+          .firstOrNull ??
+      ThemeMode.system;
+  Future<void> _change(ThemeMode value) async {
+    if (mode == value) return;
+    setState(() => mode = value);
+    try {
+      if (await widget.workbench.prefs.setString(_key, value.name)) return;
+    } catch (_) {
+      // 本次选择仍可用，只有下次启动无法恢复。不要因偏好写入失败中断会话。
+    }
+    if (!mounted) return;
+    widget.workbench.notice = '外观已切换，无法保存到下次启动。';
+    widget.workbench.emit();
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Codex Remote',
     debugShowCheckedModeBanner: false,
+    themeMode: mode,
     theme: RemoteTheme.build(Brightness.light),
     darkTheme: RemoteTheme.build(Brightness.dark),
     builder: (context, child) =>
         RemoteMotionHost(child: RemoteBackdrop(child: child!)),
-    home: Workspace(workbench: workbench),
+    home: Workspace(
+      workbench: widget.workbench,
+      themeMode: mode,
+      onTheme: _change,
+    ),
   );
 }
 
 class Workspace extends StatefulWidget {
-  const Workspace({super.key, required this.workbench});
+  const Workspace({
+    super.key,
+    required this.workbench,
+    required this.themeMode,
+    required this.onTheme,
+  });
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode> onTheme;
   final Workbench workbench;
   @override
   State<Workspace> createState() => _WorkspaceState();
@@ -74,24 +113,71 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _newThread() async {
-    await w.guard(w.loadSessionOptions);
-    if (!mounted) return;
-    // 顶栏新建优先继承当前会话归属；桌面历史缺少 ID 时按工作目录匹配。
-    // 侧栏“全部项目”只影响筛选，不能覆盖正在查看的项目上下文。
-    final currentProject = threadProject(
-      w.selected,
-      w.projects,
-    )?['id']?.toString();
-    final project = w.selected != null
-        ? currentProject ?? ''
-        : (w.projects.any((p) => p['id'] == w.projectId) ? w.projectId : '');
-    await showRemoteSheet<void>(
-      context: context,
-      builder: (context) => SelectionHost(
-        child: NewThreadSheet(w: w, initialProject: project),
-      ),
-    );
+  // 「返回」只改变当前可见页面，保留 SSE、草稿和仍在执行的工作。
+  // 键中包含主机地址，避免在另一台电脑上碰到相同会话 ID 时沿用旧界面。
+  (String, String)? _returnedFrom;
+  int _homeRevision = 0;
+  bool _opening = false;
+  void _back() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _returnedFrom = (w.address, w.selected!['id'].toString()));
+  }
+
+  Future<void> _open(String id) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _returnedFrom = null);
+    final api = w.api;
+    await w.select(id);
+    if (mounted &&
+        w.api == api &&
+        w.selected?['id'] == id &&
+        w.capable('send')) {
+      unawaited(w.guard(w.loadSessionOptions));
+    }
+  }
+
+  Future<void> _newThread({
+    bool fromChat = false,
+    bool addProject = false,
+  }) async {
+    if (_opening || !w.connected || w.pending('__new__') != null) return;
+    _opening = true;
+    final api = w.api;
+    try {
+      await w.guard(w.loadSessionOptions);
+      if (!mounted || w.api != api || !w.connected) return;
+      if (addProject && w.sessionOptions['projectCreation'] != true) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('当前主机暂不支持添加项目。')));
+        return;
+      }
+      // 从对话的更多菜单进入时继承原会话的真实项目；从首页进入时尊重当前筛选。
+      final project = fromChat
+          ? (threadProject(w.selected, w.projects)?['id']?.toString() ?? '')
+          : w.projects.any((p) => p['id'] == w.projectId)
+          ? w.projectId
+          : '';
+      final created = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => SelectionHost(
+            child: NewThreadSheet(
+              w: w,
+              initialProject: project,
+              fullPage: true,
+              startWithProject: addProject,
+            ),
+          ),
+        ),
+      );
+      if (!mounted || created != true || w.selected == null) return;
+      setState(() {
+        _returnedFrom = null;
+        // 新建后工作台会选中目标项目和新会话，清除上次的搜索与局部状态标签。
+        _homeRevision++;
+      });
+    } finally {
+      _opening = false;
+    }
   }
 
   @override
@@ -133,125 +219,149 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     if (!w.ready) return LoginPage(w: w);
     final selected = w.selected;
     final wide = MediaQuery.sizeOf(context).width >= 840;
-    final sidebar = ThreadList(w: w, onNew: _newThread);
-    final content = selected == null
-        ? Center(
-            child: Padding(
-              padding: const EdgeInsets.all(28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const BrandMark(),
-                  const SizedBox(height: 24),
-                  Text(
-                    '继续手头的事。',
-                    style: Theme.of(context).textTheme.headlineMedium,
-                  ),
-                  const SizedBox(height: 12),
-                  const Text(
-                    '选择一个会话查看进展，\n或开始一项新任务。',
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 24),
-                  FilledButton.icon(
-                    onPressed: w.connected && w.pending('__new__') == null
-                        ? _newThread
-                        : null,
-                    icon: const Icon(Icons.add),
-                    label: const Text('新建会话'),
-                  ),
-                ],
+    final showing =
+        selected != null &&
+        (wide || _returnedFrom != (w.address, selected['id'].toString()));
+    final showHome = wide || !showing;
+    final sidebar = ThreadList(
+      key: ValueKey((w.address, _homeRevision)),
+      w: w,
+      visible: showHome,
+      wide: wide,
+      onOpen: _open,
+      onNew: _newThread,
+      onAddProject: () => _newThread(addProject: true),
+      themeMode: widget.themeMode,
+      onTheme: widget.onTheme,
+      notices: wide ? null : _notices(false),
+    );
+    // 仅对话层挂载可见的阅读视口。离开对话后，后台完成的轮次不会被自动标为已读。
+    return PopScope(
+      canPop: wide || !showing,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !wide && showing) _back();
+      },
+      child: Scaffold(
+        body: SafeArea(
+          top: false,
+          child: Row(
+            children: [
+              Expanded(
+                flex: wide
+                    ? 0
+                    : showHome
+                    ? 1
+                    : 0,
+                child: SizedBox(
+                  width: wide
+                      ? 356
+                      : showHome
+                      ? null
+                      : 0,
+                  child: sidebar,
+                ),
               ),
-            ),
-          )
-        : Conversation(
-            w: w,
-            topInset:
-                (w.notice.isNotEmpty || !w.connected || w.operations.isNotEmpty
-                ? 0
-                : RemoteTheme.headerHeight(context)),
-          );
-    return Scaffold(
-      drawer: wide ? null : Drawer(child: RemoteBackdrop(child: sidebar)),
-      // 抽屉收起后重新检查聊天视口，只有此时实际露出的最新结果才可清除未读。
-      onDrawerChanged: (_) => w.emit(),
-      body: SafeArea(
-        top: false,
-        child: Row(
+              if (wide) const VerticalDivider(width: 1),
+              if (wide || showing)
+                Expanded(
+                  child: Column(
+                    children: [
+                      WorkspaceHeader(
+                        w: w,
+                        wide: wide,
+                        onBack: _back,
+                        onNew: () => _newThread(fromChat: true),
+                      ),
+                      _notices(showing),
+                      Expanded(
+                        child: showing
+                            ? Conversation(w: w)
+                            : Center(
+                                child: SingleChildScrollView(
+                                  padding: const EdgeInsets.all(24),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const BrandMark(),
+                                      const SizedBox(height: 18),
+                                      Text(
+                                        '选择一个会话查看进展',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleLarge,
+                                      ),
+                                      const SizedBox(height: 24),
+                                      FilledButton.icon(
+                                        onPressed:
+                                            w.connected &&
+                                                w.pending('__new__') == null
+                                            ? _newThread
+                                            : null,
+                                        icon: const Icon(Icons.add),
+                                        label: const Text('新建会话'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 首页保留连接、创建结果提示，对话内再补充本次会话的待核对操作。
+  /// 提示较长或键盘弹出时允许其独立滚动，不挤走所有消息和编辑区。
+  Widget _notices(bool detail) {
+    final operations = w.operations.where(
+      (op) =>
+          op['threadId'] == '__new__' ||
+          (detail && op['threadId'] == w.selected?['id']),
+    );
+    if (w.notice.isEmpty && w.connected && operations.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight:
+            (MediaQuery.sizeOf(context).height -
+                MediaQuery.viewInsetsOf(context).bottom) *
+            .24,
+      ),
+      child: SingleChildScrollView(
+        primary: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            if (wide) SizedBox(width: 300, child: sidebar),
-            if (wide) const VerticalDivider(width: 1),
-            Expanded(
-              child: Stack(
-                children: [
-                  Padding(
-                    padding: EdgeInsets.only(
-                      top:
-                          selected == null ||
-                              w.notice.isNotEmpty ||
-                              !w.connected ||
-                              w.operations.isNotEmpty
-                          ? RemoteTheme.headerHeight(context)
-                          : 0,
-                    ),
-                    child: Column(
-                      children: [
-                        RemoteVisibility(
-                          visible: w.notice.isNotEmpty,
-                          child: Material(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .secondaryContainer,
-                            child: ListTile(
-                              dense: true,
-                              title: Text(w.notice),
-                              trailing: IconButton(
-                                tooltip: '关闭提示',
-                                icon: const Icon(Icons.close),
-                                onPressed: w.dismissNotice,
-                              ),
-                            ),
-                          ),
-                        ),
-                        RemoteVisibility(
-                          visible: !w.connected,
-                          child: Padding(
-                            padding: const EdgeInsets.all(10),
-                            child: Text(
-                              !w.streamConnected
-                                  ? '实时连接断开，正在重连。草稿已保留。'
-                                  : '主机尚未连接 Codex 桌面，暂时无法发送。',
-                            ),
-                          ),
-                        ),
-                        RemoteItemGroup(
-                          key: ValueKey((w.address, selected?['id'])),
-                          children: [
-                            for (final op in w.operations.where(
-                              (op) =>
-                                  op['threadId'] == '__new__' ||
-                                  op['threadId'] == selected?['id'],
-                            ))
-                              PendingOperation(
-                                key: ValueKey(op['id']),
-                                w: w,
-                                op: op,
-                              ),
-                          ],
-                        ),
-                        Expanded(child: content),
-                      ],
-                    ),
+            if (w.notice.isNotEmpty)
+              Material(
+                color: Theme.of(context).colorScheme.secondaryContainer,
+                child: ListTile(
+                  dense: true,
+                  title: Text(w.notice),
+                  trailing: IconButton(
+                    tooltip: '关闭提示',
+                    icon: const Icon(Icons.close),
+                    onPressed: w.dismissNotice,
                   ),
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: WorkspaceHeader(w: w, wide: wide, onNew: _newThread),
-                  ),
-                ],
+                ),
               ),
-            ),
+            if (!w.connected)
+              Padding(
+                padding: const EdgeInsets.all(10),
+                child: Text(
+                  !w.streamConnected
+                      ? '实时连接断开，正在重连。草稿已保留。'
+                      : '主机尚未连接 Codex 桌面，暂时无法发送。',
+                ),
+              ),
+            for (final op in operations)
+              PendingOperation(key: ValueKey(op['id']), w: w, op: op),
           ],
         ),
       ),
@@ -337,10 +447,15 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 16),
                 const Text('或手动输入／粘贴连接链接'),
                 const SizedBox(height: 36),
-                // 连接字段共用轻量材质，长文和键盘由外层滚动区处理。
-                GlassPanel(
-                  blur: false,
-                  padding: const EdgeInsets.all(20),
+                // 手动登录与扫码共享同一个验证入口，键盘弹出时整页可滚动。
+                Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                      color: Theme.of(context).colorScheme.outlineVariant,
+                    ),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  padding: const EdgeInsets.all(18),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -428,199 +543,6 @@ class _LoginPageState extends State<LoginPage> {
           ),
         ),
       ),
-    ),
-  );
-}
-
-/// 筛选、搜索与分页均使用现有后端接口，保留移动端侧栏上下文。
-class ThreadList extends StatelessWidget {
-  const ThreadList({super.key, required this.w, required this.onNew});
-  final Workbench w;
-  final VoidCallback onNew;
-  @override
-  Widget build(BuildContext context) => SafeArea(
-    child: Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  '会话',
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
-                ),
-              ),
-              CodexInfoButton(w: w),
-              IconButton(
-                tooltip: '新建会话',
-                onPressed: w.connected && w.pending('__new__') == null
-                    ? onNew
-                    : null,
-                icon: const Icon(Icons.add),
-              ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: TextFormField(
-            key: ValueKey(w.ready),
-            initialValue: w.search,
-            decoration: const InputDecoration(
-              hintText: '搜索会话',
-              prefixIcon: Icon(Icons.search),
-              isDense: true,
-            ),
-            onChanged: (value) => w.filter(query: value),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.all(16),
-          child: SelectionField(
-            key: ValueKey(('project-picker', w.address)),
-            label: '项目',
-            value: w.projects.any((p) => p['id'] == w.projectId)
-                ? w.projectId
-                : '',
-            options: [
-              const SelectionOption('', '全部项目'),
-              for (final p in w.projects)
-                SelectionOption(
-                  p['id'].toString(),
-                  projectName(p),
-                  description: p['path']?.toString(),
-                ),
-            ],
-            onChanged: (value) => w.filter(project: value),
-          ),
-        ),
-        SwitchListTile(
-          title: const Text('显示归档会话'),
-          dense: true,
-          value: w.archived,
-          onChanged: (value) => w.filter(archive: value),
-        ),
-        RemoteVisibility(
-          visible: w.loadingThreads,
-          child: const LinearProgressIndicator(minHeight: 2),
-        ),
-        Expanded(
-          child: RemoteEntrance(
-            // 只在返回的结果变化后入场，逐字输入搜索和追加分页不反复淡出整张旧列表。
-            identity: (w.address, w.threads.firstOrNull?['id']),
-            offset: 4,
-            child: RefreshIndicator(
-              onRefresh: w.loadThreads,
-              child: ListView.builder(
-                physics: const AlwaysScrollableScrollPhysics(),
-                itemCount: w.threads.length + 1,
-                itemBuilder: (context, i) {
-                  if (i == w.threads.length) {
-                    return Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: w.threadCursor != null
-                          ? TextButton(
-                              onPressed: w.loadingThreads
-                                  ? null
-                                  : () => w.loadThreads(more: true),
-                              child: const Text('加载更多会话'),
-                            )
-                          : Text(
-                              w.threads.isEmpty ? '暂无会话，下拉刷新或新建。' : '已显示全部会话',
-                              textAlign: TextAlign.center,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                    );
-                  }
-                  final thread = w.threads[i];
-                  final indicator = w.indicatorFor(thread);
-                  return Padding(
-                    key: ValueKey(thread['id']),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 1,
-                    ),
-                    child: Material(
-                      animationDuration: RemoteMotion.duration(
-                        context,
-                        RemoteMotion.quick,
-                      ),
-                      color: thread['id'] == w.selected?['id']
-                          ? Theme.of(context).colorScheme.secondaryContainer
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(14),
-                      // 保留原列表的最小行高；状态文字过渡不能改变点击区域和排版密度。
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 64),
-                        child: ListTile(
-                          key: ValueKey('thread:${thread['id']}'),
-                          // 仅收紧列表留白，不缩小字体；两行标题和系统大字号仍能自然增高。
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                          ),
-                          minTileHeight: 64,
-                          visualDensity: VisualDensity.standard,
-                          minVerticalPadding: 6,
-                          minLeadingWidth: 16,
-                          horizontalTitleGap: 10,
-                          selected: thread['id'] == w.selected?['id'],
-                          selectedTileColor: Colors.transparent,
-                          leading: ThreadStatusIcon(indicator: indicator),
-                          title: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  thread['title'] ?? thread['preview'] ?? '新会话',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              RemoteVisibility(
-                                visible: w.unread(thread),
-                                axis: Axis.horizontal,
-                                child: const Padding(
-                                  padding: EdgeInsets.only(left: 8),
-                                  child: ThreadUnreadDot(),
-                                ),
-                              ),
-                            ],
-                          ),
-                          subtitle: RemoteSwap(
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              key: ValueKey((
-                                threadProjectName(thread, w.projects),
-                                indicator.label,
-                              )),
-                              '${threadProjectName(thread, w.projects)} · ${indicator.label}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          onTap: () {
-                            if (Scaffold.maybeOf(context)?.isDrawerOpen ==
-                                true) {
-                              Navigator.pop(context);
-                            }
-                            // 选择成功后预取只读模型目录，顶栏才能显示名称而非协议编号。
-                            w.select(thread['id']).then((_) {
-                              if (w.capable('send')) {
-                                unawaited(w.guard(w.loadSessionOptions));
-                              }
-                            });
-                          },
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
-        ),
-        HostManagementEntry(w: w),
-      ],
     ),
   );
 }

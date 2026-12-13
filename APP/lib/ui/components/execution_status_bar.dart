@@ -30,11 +30,12 @@ class _Activity {
     this.turn = const {},
     this.request,
     this.operation,
+    this.tool,
   });
   final String identity, title;
   final _Phase phase;
   final Json turn;
-  final Json? request, operation;
+  final Json? request, operation, tool;
   bool get terminal => phase == _Phase.completed || phase == _Phase.stopped;
   bool get working => phase == _Phase.running;
   bool get visible => phase != _Phase.hidden;
@@ -144,6 +145,7 @@ _Activity _describe(Workbench w) {
         _Phase.running,
         title.startsWith('正在') ? title : '正在$title',
         turn: turn,
+        tool: tool,
       );
     }
     return _Activity(
@@ -171,9 +173,17 @@ _Activity _describe(Workbench w) {
 /// 会话状态条独立监听工作台。完成提示只在亲历执行→完成时显示，翻看历史不会重播。
 /// 周期动画与计时器分别放在子组件中，不让每一帧或每一秒触发整段聊天重建。
 class ExecutionStatusBar extends StatefulWidget {
-  const ExecutionStatusBar({super.key, required this.w, this.compact = false});
+  const ExecutionStatusBar({
+    super.key,
+    required this.w,
+    this.compact = false,
+    this.hasRequestCards = false,
+    this.onShowTool,
+  });
   final Workbench w;
   final bool compact;
+  final bool hasRequestCards;
+  final void Function(Json turn, Json item)? onShowTool;
   @override
   State<ExecutionStatusBar> createState() => _ExecutionStatusBarState();
 }
@@ -258,77 +268,124 @@ class _ExecutionStatusBarState extends State<ExecutionStatusBar> {
       _Phase.stopped => Icons.stop_circle_outlined,
       _ => Icons.check_circle_outline_rounded,
     };
-    final hint = widget.w.capable('steer') ? '可以继续追加指令' : '请等待任务完成';
+    final w = widget.w;
+    final stop = w.active && w.capable('interrupt');
+    final tool = activity.tool;
+    // 仅实际命中正在执行的工具时显示下拉入口，避免“等待响应”等占位状态打开旧任务。
+    final canInspect = tool != null && widget.onShowTool != null;
+    final title = Semantics(
+      liveRegion: true,
+      child: Text(
+        activity.title,
+        maxLines: widget.compact ? 1 : 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
+    final alreadyShown = widget.hasRequestCards && activity.request != null;
+    // 请求卡片自己能进入审批，状态条仅在仍有执行、停止或异常处理动作时继续占位。
+    final show = visible && (!alreadyShown || activity.working || stop);
+    final showStop =
+        stop && activity.operation == null && activity.phase != _Phase.offline;
     return RemoteVisibility(
-      visible: visible,
+      visible: show,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        child: GlassPanel(
-          blur: false,
-          radius: 20,
-          padding: EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: widget.compact ? 5 : 8,
-          ),
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: widget.compact ? 36 : 44),
           child: Row(
             children: [
               if (activity.working)
-                ExecutionDots(
-                  enabled: visible && widget.w.foreground,
-                  color: color,
+                // 状态条为计时和停止按钮预留宽度，长按或读屏仍能获知本轮能否追加。
+                Tooltip(
+                  message: w.capable('steer') ? '可以继续追加指令' : '请等待任务完成',
+                  child: ExecutionDots(
+                    enabled: show && w.foreground,
+                    color: color,
+                  ),
                 )
               else
-                Icon(icon, size: 22, color: color),
-              const SizedBox(width: 10),
+                Icon(icon, size: 19, color: color),
+              const SizedBox(width: 8),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Semantics(
-                      liveRegion: true,
-                      child: Text(
-                        activity.title,
-                        maxLines: widget.compact ? 1 : 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: color,
+                    Row(
+                      children: [
+                        Flexible(
+                          flex: 2,
+                          child: canInspect
+                              ? InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: () =>
+                                      widget.onShowTool!(activity.turn, tool),
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      minHeight: widget.compact ? 36 : 44,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Flexible(child: title),
+                                        Icon(
+                                          Icons.keyboard_arrow_down_rounded,
+                                          size: 16,
+                                          color: color,
+                                          semanticLabel: '查看执行详情',
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              : title,
                         ),
-                      ),
+                        const SizedBox(width: 8),
+                        // 时间不占据停止按钮的保留位置，窄幅大字号下让时钟随剩余空间缩放。
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: _ExecutionClock(
+                              key: ValueKey(activity.identity),
+                              turn: activity.turn,
+                              running: activity.working,
+                              enabled: show && w.foreground,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    if (activity.working && !widget.compact)
+                    if (activity.working &&
+                        !w.capable('steer') &&
+                        !widget.compact)
                       Text(
-                        hint,
+                        '请等待任务完成',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 11,
+                          fontSize: 12,
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
-              _ExecutionClock(
-                key: ValueKey(activity.identity),
-                turn: activity.turn,
-                running: activity.working,
-                enabled: visible && widget.w.foreground,
-              ),
-              if (activity.request != null)
+              if (activity.request != null && !alreadyShown)
                 TextButton(
                   onPressed: () => RequestLauncher(
-                    w: widget.w,
+                    w: w,
                     request: activity.request!,
                   ).open(context),
                   child: const Text('处理'),
                 ),
               if (activity.operation != null)
                 TextButton(
-                  onPressed: () => widget.w.query(activity.operation!),
+                  onPressed: () => w.query(activity.operation!),
                   child: const Text('查询结果'),
                 ),
               if (activity.phase == _Phase.failed)
@@ -346,15 +403,58 @@ class _ExecutionStatusBarState extends State<ExecutionStatusBar> {
                   ),
                   child: const Text('查看详情'),
                 ),
+              if (showStop)
+                Tooltip(
+                  message: '停止任务',
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: scheme.onSurface,
+                      minimumSize: const Size(48, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                    ),
+                    onPressed: w.canWrite ? () => _confirmStop(context) : null,
+                    icon: const Icon(Icons.stop_rounded, size: 17),
+                    label: const Text('停止'),
+                  ),
+                ),
             ],
           ),
         ),
       ),
     );
   }
+
+  /// 停止确认页只对打开时的同一轮生效。用户阅读期间若电脑已完成并启动新一轮，禁止误停。
+  Future<void> _confirmStop(BuildContext context) async {
+    final w = widget.w;
+    final identity = activity.identity;
+    final confirm = await showRemoteDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('停止当前任务？'),
+        content: const Text('已完成的改动会保留，你可以稍后继续发送消息。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('继续执行'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('停止任务'),
+          ),
+        ],
+      ),
+    );
+    if (mounted &&
+        confirm == true &&
+        widget.w == w &&
+        _describe(w).identity == identity) {
+      await w.stop();
+    }
+  }
 }
 
-/// 三点接力仅通过画布重绘改变半径和透明度，固定尺寸不会影响文字、输入框或阅读位置。
+/// 五段波形通过画布重绘改变高度和透明度，固定尺寸不会影响文字、输入框或阅读位置。
 class ExecutionDots extends StatefulWidget {
   const ExecutionDots({super.key, required this.enabled, required this.color});
   final bool enabled;
@@ -400,7 +500,7 @@ class _ExecutionDotsState extends State<ExecutionDots>
   Widget build(BuildContext context) => ExcludeSemantics(
     child: RepaintBoundary(
       child: CustomPaint(
-        size: const Size(28, 24),
+        size: const Size(22, 22),
         painter: _DotsPainter(controller, widget.color, animate),
       ),
     ),
@@ -415,15 +515,18 @@ class _DotsPainter extends CustomPainter {
   final bool animate;
   @override
   void paint(Canvas canvas, Size size) {
-    for (var i = 0; i < 3; i++) {
+    final brush = Paint()
+      ..strokeWidth = 2.6
+      ..strokeCap = StrokeCap.round;
+    for (var i = 0; i < 5; i++) {
       final pulse = animate
-          ? math.max(0.0, math.sin((progress.value - i * .17) * math.pi * 2))
-          : .7;
-      canvas.drawCircle(
-        Offset(4 + i * 10, size.height / 2),
-        2.4 + pulse * .9,
-        Paint()..color = color.withValues(alpha: .3 + pulse * .7),
-      );
+          ? .7 + .3 * math.sin((progress.value - i * .18) * math.pi * 2)
+          : 1.0;
+      final mid = size.height / 2;
+      final h = (8 - (i - 2).abs() * 2.5) * pulse;
+      final x = 2 + i * 4.5;
+      brush.color = color.withValues(alpha: .55 + .45 * pulse);
+      canvas.drawLine(Offset(x, mid - h), Offset(x, mid + h), brush);
     }
   }
 

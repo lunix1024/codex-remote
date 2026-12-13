@@ -613,6 +613,14 @@ class Workbench extends ChangeNotifier {
   }
 
   void filter({String? project, String? query, bool? archive}) {
+    // 切换条件后不能在新项目或归档标题下继续展示可点击的旧结果。
+    // 清空列表不改变已打开的会话；新一代查询仍由下方的防抖和世代校验接管。
+    if ((project != null && project != projectId) ||
+        (query != null && query != search) ||
+        (archive != null && archive != archived)) {
+      threads = [];
+      loadingThreads = true;
+    }
     if (project != null) projectId = project;
     if (query != null) search = query;
     if (archive != null) archived = archive;

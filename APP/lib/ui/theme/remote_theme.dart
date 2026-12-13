@@ -1,130 +1,140 @@
-import 'dart:ui';
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../motion/remote_motion.dart';
 
-/// 雾蓝工作台的统一视觉定义。尺寸参考 dsh-Go 的 MIT 主题规范，
-/// 材质与页面实现使用本项目自己的状态和控件，不依赖 DSH 运行时。
+/// 与原型共用的色板。背景、正文、按钮和状态独立取色，深色模式不会反转像素插画。
 abstract final class RemoteTheme {
-  static const primary = Color(0xff4f68b0);
+  static const primary = Color(0xff6047e7);
+  static const action = Color(0xff6651ef);
   static const readingWidth = 720.0;
-  static const gutter = 16.0;
-  static const floatInset = 12.0;
-  static const chromeSize = 44.0;
-  static const composerRadius = 28.0;
   static const press = RemoteMotion.press;
   static const quick = RemoteMotion.quick;
   static const structural = RemoteMotion.structural;
 
-  /// 顶栏和时间线上边距使用同一高度公式，放大字体后仍保持首条消息可读。
-  static double headerHeight(BuildContext context) {
-    final scaler = MediaQuery.textScalerOf(context);
-    return MediaQuery.paddingOf(context).top +
-        math.max(
-          chromeSize,
-          scaler.scale(15) * 1.2 + scaler.scale(10) * 1.3 + 16,
-        ) +
-        20;
-  }
-
+  static bool isDark(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark;
+  static Color success(BuildContext context) =>
+      isDark(context) ? const Color(0xff68e3b4) : const Color(0xff087856);
+  static Color successTint(BuildContext context) =>
+      isDark(context) ? const Color(0xff153c36) : const Color(0xffe3f8f0);
+  static Color warning(BuildContext context) =>
+      isDark(context) ? const Color(0xffffc57f) : const Color(0xffaf5909);
+  static Color info(BuildContext context) =>
+      isDark(context) ? const Color(0xff91c3ff) : const Color(0xff2760bc);
   static Duration motion(BuildContext context, Duration duration) =>
       MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
 
   static ThemeData build(Brightness brightness) {
     final dark = brightness == Brightness.dark;
+    final paper = dark ? const Color(0xff1a1a23) : Colors.white;
+    final fill = dark ? const Color(0xff242530) : const Color(0xfff6f6fa);
+    final border = dark ? const Color(0xff414150) : const Color(0xffdedee9);
     final scheme =
         ColorScheme.fromSeed(
           seedColor: primary,
           brightness: brightness,
         ).copyWith(
-          primary: dark ? const Color(0xffadbeff) : primary,
-          surface: dark ? const Color(0xff191d2a) : const Color(0xfff1f3fc),
+          surface: paper,
+          surfaceContainerLow: fill,
+          surfaceContainer: fill,
+          onSurface: dark ? const Color(0xfff5f4fe) : const Color(0xff1a1a28),
+          onSurfaceVariant: dark
+              ? const Color(0xffaaaabc)
+              : const Color(0xff6c6e80),
+          primary: dark ? const Color(0xffb2a1ff) : primary,
           secondaryContainer: dark
-              ? const Color(0xff303c60)
-              : const Color(0xffdce5ff),
+              ? const Color(0xff302a50)
+              : const Color(0xfff0edff),
+          onSecondaryContainer: dark
+              ? const Color(0xfff5f4fe)
+              : const Color(0xff272737),
+          outlineVariant: border,
+          error: dark ? const Color(0xffff9ca9) : const Color(0xffbb3a50),
         );
-    final fill = dark ? const Color(0xff272c3c) : const Color(0xfffafbff);
-    final border = scheme.outlineVariant.withValues(alpha: .35);
-    final shape = RoundedSuperellipseBorder(
-      borderRadius: BorderRadius.circular(20),
-      side: BorderSide(color: border, width: .6),
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+      side: BorderSide(color: border),
     );
+    final buttonShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(15),
+    );
+    final text = ThemeData(brightness: brightness).textTheme
+        .apply(bodyColor: scheme.onSurface, displayColor: scheme.onSurface);
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
       colorScheme: scheme,
-      scaffoldBackgroundColor: Colors.transparent,
-      textTheme: ThemeData(brightness: brightness).textTheme
-          .apply(bodyColor: scheme.onSurface, displayColor: scheme.onSurface),
-      appBarTheme: const AppBarTheme(
-        backgroundColor: Colors.transparent,
+      scaffoldBackgroundColor: paper,
+      dividerColor: border,
+      textTheme: text,
+      appBarTheme: AppBarTheme(
+        backgroundColor: paper,
+        surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        centerTitle: false,
+        centerTitle: true,
+        titleTextStyle: text.titleMedium?.copyWith(
+          color: scheme.onSurface,
+          fontSize: 18,
+          fontWeight: FontWeight.w600,
+        ),
       ),
       cardTheme: CardThemeData(
-        color: fill.withValues(alpha: .86),
+        color: paper,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         margin: const EdgeInsets.symmetric(vertical: 6),
         shape: shape,
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: fill,
+        backgroundColor: paper,
         surfaceTintColor: Colors.transparent,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(28),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
       ),
       bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: fill,
+        backgroundColor: paper,
         surfaceTintColor: Colors.transparent,
         showDragHandle: true,
-        shape: const RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
         ),
-      ),
-      drawerTheme: DrawerThemeData(
-        backgroundColor: scheme.surface,
-        elevation: 0,
       ),
       listTileTheme: ListTileThemeData(
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(14),
-        ),
+        shape: buttonShape,
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: fill.withValues(alpha: .85),
+        fillColor: fill,
         contentPadding: const EdgeInsets.symmetric(
-          horizontal: 18,
-          vertical: 16,
+          horizontal: 16,
+          vertical: 14,
         ),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
-          borderSide: BorderSide(color: border),
-        ),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide(color: border),
         ),
         alignLabelWithHint: true,
       ),
+      // 深色模式的浅紫用于文字与图标，实心主按钮独立采用深紫底白字以保留对比度。
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
+          backgroundColor: dark ? const Color(0xff7255ed) : action,
+          foregroundColor: Colors.white,
+          minimumSize: const Size(48, 50),
+          shape: buttonShape,
+        ).copyWith(foregroundBuilder: RemoteMotion.buttonFeedback),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          shape: buttonShape,
           minimumSize: const Size(48, 48),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(28),
-          ),
+          side: BorderSide(color: border),
         ).copyWith(foregroundBuilder: RemoteMotion.buttonFeedback),
       ),
       textButtonTheme: const TextButtonThemeData(
-        style: ButtonStyle(foregroundBuilder: RemoteMotion.buttonFeedback),
-      ),
-      outlinedButtonTheme: const OutlinedButtonThemeData(
         style: ButtonStyle(foregroundBuilder: RemoteMotion.buttonFeedback),
       ),
       iconButtonTheme: const IconButtonThemeData(
@@ -139,104 +149,25 @@ abstract final class RemoteTheme {
   }
 }
 
-/// 背景单独隔离重绘：消息流式更新时，不重新绘制整屏渐变光晕。
-/// 放在 Navigator 外侧，使连接页、抽屉和预览页共享同一套背景。
+/// 弹层与路由共用不透明底色，不在消息流或页面切换时重复采样背景。
 class RemoteBackdrop extends StatelessWidget {
   const RemoteBackdrop({super.key, required this.child});
   final Widget child;
-
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        RepaintBoundary(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: dark
-                    ? const [
-                        Color(0xff222d47),
-                        Color(0xff191d2a),
-                        Color(0xff292237),
-                      ]
-                    : const [
-                        Color(0xffdce6ff),
-                        Color(0xfff3f4fc),
-                        Color(0xffeee8f6),
-                      ],
-              ),
-            ),
-          ),
-        ),
-        child,
-      ],
-    );
-  }
-}
-
-/// 玻璃只用于浮动控件；列表卡片使用普通填充，避免每条消息都采样背景。
-/// 高对比度或系统减少动画时使用实底，保证低成本且文字清楚。
-class GlassPanel extends StatelessWidget {
-  const GlassPanel({
-    super.key,
-    required this.child,
-    this.radius = 28,
-    this.padding = const EdgeInsets.all(8),
-    this.blur = true,
-    this.grouped = false,
-  });
-  final Widget child;
-  final double radius;
-  final EdgeInsetsGeometry padding;
-  final bool blur;
-  final bool grouped;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final media = MediaQuery.of(context);
-    final sample = blur && !media.highContrast && !media.disableAnimations;
-    final base = dark ? const Color(0xff303647) : Colors.white;
-    final content = DecoratedBox(
-      decoration: BoxDecoration(
-        color: base.withValues(alpha: sample ? .72 : .98),
-        borderRadius: BorderRadius.circular(radius),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: dark ? .10 : .7),
-          width: .7,
-        ),
+    // 首页和对话页使用自绘标题，不能依赖 AppBar 自动设置状态栏图标颜色。
+    // 外观可独立于系统设置，顶端天空和底部导航上的系统图标也要跟随应用切换。
+    final overlay = RemoteTheme.isDark(context)
+        ? SystemUiOverlayStyle.light
+        : SystemUiOverlayStyle.dark;
+    final surface = Theme.of(context).colorScheme.surface;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlay.copyWith(
+        statusBarColor: Colors.transparent,
+        systemNavigationBarColor: surface,
+        systemNavigationBarIconBrightness: overlay.statusBarIconBrightness,
       ),
-      child: Padding(padding: padding, child: child),
-    );
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(radius),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xff26345b).withValues(alpha: dark ? .14 : .07),
-            blurRadius: 18,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
-      child: ClipRSuperellipse(
-        borderRadius: BorderRadius.circular(radius),
-        child: sample
-            ? grouped
-                  ? BackdropFilter.grouped(
-                      filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                      child: content,
-                    )
-                  : BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                      child: content,
-                    )
-            : content,
-      ),
+      child: ColoredBox(color: surface, child: child),
     );
   }
 }

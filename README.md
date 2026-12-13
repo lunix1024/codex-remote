@@ -40,9 +40,11 @@
 <p align="center">双击启动，扫码连接。收起到 Windows 托盘或 Mac 菜单栏后，服务继续运行。</p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/conversation.png" width="32%" alt="安卓聊天：回复、代码块与折叠的执行过程">
+  <img src="docs/assets/screenshots/mobile-inbox.png" width="31%" alt="安卓会话首页，按待处理、执行中和已完成筛选">
   &ensp;
-  <img src="docs/assets/screenshots/hosts.png" width="32%" alt="安卓主机管理：当前主机、添加主机与扫码添加">
+  <img src="docs/assets/screenshots/mobile-chat.png" width="31%" alt="安卓实时对话，查看文件差异和执行状态，追加要求">
+  &ensp;
+  <img src="docs/assets/screenshots/mobile-approval.png" width="31%" alt="安卓命令审批，核对命令、原因与工作目录">
 </p>
 
 <p align="center">
@@ -132,7 +134,7 @@ Codex Remote 让安卓 APP 与电脑上的 Codex App 使用同一个后端，在
 | 发送与查看附件 | 每条消息最多 8 个附件，图片预览、文件卡片、文本预览和原件另存为 |
 | 切换多台主机 | 添加、编辑、删除和切换主机，使用系统安全存储，一次连接一台 |
 | 查看账户额度 | 周剩余额度、重置时间与账户信息，具体字段以 Codex App 后端实际返回为准 |
-| 适应不同屏幕 | 跟随系统深浅色，手机抽屉导航、宽屏双栏，查看并复制会话详情 |
+| 适应不同屏幕 | 手机底部导航、宽屏双栏，可跟随系统或手动选择深浅色，查看并复制会话详情 |
 
 <details>
 <summary>查看更多手机界面</summary>

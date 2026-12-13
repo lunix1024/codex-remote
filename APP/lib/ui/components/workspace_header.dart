@@ -3,58 +3,99 @@ import 'package:flutter/material.dart';
 import '../../projects.dart';
 import '../../workbench.dart';
 import '../theme/remote_theme.dart';
-import 'press_feedback.dart';
 import 'thread_details_sheet.dart';
-import '../motion/remote_motion.dart';
 
-/// 顶栏覆盖在消息上方。只监听调用方传入的工作台，不缓存模型设置或任务状态。
-/// 标题详情聚焦会话与项目；原有连接小点继续显示，右侧保留刷新和新建入口。
+enum _ChatAction { details, refresh, create }
+
+/// 主导航由外层工作台掌握，标题行只负责当前会话的上下文。
+/// 手机使用返回键，宽屏左侧保留同等宽度的空位，让标题始终相对阅读区居中。
 class WorkspaceHeader extends StatelessWidget {
   const WorkspaceHeader({
     super.key,
     required this.w,
     required this.wide,
     required this.onNew,
+    this.onBack,
   });
   final Workbench w;
   final bool wide;
   final VoidCallback onNew;
+  final VoidCallback? onBack;
 
-  Widget _circle({
-    required String label,
-    required IconData icon,
-    required VoidCallback? onPressed,
-    bool busy = false,
-  }) => PressFeedback(
-    enabled: onPressed != null,
-    child: GlassPanel(
-      grouped: true,
-      radius: 24,
-      padding: EdgeInsets.zero,
-      child: SizedBox(
-        width: RemoteTheme.chromeSize,
-        height: RemoteTheme.chromeSize,
-        child: IconButton(
-          tooltip: label,
-          onPressed: onPressed,
-          icon: RemoteSwap(
-            child: busy
-                ? const SizedBox(
-                    key: ValueKey('busy'),
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Icon(icon, key: ValueKey(icon), size: 22),
-          ),
+  /// 把低频的刷新和同项目新建收进更多菜单。打开菜单期间仍同步连接和操作状态，
+  /// 避免用户在主机已断开、或上一条创建结果尚未确认时重复提交。
+  Future<void> _actions(BuildContext context) async {
+    final host = w.address, thread = w.selected?['id'];
+    final action = await showRemoteSheet<_ChatAction>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: ListenableBuilder(
+          listenable: w,
+          builder: (context, _) {
+            final refreshing = w.loadingDetail || w.loadingThreads;
+            Widget option(
+              _ChatAction action,
+              IconData icon,
+              String name, {
+              bool enabled = true,
+            }) => ListTile(
+              leading: Icon(icon),
+              title: Text(name),
+              enabled: enabled,
+              onTap: enabled ? () => Navigator.pop(sheetContext, action) : null,
+            );
+            return SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (thread != null)
+                    option(_ChatAction.details, Icons.info_outline, '会话详情'),
+                  option(
+                    _ChatAction.refresh,
+                    Icons.refresh,
+                    thread == null ? '刷新工作台' : '刷新会话',
+                    enabled: !refreshing,
+                  ),
+                  option(
+                    _ChatAction.create,
+                    Icons.edit_square,
+                    '新建会话',
+                    enabled: w.connected && w.pending('__new__') == null,
+                  ),
+                ],
+              ),
+            );
+          },
         ),
       ),
-    ),
-  );
+    );
+    // 菜单打开后可能通过桌面事件切走原会话，不能把旧选择执行到另一个项目。
+    if (!context.mounted || w.address != host || w.selected?['id'] != thread) {
+      return;
+    }
+    switch (action) {
+      case _ChatAction.details:
+        showThreadDetails(context, w);
+      case _ChatAction.refresh:
+        if (w.loadingDetail || w.loadingThreads) return;
+        if (thread == null) {
+          await w.refreshAll();
+        } else {
+          await w.refreshDetail();
+        }
+      case _ChatAction.create:
+        if (w.connected && w.pending('__new__') == null) onNew();
+      case null:
+        break;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final selected = w.selected;
+    final scheme = Theme.of(context).colorScheme;
     final status = !w.streamConnected
         ? '连接断开 · 正在重连'
         : w.status['connected'] != true
@@ -64,168 +105,103 @@ class WorkspaceHeader extends StatelessWidget {
         : w.capable('send')
         ? statusLabel(selected['status'])
         : '当前会话仅供查看';
-    final chrome = SafeArea(
-      bottom: false,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: RemoteTheme.floatInset,
-          vertical: 10,
-        ),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            return BackdropGroup(
-              child: Row(
-                children: [
-                  if (!wide) ...[
-                    _circle(
-                      label: '打开会话列表',
-                      icon: Icons.menu,
-                      onPressed: () => Scaffold.of(context).openDrawer(),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  Expanded(
-                    child: PressFeedback(
-                      enabled: selected != null,
-                      child: GlassPanel(
-                        grouped: true,
-                        radius: 26,
-                        padding: EdgeInsets.zero,
-                        child: Material(
-                          type: MaterialType.transparency,
-                          child: InkWell(
-                            key: const ValueKey('workspace-title'),
-                            borderRadius: BorderRadius.circular(26),
-                            onTap: selected == null
-                                ? null
-                                : () => showThreadDetails(context, w),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 13,
-                                vertical: 7,
-                              ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    selected?['title'] ?? 'Codex Remote',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 15,
-                                      height: 1.2,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Row(
-                                    children: [
-                                      Tooltip(
-                                        message: status,
-                                        child: Icon(
-                                          Icons.circle,
-                                          size: 6,
-                                          color: w.connected
-                                              ? const Color(0xff3b8066)
-                                              : Theme.of(context)
-                                                    .colorScheme
-                                                    .error,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 5),
-                                      Expanded(
-                                        child: Text(
-                                          selected == null
-                                              ? status
-                                              : threadProjectName(
-                                                  selected,
-                                                  w.projects,
-                                                ),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .labelSmall
-                                              ?.copyWith(
-                                                fontSize: 10,
-                                                height: 1.3,
-                                              ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
+    return Material(
+      color: scheme.surface,
+      child: SafeArea(
+        bottom: false,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(color: scheme.outlineVariant, width: .7),
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: Row(
+              children: [
+                if (wide)
+                  const SizedBox(width: 48)
+                else
+                  IconButton(
+                    tooltip: '返回会话列表',
+                    icon: const Icon(Icons.arrow_back_rounded),
+                    onPressed: onBack ?? () => Navigator.maybePop(context),
+                  ),
+                Expanded(
+                  child: InkWell(
+                    key: const ValueKey('workspace-title'),
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: selected == null
+                        ? null
+                        : () => showThreadDetails(context, w),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 52),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            selected?['title'] ?? 'Codex Remote',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 17,
+                              height: 1.35,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                        ),
+                          const SizedBox(height: 2),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Tooltip(
+                                message: status,
+                                child: Icon(
+                                  Icons.circle,
+                                  size: 6,
+                                  color: w.connected
+                                      ? const Color(0xff3b8066)
+                                      : scheme.error,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  selected == null
+                                      ? status
+                                      : threadProjectName(selected, w.projects),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    height: 1.3,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              if (selected != null)
+                                Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  size: 16,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  // 模型与审核设置只保留输入区入口，顶部使用 44dp 刷新键，腾出标题空间。
-                  _circle(
-                    label: selected == null ? '刷新工作台' : '刷新会话',
-                    icon: Icons.refresh,
-                    busy: w.loadingDetail || w.loadingThreads,
-                    onPressed: w.loadingDetail || w.loadingThreads
-                        ? null
-                        : () {
-                            // 只读取当前快照，不清空草稿，也不产生新的模型任务。
-                            if (w.loadingDetail || w.loadingThreads) return;
-                            if (w.selected == null) {
-                              w.refreshAll();
-                            } else {
-                              w.refreshDetail();
-                            }
-                          },
-                  ),
-                  const SizedBox(width: 8),
-                  _circle(
-                    label: '新建会话',
-                    icon: Icons.edit_square,
-                    onPressed: w.connected && w.pending('__new__') == null
-                        ? onNew
-                        : null,
-                  ),
-                ],
-              ),
-            );
-          },
-        ),
-      ),
-    );
-    // 顶部渐隐覆盖系统状态栏与胶囊间隙，避免正文从空隙穿过时和标题抢对比度。
-    // 渐隐不接管触摸，也不占消息视口；底端透明，保留浮动玻璃的视觉边界。
-    final surface = Theme.of(context).colorScheme.surface;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: -18,
-          child: IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    surface,
-                    surface.withValues(alpha: .98),
-                    surface.withValues(alpha: 0),
-                  ],
-                  stops: const [0, .8, 1],
                 ),
-              ),
+                IconButton(
+                  tooltip: '更多操作',
+                  onPressed: () => _actions(context),
+                  icon: const Icon(Icons.more_horiz),
+                ),
+              ],
             ),
           ),
         ),
-        chrome,
-      ],
+      ),
     );
   }
 }

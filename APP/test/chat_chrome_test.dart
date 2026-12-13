@@ -9,7 +9,7 @@ import 'package:codex_remote/thread_activity.dart';
 import 'package:codex_remote/ui/motion/remote_motion.dart';
 import 'package:codex_remote/ui/components/selection_controls.dart';
 
-/// 使用实际工作台与页面验证覆盖式布局，避免只检查控件颜色而遗漏交互回归。
+/// 使用实际工作台与页面验证分区布局，避免只检查控件颜色而遗漏交互回归。
 void main() {
   Future<Workbench> mount(
     WidgetTester tester, {
@@ -65,17 +65,19 @@ void main() {
     return w;
   }
 
-  testWidgets('顶栏展示目录名称，新建直接可达且取消不修改会话', (tester) async {
+  testWidgets('顶部更多入口可刷新和新建，返回不修改当前会话', (tester) async {
     final w = await mount(tester);
-    // 模型设置只保留底部摘要入口，顶部空出的宽度交给标题与刷新按钮。
+    // 顶部只显示标题与项目，刷新、新建移入更多菜单。
     expect(find.text('常用模型'), findsNothing);
     expect(find.textContaining('常用模型 · 高 · 请求批准'), findsOneWidget);
-    expect(find.byTooltip('刷新会话'), findsOneWidget);
-    expect(find.textContaining('provider/long-model-id'), findsNothing);
-    await tester.tap(find.byTooltip('新建会话'));
+    await tester.tap(find.byTooltip('更多操作'));
     await tester.pumpAndSettle();
-    expect(find.text('开始新会话'), findsOneWidget);
-    await tester.tap(find.text('取消'));
+    expect(find.text('刷新会话'), findsOneWidget);
+    expect(find.textContaining('provider/long-model-id'), findsNothing);
+    await tester.tap(find.text('新建会话'));
+    await tester.pumpAndSettle();
+    expect(find.text('开始会话'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(w.selected?['id'], 'chat');
     expect(w.selected?['settings']['model'], 'provider/long-model-id');
@@ -98,20 +100,24 @@ void main() {
       w.selected = thread;
       w.emit();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('新建会话'));
+      await tester.tap(find.byTooltip('更多操作'));
       await tester.pumpAndSettle();
-      final field = tester.widget<SelectionField>(
+      await tester.tap(find.text('新建会话'));
+      await tester.pumpAndSettle();
+      final field = tester.widget<SelectionSummary>(
         find.byWidgetPredicate(
-          (widget) => widget is SelectionField && widget.label == '项目',
+          (widget) =>
+              widget is SelectionSummary &&
+              widget.icon == Icons.folder_outlined,
         ),
       );
       expect(
-        field.value,
+        field.title,
         thread['cwd'] == r'D:\unmatched' && thread['projectId'] == null
-            ? ''
-            : 'current',
+            ? '无项目'
+            : '当前项目',
       );
-      await tester.tap(find.text('取消'));
+      await tester.tap(find.byTooltip('返回'));
       await tester.pumpAndSettle();
       expect(w.projectId, 'filter');
     }
@@ -119,10 +125,19 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('消息视口位于浮动顶栏下层，上翻后新回复不抢走阅读位置', (tester) async {
+  testWidgets('消息视口在顶栏和输入框之间，上翻后新回复不抢走阅读位置', (tester) async {
     final w = await mount(tester);
     final timeline = find.byKey(const ValueKey('chat-timeline'));
-    expect(tester.getTopLeft(timeline).dy, 0);
+    expect(
+      tester.getTopLeft(timeline).dy,
+      greaterThanOrEqualTo(
+        tester.getBottomLeft(find.byKey(const ValueKey('workspace-title'))).dy,
+      ),
+    );
+    expect(
+      tester.getBottomLeft(timeline).dy,
+      lessThanOrEqualTo(tester.getTopLeft(find.byType(TextField).last).dy),
+    );
     final scrollable = tester.state<ScrollableState>(
       find.descendant(of: timeline, matching: find.byType(Scrollable)).first,
     );
@@ -361,6 +376,8 @@ void main() {
       expect(find.byTooltip('$label中'), findsOneWidget);
       w.finishSend.complete();
       await tester.pump(const Duration(milliseconds: 400));
+      // 回执让消息重新进入可见区，推进一帧以完成入场动画的零延时初始化。
+      await tester.pump(const Duration(milliseconds: 16));
       expect(find.byTooltip('$label中'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -450,18 +467,33 @@ void main() {
     ) as _RefreshingWorkbench;
     w.setDraft('刷新时保留的草稿');
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('刷新会话'));
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('刷新会话'));
     await tester.pump();
     expect(w.readCalls, 1);
     expect(w.loadingDetail, isTrue);
-    await tester.tap(find.byTooltip('刷新会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ListTile>(find.widgetWithText(ListTile, '刷新会话')).enabled,
+      isFalse,
+    );
+    await tester.tap(find.text('刷新会话'));
     await tester.pump();
     expect(w.readCalls, 1);
     w.finishRefresh.complete();
     await tester.pumpAndSettle();
+    expect(
+      tester.widget<ListTile>(find.widgetWithText(ListTile, '刷新会话')).enabled,
+      isTrue,
+    );
+    Navigator.pop(tester.element(find.text('刷新会话')));
+    await tester.pumpAndSettle();
     expect(w.draft, '刷新时保留的草稿');
     expect(w.selected?['settings']['model'], 'provider/long-model-id');
-    await tester.tap(find.byIcon(Icons.tune));
+    await tester.tap(find.byTooltip('会话设置'));
     await tester.pumpAndSettle();
     expect(find.text('会话设置'), findsOneWidget);
     await tester.tap(find.text('取消'));
@@ -544,6 +576,9 @@ void main() {
     await tester.pumpAndSettle();
     position.jumpTo(0);
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('加载更早的消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('加载更早的消息').hitTestable(), findsOneWidget);
     final anchor = find.byKey(const ValueKey('chat_reply-0'));
     final beforeY = tester.getTopLeft(anchor).dy;
     await tester.tap(find.text('加载更早的消息'));
@@ -577,6 +612,9 @@ void main() {
     await tester.pumpAndSettle();
     position.jumpTo(0);
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('加载更早的消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('加载更早的消息').hitTestable(), findsOneWidget);
     await tester.tap(find.text('加载更早的消息'));
     await tester.pump();
     expect(w.loadingOlder, isTrue);

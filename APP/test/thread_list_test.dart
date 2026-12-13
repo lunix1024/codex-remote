@@ -70,7 +70,12 @@ void main() {
     Brightness brightness = Brightness.light,
     GlobalKey? boundary,
   }) async {
-    tester.view.physicalSize = const Size(390, 1000);
+    tester.view.physicalSize = Size(390, boundary == null ? 1000 : 844);
+    if (boundary != null) {
+      // 预览留出手机系统栏，避免用无安全区的测试画布来判断标题和底栏位置。
+      tester.view.padding = const FakeViewPadding(top: 30, bottom: 16);
+      addTearDown(tester.view.resetPadding);
+    }
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -89,7 +94,10 @@ void main() {
             child: RemoteBackdrop(child: child!),
           ),
           home: Scaffold(
-            body: ThreadList(w: w, onNew: () {}),
+            body: SafeArea(
+              top: false,
+              child: ThreadList(w: w, onNew: () {}),
+            ),
           ),
         ),
       ),
@@ -97,7 +105,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('彩色状态图标、未读蓝点和紧凑行高在大字号下仍可使用', (tester) async {
+  testWidgets('首页状态图标、未读点和双行会话在大字号下仍可使用', (tester) async {
     final w = await fixture();
     await mount(tester, w);
     expect(find.byType(ThreadUnreadDot), findsOneWidget);
@@ -105,7 +113,7 @@ void main() {
     expect(find.text('远程工作台 · 待补充信息'), findsOneWidget);
     expect(find.text('远程工作台 · 已完成'), findsOneWidget);
     final tile = find.byKey(const ValueKey('thread:running'));
-    expect(tester.getSize(tile).height, inInclusiveRange(64, 68));
+    expect(tester.getSize(tile).height, inInclusiveRange(76, 82));
     final failedIcon = tester.widget<Icon>(
       find.byIcon(Icons.error_outline_rounded),
     );
@@ -118,11 +126,7 @@ void main() {
       final icon = tester.widget<Icon>(
         find.byIcon(Icons.check_circle_outline_rounded),
       );
-      final context = tester.element(find.byType(ThreadStatusIcon).first);
-      expect(
-        icon.size,
-        Theme.of(context).textTheme.bodyLarge!.fontSize! * scale,
-      );
+      expect(icon.size, (22 * scale).clamp(16.0, 36.0));
       expect(tester.takeException(), isNull);
       await tester.drag(find.byType(ListView), const Offset(0, -650));
       await tester.pumpAndSettle();
@@ -132,7 +136,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('浅色、深色和大字号会话侧栏实际渲染截图', (tester) async {
+  testWidgets('浅色、深色和大字号会话首页实际渲染截图', (tester) async {
     await tester.runAsync(() async {
       // 只用于本机检查真实中文与 emoji 渲染，不把系统字体打包进 APP。
       for (final entry in {
@@ -151,6 +155,27 @@ void main() {
       }
     });
     final w = await fixture();
+    // 通过真实时间字段验证列表的相对时间、标题省略和未读角标能同时显示。
+    final now = DateTime.now();
+    final examples = [
+      (1, '优化首页加载速度', 0),
+      (2, '升级项目依赖', 3),
+      (3, '补充部署参数', 12),
+      (0, '完善主机管理和切换流程', 36),
+      (4, '检查构建失败', 75),
+      (5, '重构登录模块', 125),
+      (6, '整理接口文档', 240),
+    ];
+    w.threads = [
+      for (final (index, title, minutes) in examples)
+        {
+          ...w.threads[index],
+          'title': title,
+          'updatedAt': now
+              .subtract(Duration(minutes: minutes))
+              .millisecondsSinceEpoch,
+        },
+    ];
     for (final variant in [
       (name: 'light', brightness: Brightness.light, scale: 1.0),
       (name: 'dark', brightness: Brightness.dark, scale: 1.0),
@@ -164,6 +189,18 @@ void main() {
         brightness: variant.brightness,
         boundary: boundary,
       );
+      // 测试时钟不会等待 PNG 解码，截图前显式等待对应主题的天空背景就绪。
+      await tester.runAsync(
+        () => precacheImage(
+          AssetImage(
+            variant.brightness == Brightness.light
+                ? 'assets/pixel/sky.png'
+                : 'assets/pixel/sky_dark.png',
+          ),
+          tester.element(find.byType(ThreadList)),
+        ),
+      );
+      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.runAsync(() async {
         final image =

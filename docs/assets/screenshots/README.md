@@ -15,6 +15,16 @@
 
 ## Android 当前界面
 
+2026-12-13 采集自新版 Flutter 客户端，画布为 390 × 844。使用独立测试数据和本机中文字体，通过 `RenderRepaintBoundary` 导出应用画面。图中没有系统栏图标，未连接个人主机，也未提交审批。
+
+| 文件 | 展示内容 | 来源 |
+| --- | --- | --- |
+| [mobile-inbox.png](mobile-inbox.png) | 会话首页、待处理数量、筛选与底部导航 | [thread_list_test.dart](../../../APP/test/thread_list_test.dart) |
+| [mobile-chat.png](mobile-chat.png) | 实时对话、文件变更与执行状态 | [chat_file_change_test.dart](../../../APP/test/chat_file_change_test.dart) |
+| [mobile-approval.png](mobile-approval.png) | 命令、申请原因与单次审批 | 本地测试通过 [RequestLauncher](../../../APP/lib/requests.dart) 打开命令审批页 |
+
+## Android 0.3.2 界面
+
 2026-12-06 更新下列两图，复用 2026-12-05 由当前 0.3.2 Flutter 测试生成的实际控件渲染，390 × 844，浅色、普通字号：
 
 | 文件 | 展示内容 | 生成来源 |

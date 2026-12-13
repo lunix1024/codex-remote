@@ -387,10 +387,8 @@ void main() {
     expect(tester.getTopLeft(name).dy, closeTo(top, 1));
     expect(find.text('已完成 · 退出码 0'), findsOneWidget);
     // 真实拖动优先于披露锚点。后续状态刷新不能把读者拉回刚刚点击的行。
-    await tester.drag(
-      find.ancestor(of: name, matching: find.byType(ListView)),
-      const Offset(0, -110),
-    );
+    // 详情输出有自己独立的滚动区域，从标题发起手势才能确定拖动的是外层会话。
+    await tester.drag(name, const Offset(0, -110));
     await tester.pumpAndSettle();
     final afterDrag = tester.getTopLeft(name).dy;
     expect((afterDrag - top).abs(), greaterThan(10));

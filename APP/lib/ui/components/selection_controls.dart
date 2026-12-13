@@ -18,6 +18,119 @@ class SelectionOption {
   final String? description;
 }
 
+/// 供首页筛选、新建会话的图文行等自定义入口使用，复用统一的搜索与长列表。
+/// 返回 null 表示用户取消，空字符串可能是合法的「全部项目」或「无项目」选项。
+Future<String?> showSelectionSheet(
+  BuildContext context, {
+  required String title,
+  required List<SelectionOption> options,
+  required String selected,
+}) => showRemoteSheet<String>(
+  context: context,
+  builder: (context) => _SelectionPage(
+    title: title,
+    options: options,
+    selected: selected,
+    onBack: () => Navigator.pop(context),
+    onSelected: (value) => Navigator.pop(context, value),
+  ),
+);
+
+/// 主机、项目与偏好共用的摘要行。整行都可点击，图标和箭头不抢占独立焦点。
+/// 允许内容自然换行，让窄屏或放大文字时仍能核对完整目录与主机地址。
+class SelectionSummary extends StatelessWidget {
+  const SelectionSummary({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.onTap,
+    this.subtitle = '',
+    this.iconColor,
+    this.iconBackground,
+    this.trailing,
+  });
+
+  final IconData icon;
+  final String title, subtitle;
+  final VoidCallback? onTap;
+  final Color? iconColor, iconBackground;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 62),
+          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 14),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(color: colors.outlineVariant, width: .6),
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: iconBackground ?? colors.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  icon,
+                  size: 20,
+                  color: iconColor ?? colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        color: colors.onSurface,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 15.5,
+                        height: 1.35,
+                      ),
+                    ),
+                    if (subtitle.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          color: colors.onSurfaceVariant,
+                          fontSize: 13,
+                          height: 1.35,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              trailing ??
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 19,
+                    color: colors.onSurfaceVariant,
+                  ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 设置面板内部的一层选择页。保留表单子树和滚动位置，系统返回先回到表单，
 /// 不再叠第二个底部面板，也不会把取消选择误认为取消整个设置或提交。
 class SelectionHost extends StatefulWidget {
@@ -167,15 +280,11 @@ class _SelectionFieldState extends State<SelectionField> {
       final host = context.findAncestorStateOfType<_SelectionHostState>();
       final result = host != null
           ? await host.open(widget.label, widget.options, widget.value)
-          : await showRemoteSheet<String>(
-              context: context,
-              builder: (context) => _SelectionPage(
-                title: widget.label,
-                options: widget.options,
-                selected: widget.value,
-                onBack: () => Navigator.pop(context),
-                onSelected: (value) => Navigator.pop(context, value),
-              ),
+          : await showSelectionSheet(
+              context,
+              title: widget.label,
+              options: widget.options,
+              selected: widget.value,
             );
       if (mounted && result != null) _choose(result);
     } finally {

@@ -154,7 +154,7 @@ void main() {
     expect(painter(tester).fraction, 1);
   });
 
-  testWidgets('入口位于加号左侧；打开真实信息面板并保留新建操作', (tester) async {
+  testWidgets('设置页显示额度卡并打开真实信息面板，底部保留新建操作', (tester) async {
     await tester.runAsync(() async {
       // 仅在本机视觉验证中加载系统中文字库，不把系统字体分发进安装包。
       for (final entry in {
@@ -183,9 +183,12 @@ void main() {
       ),
       boundary: boundary,
     );
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('本周剩余额度 78%'), findsOneWidget);
     expect(
-      tester.getCenter(find.byType(CodexQuotaRing)).dx,
-      lessThan(tester.getCenter(find.byTooltip('新建会话')).dx),
+      tester.getCenter(find.byType(CodexQuotaRing)).dy,
+      lessThan(tester.getCenter(find.byTooltip('新建会话')).dy),
     );
     await tester.tap(find.byTooltip('新建会话'));
     expect(created, 1);
@@ -233,6 +236,8 @@ void main() {
           scale: config.$2,
           boundary: boundary,
         );
+        await tester.tap(find.text('设置'));
+        await tester.pumpAndSettle();
         await tester.tap(find.byType(CodexQuotaRing));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

@@ -40,9 +40,11 @@
 <p align="center">Double-click to start, scan to connect, and keep the service running in the Windows system tray or Mac menu bar.</p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/conversation.png" width="32%" alt="Android conversation with replies, code, and expandable execution details">
+  <img src="docs/assets/screenshots/mobile-inbox.png" width="31%" alt="Android conversation list with task status filters">
   &ensp;
-  <img src="docs/assets/screenshots/hosts.png" width="32%" alt="Android host management with the current host, Add host, and Scan to add">
+  <img src="docs/assets/screenshots/mobile-chat.png" width="31%" alt="Live conversation with a file diff, test progress, and follow-up input">
+  &ensp;
+  <img src="docs/assets/screenshots/mobile-approval.png" width="31%" alt="Review a command, its purpose, and the working directory on Android">
 </p>
 
 <p align="center">
@@ -132,7 +134,7 @@ Codex Remote connects the Android APP and desktop Codex App to the same backend,
 | Work with attachments | Up to 8 attachments per message, image previews, file cards, text previews, and original downloads |
 | Switch hosts | Add, edit, delete, and switch hosts with system secure storage; connect to one host at a time |
 | View account limits | Weekly remaining quota, reset time, and account information, depending on what the Codex App backend returns |
-| Use different screens | System light/dark modes, a phone drawer, wide-screen columns, and copyable conversation details |
+| Use different screens | Bottom navigation on phones, two columns on wide screens, system or manual theme selection, and copyable conversation details |
 
 <details>
 <summary>More phone screenshots</summary>

@@ -2,11 +2,32 @@ import 'package:flutter/material.dart';
 
 import '../../thread_activity.dart';
 import '../motion/remote_motion.dart';
+import '../theme/remote_theme.dart';
+
+/// 标题旁的文字与图标共用语义色，浅底单独计算，确保深色主题也能辨认。
+Color phaseColor(BuildContext context, ThreadPhase phase) {
+  final scheme = Theme.of(context).colorScheme;
+  return switch (phase) {
+    ThreadPhase.running => scheme.primary,
+    ThreadPhase.completed => RemoteTheme.success(context),
+    ThreadPhase.approval ||
+    ThreadPhase.uncertain ||
+    ThreadPhase.attention => RemoteTheme.warning(context),
+    ThreadPhase.input => RemoteTheme.info(context),
+    ThreadPhase.failed => scheme.error,
+    _ => scheme.onSurfaceVariant,
+  };
+}
 
 /// 小图标和文字共同表达状态；语义颜色兼顾深浅色主题，并保留读屏与长按说明。
 /// 执行图标缓慢旋转，系统减少动画或侧栏隐藏时停止 ticker。
 class ThreadStatusIcon extends StatefulWidget {
-  const ThreadStatusIcon({super.key, required this.indicator});
+  const ThreadStatusIcon({
+    super.key,
+    required this.indicator,
+    this.tile = false,
+  });
+  final bool tile;
   final ThreadIndicator indicator;
   @override
   State<ThreadStatusIcon> createState() => _ThreadStatusIconState();
@@ -49,53 +70,54 @@ class _ThreadStatusIconState extends State<ThreadStatusIcon>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final warning = dark ? const Color(0xffedbc71) : const Color(0xff966000);
-    final neutral = theme.colorScheme.onSurfaceVariant;
-    final (icon, color) = switch (widget.indicator.phase) {
-      ThreadPhase.running => (
-        Icons.autorenew_rounded,
-        theme.colorScheme.primary,
-      ),
-      ThreadPhase.completed => (
-        Icons.check_circle_outline_rounded,
-        dark ? const Color(0xff80c9a7) : const Color(0xff28714e),
-      ),
-      ThreadPhase.stopped => (Icons.stop_circle_outlined, neutral),
-      ThreadPhase.failed => (
-        Icons.error_outline_rounded,
-        theme.colorScheme.error,
-      ),
-      ThreadPhase.approval => (Icons.gpp_maybe_outlined, warning),
-      ThreadPhase.input => (Icons.live_help_outlined, warning),
-      ThreadPhase.attention => (Icons.pending_actions_outlined, warning),
-      ThreadPhase.uncertain => (Icons.manage_search_rounded, warning),
-      ThreadPhase.history => (Icons.history_rounded, neutral),
-      ThreadPhase.idle => (Icons.radio_button_unchecked_rounded, neutral),
-      ThreadPhase.unknown => (Icons.help_outline_rounded, neutral),
+    final color = phaseColor(context, widget.indicator.phase);
+    final icon = switch (widget.indicator.phase) {
+      ThreadPhase.running => Icons.autorenew_rounded,
+      ThreadPhase.completed => Icons.check_circle_outline_rounded,
+      ThreadPhase.stopped => Icons.stop_circle_outlined,
+      ThreadPhase.failed => Icons.error_outline_rounded,
+      ThreadPhase.approval => Icons.gpp_maybe_outlined,
+      ThreadPhase.input => Icons.chat_bubble_outline_rounded,
+      ThreadPhase.attention => Icons.pending_actions_outlined,
+      ThreadPhase.uncertain => Icons.manage_search_rounded,
+      ThreadPhase.history => Icons.history_rounded,
+      ThreadPhase.idle => Icons.radio_button_unchecked_rounded,
+      ThreadPhase.unknown => Icons.help_outline_rounded,
     };
     final size = MediaQuery.textScalerOf(context)
-        .scale(theme.textTheme.bodyLarge!.fontSize!);
+        .scale(widget.tile ? 22 : theme.textTheme.bodyLarge!.fontSize!)
+        .clamp(16.0, 36.0);
     final glyph = Icon(icon, size: size, color: color, applyTextScaling: false);
+    final body = RotationTransition(
+      turns: widget.indicator.phase == ThreadPhase.running
+          ? rotation
+          : const AlwaysStoppedAnimation(0),
+      child: RemoteSwap(
+        child: KeyedSubtree(
+          key: ValueKey(widget.indicator.phase),
+          child: glyph,
+        ),
+      ),
+    );
     return Tooltip(
       message: widget.indicator.label,
       child: Semantics(
         label: widget.indicator.label,
         child: ExcludeSemantics(
-          child: SizedBox.square(
-            dimension: size,
-            child: RotationTransition(
-              turns: widget.indicator.phase == ThreadPhase.running
-                  ? rotation
-                  : const AlwaysStoppedAnimation(0),
-              child: RemoteSwap(
-                child: KeyedSubtree(
-                  key: ValueKey(widget.indicator.phase),
-                  child: glyph,
-                ),
-              ),
-            ),
-          ),
+          child: widget.tile
+              ? Container(
+                  width: size + 20,
+                  height: size + 20,
+                  decoration: BoxDecoration(
+                    color: color.withValues(
+                      alpha: RemoteTheme.isDark(context) ? 0.18 : 0.10,
+                    ),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  alignment: Alignment.center,
+                  child: body,
+                )
+              : body,
         ),
       ),
     );

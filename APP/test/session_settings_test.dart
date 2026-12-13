@@ -82,7 +82,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.textContaining('常用模型 · 高 · 请求批准'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.tune));
+    await tester.tap(find.byTooltip('会话设置'));
     await tester.pumpAndSettle();
     expect(find.text('会话设置'), findsOneWidget);
     expect(find.text('审核权限'), findsOneWidget);

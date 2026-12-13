@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../motion/remote_motion.dart';
+import '../theme/remote_theme.dart';
 
 /// 输入区的主要操作：用向上的箭头表示发送，长按和读屏保留发送／追加的完整含义。
 /// 本地状态只负责即时反馈与点击防重，真正的提交权限和未知结果仍由工作台管理。
@@ -155,11 +156,16 @@ class _ComposerSendButtonState extends State<ComposerSendButton>
                   style:
                       FilledButton.styleFrom(
                         // 状态切换只改变绘制，不改变按钮与输入框的布局，也不缩小 48dp 点击区。
-                        fixedSize: const Size.square(48),
+                        fixedSize: const Size.square(40),
+                        minimumSize: const Size.square(40),
+                        tapTargetSize: MaterialTapTargetSize.padded,
                         padding: EdgeInsets.zero,
                         shape: const CircleBorder(),
-                        disabledBackgroundColor: busy ? colors.primary : null,
-                        disabledForegroundColor: busy ? colors.onPrimary : null,
+                        disabledBackgroundColor: busy
+                            ? RemoteTheme.action
+                            : RemoteTheme.action.withValues(alpha: .72),
+                        disabledForegroundColor: Colors.white,
+                        disabledIconColor: Colors.white,
                       ).copyWith(
                         // 直接使用原生按钮状态处理触摸与键盘按压；起飞后的整颗按钮回弹独立绘制。
                         foregroundBuilder: (context, states, child) =>
@@ -216,10 +222,11 @@ class _ComposerSendButtonState extends State<ComposerSendButton>
                                     // 减少动画时保留清晰的静态进度环，仍通过读屏提示当前状态。
                                     value: reduce ? .75 : null,
                                     strokeWidth: 2.4,
-                                    color: colors.onPrimary,
+                                    color: Colors.white,
                                     // 保留完整浅色轨道，旋转弧刚出现时也不会只剩一个难辨认的小点。
-                                    backgroundColor: colors.onPrimary
-                                        .withValues(alpha: .2),
+                                    backgroundColor: Colors.white.withValues(
+                                      alpha: .2,
+                                    ),
                                   ),
                                 ),
                               ),

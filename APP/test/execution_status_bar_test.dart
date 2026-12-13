@@ -82,16 +82,17 @@ void main() {
     }))!;
   }
 
-  testWidgets('真实活动名称和上游用时可见，三点持续改变像素', (tester) async {
+  testWidgets('真实活动名称和上游用时可见，执行波形持续改变像素', (tester) async {
     await mount(tester);
     expect(find.text('正在搜索代码'), findsOneWidget);
-    expect(find.text('可以继续追加指令'), findsOneWidget);
+    expect(find.byTooltip('可以继续追加指令'), findsOneWidget);
+    expect(find.text('请等待任务完成'), findsNothing);
     expect(find.textContaining(RegExp(r'^02:\d\d$')), findsOneWidget);
     final before = await dots(tester);
     await tester.pump(const Duration(milliseconds: 300));
     expect(await dots(tester), isNot(orderedEquals(before)));
   });
-  testWidgets('减少动画时三点保持静止，切到后台停止执行动画', (tester) async {
+  testWidgets('减少动画时执行波形保持静止，切到后台停止执行动画', (tester) async {
     final w = await mount(tester, reduced: true);
     final before = await dots(tester);
     await tester.pump(const Duration(milliseconds: 600));

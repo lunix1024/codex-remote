@@ -27,6 +27,7 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  # 登录和欢迎页共用绿底白色标识，启动器图标独立放在安卓密度资源目录。
+  # 山景、盾牌和机器人直接使用原型的像素网格，界面按系统亮度选择日夜版本。
   assets:
     - assets/brand/mark.png
+    - assets/pixel/
