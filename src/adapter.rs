@@ -25,6 +25,10 @@ const LOG_LIMIT: usize = 64 * 1024;
 /// 正式桥接副本在任何工具环境下都属于 CLI；旧启动器仍可用内部模式变量进入。
 /// 必须在主机配置、帮助参数和 GUI 初始化之前调用，避免辅助调用占用窗口单实例锁。
 pub fn is_entry(executable: Option<&Path>, internal_mode: Option<&str>) -> bool {
+    #[cfg(target_os = "macos")]
+    if internal_mode == Some(platform::backend_group::MODE) {
+        return true;
+    }
     internal_mode == Some("adapter") || executable.is_some_and(crate::adapter_snapshot::is_snapshot)
 }
 
@@ -308,6 +312,10 @@ async fn relay_logs<R: AsyncRead + Unpin>(
 }
 
 pub async fn run(args: Vec<OsString>) -> Result<i32> {
+    #[cfg(target_os = "macos")]
+    if std::env::var("CODEX_REMOTE_INTERNAL_MODE").as_deref() == Ok(platform::backend_group::MODE) {
+        return platform::backend_group::watch();
+    }
     let configured_binary = std::env::var_os("CODEX_REMOTE_DESKTOP_BINARY").map(PathBuf::from);
     // 只有桌面启动器同时传入后端和运行目录时，普通 app-server 调用才建立共享连接。
     // 工具环境可能过滤其中任意一项；上下文不完整时保留原生 stdio 行为，绝不猜测或
@@ -321,21 +329,17 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
         // 不搜索 PATH/npm 中的其他 CLI；显式提供但无效的路径仍在下面报错，不悄悄替换。
         None => crate::desktop::check().await?.binary,
     };
-    if !binary.is_absolute()
-        || !binary.is_file()
-        || !binary
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("codex.exe"))
-        || !binary
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("resources"))
-    {
+    #[cfg(target_os = "macos")]
+    let binary = crate::desktop::native_file(&binary)
+        .await
+        .map_err(|_| AppError::internal("后端必须来自 Codex App 的 Resources 目录。"))?;
+    if !crate::desktop::is_bundled_binary(&binary) || !binary.is_file() {
         return Err(AppError::internal(
             "后端必须来自 Codex App 的 resources 目录。",
         ));
     }
-    // 先加入 Job，再创建任何后端；强制结束适配器时普通后代也由内核清理。
+    // Windows 先加入 Job，再创建任何后端；强制结束适配器时普通后代也由内核清理。
+    #[cfg(not(target_os = "macos"))]
     platform::install_owned_job()?;
     let Some(directory) = directory else {
         let mut child = tokio::process::Command::new(&binary);
@@ -346,8 +350,16 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         clear_routing(&mut child, &binary);
+        #[cfg(target_os = "macos")]
+        {
+            // 辅助调用无需驻留转发进程，保留桌面传入的管道、信号和退出状态。
+            use std::os::unix::process::CommandExt;
+            let _ = child.as_std_mut().exec();
+            return Err(AppError::internal("无法启动桌面自带后端。"));
+        }
         #[cfg(windows)]
         child.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        #[cfg(not(target_os = "macos"))]
         return Ok(child
             .spawn()
             .map_err(|_| AppError::internal("无法启动桌面自带后端。"))?
@@ -359,6 +371,14 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
     if !directory.is_absolute() || !directory.is_dir() {
         return Err(AppError::internal("本次桌面运行目录无效。"));
     }
+    #[cfg(target_os = "macos")]
+    let (mut terminate, mut hangup) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+        )
+    };
     // 记录运行中的桥接自身构建，而不是读取后来可能被替换的主 EXE。
     // 主机重启后据此判断是否需要提示升级，现有协议消息和请求编号均不受影响。
     let adapter_fingerprint = crate::adapter_snapshot::fingerprint();
@@ -370,11 +390,11 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
     let mut random = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut random);
     let token = URL_SAFE_NO_PAD.encode(random);
-    let mut token_file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&files.token_path)
-        .await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut token_file = options.open(&files.token_path).await?;
     token_file
         .write_all(format!("{token}\n").as_bytes())
         .await?;
@@ -396,6 +416,13 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     clear_routing(&mut command, &binary);
+    #[cfg(target_os = "macos")]
+    let mut guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        platform::backend_group::prepare(&mut command),
+    )
+    .await
+    .map_err(|_| AppError::internal("创建桌面后端进程组超时。"))??;
     #[cfg(windows)]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command
@@ -415,12 +442,26 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
             result = tokio::time::timeout(Duration::from_secs(20), url_receiver) => result.map_err(|_| AppError::internal("等待桌面共享执行实例监听超时。"))?.map_err(|_| AppError::internal("桌面共享执行实例没有发布监听地址。"))?,
             _ = child.wait() => return Err(AppError::internal("桌面共享执行实例在就绪前退出。")),
         };
-        let mut request = endpoint.clone().into_client_request().map_err(|_| AppError::internal("桌面后端监听地址无效。"))?;
-        request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().map_err(|_| AppError::internal("桌面认证信息无效。"))?);
+        let mut request = endpoint
+            .clone()
+            .into_client_request()
+            .map_err(|_| AppError::internal("桌面后端监听地址无效。"))?;
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| AppError::internal("桌面认证信息无效。"))?,
+        );
         let mut config = WebSocketConfig::default();
-        config.max_message_size = Some(MESSAGE_LIMIT); config.max_frame_size = Some(MESSAGE_LIMIT);
-        let (socket, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_with_config(request, Some(config), false)).await
-            .map_err(|_| AppError::internal("桌面共享连接超时。"))?.map_err(|_| AppError::internal("桌面共享连接失败。"))?;
+        config.max_message_size = Some(MESSAGE_LIMIT);
+        config.max_frame_size = Some(MESSAGE_LIMIT);
+        let (socket, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false),
+        )
+        .await
+        .map_err(|_| AppError::internal("桌面共享连接超时。"))?
+        .map_err(|_| AppError::internal("桌面共享连接失败。"))?;
         // WS 就绪后才原子发布连接记录；另一端不能读到尚未启动完成的后端。
         storage::write_json(&record_path, &json!({"url":endpoint,"token":token,"binary":binary,"pid":std::process::id(),"enginePid":engine_pid,"kind":"desktop-shared","implementation":"rust","adapterFingerprint":adapter_fingerprint})).await?;
         tokio::select! {
@@ -428,10 +469,21 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
             _ = tokio::signal::ctrl_c() => Ok(()),
             _ = child.wait() => Err(AppError::internal("桌面共享执行实例已退出。")),
         }
-    }.await;
+    };
+    #[cfg(target_os = "macos")]
+    let work = tokio::select! {
+        result = work => result,
+        _ = terminate.recv() => Ok(()),
+        _ = hangup.recv() => Ok(()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let work = work.await;
     // 只结束本适配器实际创建的后端；从不搜索其他 Codex 进程或按名字清理。
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    // wait 先关闭监护管道写端，回收同组的普通后代。桌面自身不在这个组内。
+    #[cfg(target_os = "macos")]
+    let _ = tokio::time::timeout(Duration::from_secs(3), guard.wait()).await;
     log_task.abort();
     let _ = log_task.await;
     drop(files);
@@ -446,8 +498,9 @@ mod tests {
     }
     #[test]
     fn cached_entry_does_not_depend_on_private_environment() {
+        use std::env::consts::EXE_SUFFIX;
         // 模式变量缺失或被覆盖时，正式缓存副本仍必须走 CLI；普通主机保持原有入口。
-        let name = format!("codex-remote-adapter-{}.exe", "ab01".repeat(16));
+        let name = format!("codex-remote-adapter-{}{EXE_SUFFIX}", "ab01".repeat(16));
         assert!(is_entry(Some(Path::new(&name)), None));
         assert!(is_entry(
             Some(Path::new(&name.to_uppercase())),
@@ -461,9 +514,9 @@ mod tests {
         for name in [
             "codex-remote.exe".to_owned(),
             "codex-remote-adapter.exe".to_owned(),
-            format!("codex-remote-adapter-{}.exe", "a".repeat(63)),
-            format!("codex-remote-adapter-{}.exe", "g".repeat(64)),
-            format!("codex-remote-adapter-{}.exe.bak", "a".repeat(64)),
+            format!("codex-remote-adapter-{}{EXE_SUFFIX}", "a".repeat(63)),
+            format!("codex-remote-adapter-{}{EXE_SUFFIX}", "g".repeat(64)),
+            format!("codex-remote-adapter-{}{EXE_SUFFIX}.bak", "a".repeat(64)),
         ] {
             assert!(
                 !is_entry(Some(Path::new(&name)), None),

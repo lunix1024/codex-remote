@@ -4,6 +4,16 @@
 mod adapter_build;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/host_macos.m");
+        cc::Build::new()
+            .files(["src/desktop_macos.m", "src/host_macos.m"])
+            .flag("-fobjc-arc")
+            .compile("codex_remote_macos");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=ServiceManagement");
+    }
     // 嵌入系统控件主题和 DPI 声明，发布的单文件 EXE 不依赖旁置 manifest。
     println!("cargo:rerun-if-changed=assets/host.manifest");
     println!("cargo:rerun-if-changed=assets/brand/windows.ico");

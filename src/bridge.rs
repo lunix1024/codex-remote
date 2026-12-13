@@ -561,7 +561,7 @@ impl Bridge {
             .await
             .map_err(|_| AppError::new(409, "无法核对项目，请刷新后重试。"))?;
         let path = crate::project_directories::project_path(path).await?;
-        // Windows 别名可能需要文件系统查询，不能让较慢的目录阻塞实时消息。
+        // Windows 短路径和 macOS 系统目录别名需要文件系统查询，避免阻塞实时消息。
         let (existing, path) = tokio::task::spawn_blocking(move || {
             let mut matched = None;
             for project in projects["data"].as_array().unwrap() {
@@ -2289,17 +2289,18 @@ mod tests {
             .unwrap();
         assert_eq!(sent["turnId"], "running");
         // 回执标识必须与实际派发的一致，手机才能稳定去重，不能只断言多了一个字段。
-        let sent_calls = calls.lock().unwrap();
-        let steer = sent_calls
-            .iter()
-            .find(|call| call["method"] == "turn/steer")
-            .unwrap();
-        assert_eq!(
-            sent["userMessageId"],
-            steer["params"]["clientUserMessageId"]
-        );
-        assert!(Uuid::parse_str(sent["userMessageId"].as_str().unwrap()).is_ok());
-        drop(sent_calls);
+        {
+            let sent_calls = calls.lock().unwrap();
+            let steer = sent_calls
+                .iter()
+                .find(|call| call["method"] == "turn/steer")
+                .unwrap();
+            assert_eq!(
+                sent["userMessageId"],
+                steer["params"]["clientUserMessageId"]
+            );
+            assert!(Uuid::parse_str(sent["userMessageId"].as_str().unwrap()).is_ok());
+        }
         bridge.interrupt("thread", "running").await.unwrap();
         *turns.lock().unwrap() = vec![json!({"id":"running","status":"completed","items":[]})];
         bridge.turns("thread", None).await.unwrap();

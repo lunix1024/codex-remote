@@ -12,6 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg_attr(
+    target_os = "macos",
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
     General,
@@ -56,6 +61,7 @@ impl Values {
     }
 }
 
+#[cfg_attr(target_os = "macos", derive(serde::Deserialize))]
 pub(super) struct Draft {
     pub host: String,
     pub port: String,
@@ -64,6 +70,7 @@ pub(super) struct Draft {
     pub open: bool,
 }
 
+#[cfg_attr(target_os = "macos", derive(serde::Serialize))]
 #[derive(Clone, Default)]
 pub(super) struct Overrides {
     pub host: bool,
@@ -73,6 +80,7 @@ pub(super) struct Overrides {
     pub open: bool,
 }
 impl Overrides {
+    #[cfg(windows)]
     pub fn any(&self) -> bool {
         self.host || self.port || self.password || self.web || self.open
     }
@@ -289,10 +297,14 @@ impl Document {
             uuid::Uuid::new_v4()
         ));
         let written = (|| -> io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);

@@ -8,7 +8,7 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let runtime_root = root.join(".runtime");
+    let runtime_root = root.join("target/verification");
     tokio::fs::create_dir_all(&runtime_root).await?;
     let temporary = tempfile::Builder::new()
         .prefix("rust-desktop-verify-")
@@ -16,14 +16,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     platform::private_directory(temporary.path())?;
     let home = temporary.path().join("test-home");
     let app_data = temporary.path().join("test-app-data");
+    // 桥接缓存位于会话目录的上一级，一并限制在本次测试的临时目录内。
+    let session = temporary.path().join("session");
+    tokio::fs::create_dir(&session).await?;
+    platform::private_directory(&session)?;
     tokio::fs::create_dir(&home).await?;
     tokio::fs::create_dir(&app_data).await?;
     let installation = desktop::check().await?;
-    let exe = root.join("target/debug/codex-remote.exe");
+    let exe = root.join(format!(
+        "target/debug/codex-remote{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     if !exe.is_file() {
         return Err("请先运行 cargo build，生成 Rust 主程序".into());
     }
-    let mut command = desktop::desktop_command(&installation, &exe, temporary.path()).await?;
+    let mut command = desktop::desktop_command(&installation, &exe, &session).await?;
     // 本地共享入口应继续生效，但不能强制 durable 等其他 host 也走本地 CLI。
     // 同时检查正式命令的环境清理结果，防止空账号的隔离桌面未启用 durable 时漏掉回归。
     let native_routing = command
@@ -55,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut record = None;
     let mut evidence = json!({"implementation":"rust","checkedAtUnixMs":storage::now_ms(),"isolatedDesktop":true,"modelRequests":0,"createdThreads":0,"existingDesktopStopped":false,"nativeDurableRoutingPreserved":native_routing,"independentAdapterExecutable":independent_adapter});
     let verification: Result<(), Box<dyn std::error::Error>> = async {
-        let record_path = temporary.path().join("connection.json");
+        let record_path = session.join("connection.json");
         let started = tokio::time::Instant::now();
         while !record_path.exists() {
             if gui.try_wait()?.is_some() {
@@ -99,17 +106,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 此处是隔离测试专用的关闭操作，正式启动器没有按 PID 杀桌面的功能。
     // GUI PID 直接来自本次 spawn，并保持 Child 句柄；绝不枚举后结束其他桌面进程。
+    #[cfg(windows)]
     if gui.try_wait()?.is_none() {
         let mut stop = tokio::process::Command::new("taskkill.exe");
         stop.args(["/PID", &gui_pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
         stop.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let _ = tokio::time::timeout(Duration::from_secs(10), stop.status()).await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), gui.wait()).await;
+    #[cfg(target_os = "macos")]
+    if gui.try_wait()?.is_none() {
+        // 只向本例启动且尚未回收的子进程请求退出。子进程退出后适配器收到 EOF。
+        unsafe { libc::kill(gui_pid as libc::pid_t, libc::SIGTERM) };
+    }
+    if tokio::time::timeout(Duration::from_secs(5), gui.wait())
+        .await
+        .is_err()
+    {
+        let _ = gui.kill().await;
+    }
     let cleanup_ok = if let Some(attached) = &record {
         tokio::time::timeout(Duration::from_secs(6), async {
             while platform::process_exists(attached.owner_pid)
@@ -147,7 +164,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         evidence["temporaryFilesRemoved"] = json!(false);
     }
     storage::write_json(
-        &root.join("verification/rust-desktop-startup-readonly.json"),
+        &root.join(if cfg!(target_os = "macos") {
+            "verification/macos-desktop-readonly.json"
+        } else {
+            "verification/rust-desktop-startup-readonly.json"
+        }),
         &evidence,
     )
     .await?;

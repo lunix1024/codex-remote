@@ -1,0 +1,17 @@
+{
+  "implementation": "rust",
+  "checkedAtUnixMs": 1797171349774,
+  "isolatedDesktop": true,
+  "modelRequests": 0,
+  "createdThreads": 0,
+  "existingDesktopStopped": false,
+  "nativeDurableRoutingPreserved": true,
+  "independentAdapterExecutable": true,
+  "adapterBuildMatches": true,
+  "nativeDesktopConnected": true,
+  "sharedClientInitialized": true,
+  "loadedThreads": 0,
+  "backendMatchesBundledRuntime": true,
+  "testDesktopCleanupConfirmed": true,
+  "temporaryFilesRemoved": true
+}

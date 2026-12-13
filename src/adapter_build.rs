@@ -8,6 +8,7 @@ pub(crate) const SOURCE_FILES: &[&str] = &[
     "src/adapter.rs",
     "src/adapter_snapshot.rs",
     "src/desktop.rs",
+    "src/desktop_macos.m",
     "src/platform.rs",
     "src/error.rs",
     "src/storage.rs",
@@ -28,6 +29,9 @@ pub(crate) fn fingerprint(
     let mut hash = Sha256::new();
     add(&mut hash, "target", target.as_bytes());
     for path in SOURCE_FILES {
+        if *path == "src/desktop_macos.m" && !target.ends_with("-apple-darwin") {
+            continue;
+        }
         add(&mut hash, path, &read(path)?);
     }
     // 包名称、版本号及说明不改变桥接实现；其他依赖、特性和编译配置仍参与校验。

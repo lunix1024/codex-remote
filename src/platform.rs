@@ -1,4 +1,4 @@
-//! Windows 平台能力集中在此模块。业务层不拼接 shell 命令，也不按进程名称结束程序。
+//! 平台能力集中在此模块。业务层不拼接 shell 命令，也不按进程名称结束程序。
 //! 所有句柄只控制本项目创建的资源，存活探测只读取状态；无权限不能推断进程已退出。
 
 use crate::error::{AppError, Result};
@@ -6,6 +6,25 @@ use fs2::FileExt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+/// 安装发现与桥接快照共享文件头检查，不执行候选程序。
+pub(crate) fn is_native_header(bytes: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // 64 位 Mach-O 和通用二进制（fat / fat64），兼容两种字节序。
+        matches!(
+            bytes,
+            [0xcf, 0xfa, 0xed, 0xfe, ..]
+                | [0xfe, 0xed, 0xfa, 0xcf, ..]
+                | [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..]
+                | [0xbe | 0xbf, 0xba, 0xfe, 0xca, ..]
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bytes.starts_with(b"MZ")
+    }
+}
 
 #[cfg(windows)]
 pub fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -37,7 +56,17 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn process_exists(pid: u32) -> bool {
+    // 信号 0 只探测。拒绝非正 PID，防止 Unix 将其解释为进程组。
+    let Ok(pid @ 1..) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    (unsafe { libc::kill(pid, 0) } == 0)
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn process_exists(pid: u32) -> bool {
     pid == std::process::id()
 }
@@ -173,9 +202,24 @@ pub fn private_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn private_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // 只改当前用户拥有的目录句柄，拒绝链接，避免检查与 chmod 之间路径被替换。
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)?;
+    if handle.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(AppError::internal("桌面连接目录不属于当前用户。"));
+    }
+    handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn private_directory(_directory: &Path) -> Result<()> {
-    Err(AppError::internal("桌面共享入口仅支持 Windows。"))
+    Err(AppError::internal("桌面共享入口仅支持 Windows 和 macOS。"))
 }
 
 /// 在创建后端前把适配器自身加入 Job。句柄不继承、不命名，并一直保留到进程终止。
@@ -215,14 +259,114 @@ pub fn install_owned_job() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn install_owned_job() -> Result<()> {
-    Err(AppError::internal("桌面共享入口仅支持 Windows。"))
+    Err(AppError::internal("桌面共享入口仅支持 Windows 和 macOS。"))
+}
+
+/// macOS 没有 Windows 的 KILL_ON_JOB_CLOSE。用本程序的一个副本作为独立进程组长，
+/// 仅让本次后端加入该组。桥接独占写端，即使被强制结束，监护进程也会收到 EOF。
+#[cfg(target_os = "macos")]
+pub(crate) mod backend_group {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::{Child, Command};
+
+    pub(crate) const MODE: &str = "adapter-guard";
+    const HELLO: &[u8; 8] = b"CR-GROUP";
+
+    pub(crate) async fn prepare(backend: &mut Command) -> Result<Child> {
+        let mut guard = Command::new(std::env::current_exe()?)
+            .env_clear()
+            .env("CODEX_REMOTE_INTERNAL_MODE", MODE)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let group = guard
+            .id()
+            .ok_or_else(|| AppError::internal("无法创建后端进程组。"))?;
+        guard.stdin.as_mut().unwrap().write_all(HELLO).await?;
+        let mut reply = [0; 8];
+        guard.stdout.take().unwrap().read_exact(&mut reply).await?;
+        if &reply != HELLO {
+            return Err(AppError::internal("无法确认后端监护进程。"));
+        }
+        backend.process_group(group as libc::pid_t);
+        Ok(guard)
+    }
+
+    /// 不接受外部指定的 PID / 组号。只有新组长在私有管道完成握手后才监护自己的组。
+    pub(crate) fn watch() -> Result<i32> {
+        use std::io::{IsTerminal, Read, Write};
+        let mut input = std::io::stdin().lock();
+        let mut request = [0; 8];
+        let group = unsafe { libc::getpgrp() };
+        if group <= 1
+            || group != unsafe { libc::getpid() }
+            || input.is_terminal()
+            || input.read_exact(&mut request).is_err()
+            || &request != HELLO
+        {
+            return Err(AppError::internal("后端监护进程启动环境无效。"));
+        }
+        std::io::stdout().write_all(HELLO)?;
+        std::io::stdout().flush()?;
+        let _ = std::io::copy(&mut input, &mut std::io::sink());
+        // 包括组长自身，组号在这里始终由活着的当前进程持有。
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        Err(AppError::internal("无法回收桌面后端进程组。"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_headers_include_thin_and_universal_binaries() {
+        for magic in [0xfeedfacfu32, 0xcafebabe, 0xcafebabf] {
+            assert!(is_native_header(&magic.to_le_bytes()));
+            assert!(is_native_header(&magic.to_be_bytes()));
+        }
+        for bytes in [b"MZ".as_slice(), b"#!/bin/sh", b"\x7fELF"] {
+            assert!(!is_native_header(bytes));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_probe_rejects_invalid_groups_and_observes_other_processes() {
+        use std::process::Command;
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let running = process_exists(child.id());
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(running);
+        assert!(!process_exists(child.id()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_directory_rejects_symlinks_without_changing_the_target() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let original = target.metadata().unwrap().mode();
+        let link = root.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(private_directory(&link).is_err());
+        assert_eq!(target.metadata().unwrap().mode(), original);
+        private_directory(&target).unwrap();
+        assert_eq!(target.metadata().unwrap().mode() & 0o7777, 0o700);
+    }
+
     #[test]
     fn old_live_lock_is_not_overwritten() {
         let directory =

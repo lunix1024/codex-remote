@@ -997,10 +997,20 @@ fn open_browser(address: &str) {
             eprintln!("请手动打开网页：{address}");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        eprintln!("请手动打开网页：{address}");
+        extern "C" {
+            fn cr_open_browser(address: *const std::ffi::c_char) -> std::ffi::c_int;
+        }
+        // 系统直接接收 URL，带口令的片段不会出现在其他进程的命令行里。
+        if !std::ffi::CString::new(address)
+            .is_ok_and(|url| unsafe { cr_open_browser(url.as_ptr()) != 0 })
+        {
+            eprintln!("无法打开默认浏览器，请使用本机连接链接。");
+        }
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    eprintln!("请手动打开网页：{address}");
 }
 
 #[cfg(test)]

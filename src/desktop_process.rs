@@ -1,4 +1,4 @@
-//! 重启只作用于当前 Windows 会话、已核对完整安装路径的 Codex GUI 进程。
+//! 重启只作用于当前登录会话、已核对完整安装路径的 Codex GUI 进程。
 //! 进程名仅用于减少查询次数，不能据此结束进程；持有句柄避免等待期间误操作复用的 PID。
 
 use crate::error::{AppError, Result};
@@ -334,22 +334,85 @@ mod windows {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    extern "C" {
+        fn codex_desktop_running(executable: *const c_char, request_quit: c_int) -> c_int;
+    }
+
+    fn query(executable: &Path, request_quit: bool) -> Result<bool> {
+        let path = CString::new(executable.as_os_str().as_bytes())
+            .map_err(|_| AppError::internal("Codex App 程序路径无效。"))?;
+        // AppKit 不持有传入的指针，仅在当前调用内读取完整路径。
+        match unsafe { codex_desktop_running(path.as_ptr(), request_quit.into()) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(AppError::internal(
+                "无法确认 Codex App 的运行状态，请手动退出桌面后重试。",
+            )),
+        }
+    }
+
+    pub(super) fn running(executable: &Path) -> Result<bool> {
+        query(executable, false)
+    }
+
+    /// 只有已确认的重启才发出一次退出请求；桌面尚未处理完退出时不强行打断。
+    pub(super) async fn stop(executable: &Path) -> Result<()> {
+        if !query(executable, true)? {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while running(executable)? {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AppError::internal(
+                    "Codex App 尚未退出，请手动退出桌面后重试。",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "需要当前登录用户已经打开目标 Codex App，只读核验进程，不启动或关闭桌面"]
+    async fn detects_running_app_by_bundle_and_full_path() {
+        let installation = crate::desktop::check().await.unwrap();
+        assert!(running(&installation.executable).unwrap());
+        let other = tempfile::tempdir().unwrap();
+        let other_executable = other
+            .path()
+            .join("Codex.app/Contents/MacOS")
+            .join(installation.executable.file_name().unwrap());
+        assert!(!running(&other_executable).unwrap());
+    }
+}
+
 pub(crate) fn running(executable: &Path) -> Result<bool> {
     #[cfg(windows)]
     return windows::running(executable);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return macos::running(executable);
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = executable;
-        Err(AppError::internal("桌面共享入口仅支持 Windows。"))
+        Err(AppError::internal("桌面共享入口仅支持 Windows 和 macOS。"))
     }
 }
 
 pub(crate) async fn stop(executable: &Path) -> Result<()> {
     #[cfg(windows)]
     return windows::stop(executable).await;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return macos::stop(executable).await;
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = executable;
-        Err(AppError::internal("桌面共享入口仅支持 Windows。"))
+        Err(AppError::internal("桌面共享入口仅支持 Windows 和 macOS。"))
     }
 }

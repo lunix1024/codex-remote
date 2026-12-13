@@ -1,17 +1,19 @@
 //! 从正式生成的桥接副本启动真实子进程，覆盖工具环境过滤掉私有变量的调用链。
 //! 所有配置、CODEX_HOME 和连接记录均在临时目录，不访问账号或停止现有桌面。
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use codex_remote::desktop;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
     UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId},
 };
 
 /// 仅检查给定测试进程的窗口类，不读取其他窗口内容，也不依赖窗口是否可见。
+#[cfg(windows)]
 fn owns_host_window(pid: u32) -> bool {
     struct Search {
         pid: u32,
@@ -56,12 +58,14 @@ fn tool_command(executable: &Path, home: &Path, args: &[&str]) -> Command {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     command
 }
 
 /// 等待期间持续检查窗口，发现误开 GUI 或超时后先回收自己创建的进程，再报告失败。
+#[cfg(windows)]
 async fn probe_without_window(mut child: Child) -> std::process::Output {
     let pid = child.id().unwrap();
     drop(child.stdin.take());
@@ -104,8 +108,16 @@ async fn probe_without_window(mut child: Child) -> std::process::Output {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn probe_without_window(child: Child) -> std::process::Output {
+    tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("辅助调用没有按原生命令正常退出")
+        .unwrap()
+}
+
 #[tokio::test]
-#[ignore = "需要已安装的 Windows Codex App 和交互桌面；只运行隔离的辅助 CLI 调用"]
+#[ignore = "需要已安装的 Codex App；只运行隔离的辅助 CLI 调用"]
 async fn cached_adapter_cli_survives_filtered_tool_environment() {
     let installation = desktop::check().await.unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -180,7 +192,7 @@ async fn cached_adapter_cli_survives_filtered_tool_environment() {
 }
 
 #[tokio::test]
-#[ignore = "需要已安装的 Windows Codex App；仅向空 CODEX_HOME 的原生 stdio 后端发送初始化"]
+#[ignore = "需要已安装的 Codex App；仅向空 CODEX_HOME 的原生 stdio 后端发送初始化"]
 async fn incomplete_shared_context_preserves_native_app_server_stdio() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let installation = desktop::check().await.unwrap();
@@ -260,5 +272,112 @@ async fn incomplete_shared_context_preserves_native_app_server_stdio() {
                 .unwrap(),
             b"fixture-connection"
         );
+    }
+}
+
+/// 用临时的 Mach-O 程序及短命子进程模拟尚未就绪的后端，不依赖用户安装或网络。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn adapter_exit_reaps_only_its_backend_group() {
+    use codex_remote::platform::process_exists;
+    use std::os::unix::fs::MetadataExt;
+    use tokio::fs;
+
+    let fixture = tempfile::tempdir().unwrap();
+    // 安装发现总是先解析应用包根路径，避免 /var 与 /private/var 混用。
+    let binary = fixture
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Fixture.app/Contents/Resources/codex");
+    fs::create_dir_all(binary.parent().unwrap()).await.unwrap();
+    let source = fixture.path().join("fixture.rs");
+    // 直接构建测试专用 Mach-O，不复制受系统签名保护的程序。失败时子进程自行超时。
+    fs::write(
+        &source,
+        r#"
+        fn main() {
+            let mut child = std::process::Command::new("/bin/sleep").arg("15").spawn().unwrap();
+            std::fs::write("children", format!("{} {}\n", std::process::id(), child.id())).unwrap();
+            child.wait().unwrap();
+        }
+    "#,
+    )
+    .await
+    .unwrap();
+    assert!(
+        Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    for force in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let mut adapter = tool_command(
+            Path::new(env!("CARGO_BIN_EXE_codex-remote")),
+            home,
+            &["app-server"],
+        )
+        .env("CODEX_REMOTE_INTERNAL_MODE", "adapter")
+        .env("CODEX_REMOTE_DESKTOP_BINARY", &binary)
+        .env("CODEX_REMOTE_DESKTOP_RUNTIME", home)
+        .spawn()
+        .unwrap();
+        let pid = adapter.id().unwrap();
+        let pids = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = adapter.try_wait().unwrap() {
+                    let mut error = String::new();
+                    adapter
+                        .stderr
+                        .as_mut()
+                        .unwrap()
+                        .read_to_string(&mut error)
+                        .await
+                        .unwrap();
+                    panic!("桥接提前退出 {status}：{error}");
+                }
+                if let Ok(ids) = fs::read_to_string(home.join("children")).await {
+                    if ids.ends_with('\n') {
+                        break ids
+                            .split_whitespace()
+                            .map(|id| id.parse::<u32>().unwrap())
+                            .collect::<Vec<_>>();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("后端测试进程未就绪");
+        assert_eq!(pids.len(), 2);
+        assert!(pids.iter().copied().all(process_exists));
+        let token = home.join(format!("token-{pid}.txt"));
+        assert_eq!(token.metadata().unwrap().mode() & 0o777, 0o600);
+        if force {
+            adapter.kill().await.unwrap();
+        } else {
+            // 只向本次测试尚未回收的子进程发信号，模拟桌面关闭。
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+            let status = tokio::time::timeout(Duration::from_secs(5), adapter.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(status.success());
+            assert!(!token.exists());
+            assert!(!home.join("adapter.lock").exists());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pids.iter().copied().any(process_exists) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("桥接退出后仍有后端子孙进程");
     }
 }

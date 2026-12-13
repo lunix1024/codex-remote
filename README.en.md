@@ -11,13 +11,14 @@
 <h3 align="center">Step away from your computer. Keep working.</h3>
 
 <p align="center">
-  Continue using Codex App on your Windows computer from your Android phone.<br>
+  Use Codex App on your Windows PC or Mac from your Android phone.<br>
   Read replies, add instructions, and handle approvals in the same conversation.
 </p>
 
 <p align="center">
   <img alt="Android 7.0 or later" src="https://img.shields.io/badge/Android-7.0%2B-6485AB?style=flat-square&logo=android&logoColor=white&labelColor=29394D">
   <img alt="Windows host" src="https://img.shields.io/badge/Host-Windows-6485AB?style=flat-square&labelColor=29394D">
+  <img alt="macOS 13 or later host" src="https://img.shields.io/badge/Host-macOS%2013%2B-6485AB?style=flat-square&labelColor=29394D">
   <img alt="Rust and Flutter" src="https://img.shields.io/badge/Rust%20%2B%20Flutter-6485AB?style=flat-square&labelColor=29394D">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-6485AB?style=flat-square&labelColor=29394D"></a>
 </p>
@@ -27,7 +28,7 @@
 </p>
 
 <p align="center">
-  <sub>An unofficial, community-developed tool for personal use, with no affiliation with OpenAI. Currently supports Android clients and Windows hosts.</sub>
+  <sub>An unofficial, community-developed tool for personal use, with no affiliation with OpenAI. Supports Android clients and Windows or macOS hosts.</sub>
 </p>
 
 <h3 align="center">Manage connections on your computer. Keep working on your phone.</h3>
@@ -36,7 +37,7 @@
   <img src="docs/assets/screenshots/host-connection.png" width="900" alt="Windows desktop: service ready, connection QR code, address selection, and system tray controls">
 </p>
 
-<p align="center">Double-click to start, scan to connect, and keep the service running in the system tray.</p>
+<p align="center">Double-click to start, scan to connect, and keep the service running in the Windows system tray or Mac menu bar.</p>
 
 <p align="center">
   <img src="docs/assets/screenshots/conversation.png" width="32%" alt="Android conversation with replies, code, and expandable execution details">
@@ -50,47 +51,58 @@
 
 ## Getting started
 
-Download the Windows EXE and Android APK from [GitHub Releases](https://github.com/lunix1024/codex-remote/releases), preferably using the same version for both. Development builds are available from [GitHub Actions](https://github.com/lunix1024/codex-remote/actions), or you can [build from source](#building-from-source).
+Download the host for your operating system and the matching Android APK from [GitHub Releases](https://github.com/lunix1024/codex-remote/releases). Development builds are available from [GitHub Actions](https://github.com/lunix1024/codex-remote/actions), or you can [build from source](#building-from-source).
 
-You need a **Windows computer** with Codex App installed and signed in, and a phone running **Android 7.0 (API 24) or later**. Keep the EXE in a stable, writable directory; configuration and `.runtime/` data are stored beside it. Everyday use requires neither Node.js nor a separate Codex CLI installation.
+Sign in to a compatible Codex App on your computer. Your phone needs **Android 7.0 (API 24) or later**. Everyday use requires neither Node.js nor a separate Codex CLI installation.
 
-1. **Prepare the computer.** First-time sharing may require reopening Codex App. Finish or stop any running tasks first.
-2. **Start the host.** Double-click `codex-remote.exe` and wait for “服务已就绪” (Service ready) on the **连接** (Connection) page. If it shows “连接需要修复” (Connection needs repair), follow the card; see [Connection states](#connection-states).
-3. **Choose an address.** Under **连接手机** (Connect your phone), select a LAN or VPN address the phone can reach. For tunnels or port forwarding, use **自定义地址** (Custom address) to enter the external URL. The QR code updates with the address; click it to enlarge.
+| Host | Installation | Configuration and data directory |
+| --- | --- | --- |
+| Windows x64 | Keep `codex-remote.exe` in a stable, writable directory | The directory containing the EXE |
+| macOS 13 or later | Unzip `codex-remote-macos-universal.zip` and drag `Codex Remote.app` to Applications | `~/Library/Application Support/Codex Remote/` |
+
+The universal Mac package includes Apple silicon and Intel builds. Testing so far covers Apple silicon. The app has an ad hoc signature and has not been notarized by Apple. If macOS blocks the downloaded app, you can [build it locally](#macos).
+
+1. **Prepare the computer.** Initial sharing may require restarting Codex App. **If Codex is part of ChatGPT on your Mac, confirming a restart closes the entire ChatGPT application.** Finish or stop any running tasks first.
+2. **Start the host.** Double-click `codex-remote.exe` or `Codex Remote.app` and wait for **服务已就绪** (Service ready). The host asks for confirmation before restarting the desktop app. See [Connection states](#connection-states).
+3. **Choose an address.** Select a LAN or VPN address the phone can reach. For tunnels or port forwarding, use **自定义地址** (Custom address) to enter the external URL. The QR code updates with the address. Click it to enlarge.
 4. **Scan on the phone.** Install and open the APK, then select **扫码连接** (Scan to connect). To add another host, select **扫码添加** (Scan to add) in host management. Successful connections are remembered and restored on later launches.
 
-Alternatively, select **复制连接链接** (Copy connection link) on the computer and paste it into **主机地址** (Host address) in the APP. It extracts the address and access password. For manual entry, find the current password in `.runtime/access.txt`.
+Alternatively, select **复制连接链接** (Copy connection link) on the computer and paste it into **主机地址** (Host address) in the APP. It extracts the address and access password. For manual entry, find `.runtime/access.txt` in the data directory listed above.
 
 The default listener uses all IPv4 interfaces on port `3210` and serves APP APIs only. Enable **网页访问** (Web access) in [connection settings](#edit-connection-settings) for browser access.
 
 ## Desktop controls
 
-The **连接** (Connection) page contains host status, the QR code, and addresses. **偏好设置** (Preferences) provides login startup, connection settings, and Exit.
+On **Windows**, the **连接** (Connection) page contains host status, the QR code, and addresses. **偏好设置** (Preferences) provides login startup, connection settings, and Exit.
+
+On **macOS**, use the main window to scan or copy a link, choose an address, and start or stop the service. Closing the window or selecting **收起到菜单栏** (Hide to menu bar) leaves the service running. Click the blue double-ring icon in the menu bar and select **显示连接窗口** (Show connection window) to restore it. Select **退出 Codex Remote** (Quit Codex Remote) or press `⌘Q` to quit.
 
 | Action | Result | Effect on desktop tasks |
 | --- | --- | --- |
-| Close, minimize, or select **收起到托盘** (Hide to tray) | Hides the window; the host service keeps running | Tasks continue |
-| Click the tray icon or open the same EXE again | Restores the existing window | Tasks continue |
+| On Windows, close, minimize, or select **收起到托盘** (Hide to tray) | Hides the window; the host service keeps running | Tasks continue |
+| On Windows, click the tray icon or open the same EXE again | Restores the existing window | Tasks continue |
 | **停止服务** (Stop service) | Disconnects the phone; keeps the desktop window so the service can be started again | Codex App and tasks continue |
-| **退出程序** (Exit) | Exits the host program and removes its tray icon | Codex App and tasks continue |
+| **退出程序** (Exit) or **退出 Codex Remote** (Quit Codex Remote) | Quits the host program and removes the tray or menu bar icon | Codex App and tasks continue |
 | **保存并重启服务** (Save and restart service) | Saves settings and restarts the host service; the phone disconnects briefly | Codex App and tasks continue |
 | **确认重启** (Confirm restart) during repair or update | Closes and reopens Codex App | **May interrupt tasks; confirm when idle** |
 
-### Start at Windows sign-in
+### Start at login
 
 Enable **开机启动** in Preferences to launch in the tray when the current user signs in to Windows, without administrator rights. Disable the same switch to cancel. Keep the EXE at a stable path and re-enable the setting after moving it.
 
-Login startup reads configuration beside the EXE; it does not save temporary command-line arguments or passwords from the current launch.
+On a Mac, select **登录时打开** (Open at login) in the main window of `Codex Remote.app`. If approval is pending, follow the prompt to allow the login item in System Settings. This option appears only in the app bundle.
+
+Login startup reads configuration from the directory for your platform. It does not save temporary command-line arguments or passwords from the current launch.
 
 ### Edit connection settings
 
-1. Open **偏好设置 → 编辑连接配置** (Preferences → Edit connection settings).
+1. On Windows, open **偏好设置 → 编辑连接配置** (Preferences → Edit connection settings). On macOS, click **连接设置…** (Connection settings) or press `⌘,`.
 2. Edit the listen address, port, fixed access password, web access, or automatic browser opening.
 3. Select **保存并重启服务** (Save and restart service) and wait for the settings to take effect.
 
 Leaving the password blank generates a new one each time the host service starts. Old links expire, so rescan or update the password saved on the phone. If a fixed password has not changed, the APP first tries to authenticate automatically with its saved credentials.
 
-Values overridden by launch arguments or environment variables are read-only. Validation and save failures preserve your input. If another program edits the configuration file, select **重新加载** (Reload) first. See [Advanced configuration](#advanced-configuration) for file and terminal settings.
+Values overridden by launch arguments or environment variables are read-only. Validation and save failures preserve your input. If another program edits the configuration file, select **重新加载** (Reload) on Windows, or cancel and reopen settings on macOS. See [Advanced configuration](#advanced-configuration) for file and terminal settings.
 
 <details>
 <summary>View the connection settings window</summary>
@@ -109,9 +121,9 @@ Codex Remote connects the Android APP and desktop Codex App to the same backend,
 
 | Scenario | Features |
 | --- | --- |
-| Manage desktop connections | Desktop GUI, system tray, login startup, settings forms, and service restart; connection recovery appears in the top card |
+| Manage desktop connections | Native desktop window, system tray or menu bar, login startup, connection settings, and service restart |
 | Connect a phone | Scan to connect, add, or rescan a host; paste complete links or enter details manually |
-| Continue existing work | Browse projects, history, and archived conversations; filter, search, open conversations, or create one with or without a project |
+| Continue existing work | Browse and search past or archived conversations. Filter by project, start a conversation with or without a project, or choose a host folder from Android to create a project |
 | Follow tasks | Stream replies and tool activity, add instructions during execution, stop tasks, and expand execution details |
 | Check conversation status | Running, completed, awaiting approval or input; unread completion markers stored locally per host and conversation |
 | Adjust preferences | Models, reasoning efforts, and review modes follow the host's supported options and actual saved values |
@@ -151,17 +163,21 @@ This project depends on Codex App's experimental app-server capabilities and may
 
 ### Update the program
 
-1. Select **退出程序** (Exit) in Preferences or the tray context menu. **Closing the window only hides it to the tray; it does not exit the process for EXE replacement.**
-2. Replace `codex-remote.exe`, keeping `codex-remote.json` and `.runtime/` beside it.
-3. Open the new EXE and wait for the service. The APP authenticates with its saved password if still valid, or you can rescan.
+1. Select **退出程序** (Exit) in Windows Preferences or the tray menu, or **退出 Codex Remote** (Quit Codex Remote) in the Mac menu bar. **Closing the window leaves the host running.**
+2. On Windows, replace `codex-remote.exe` and keep `codex-remote.json` and `.runtime/` beside it. On macOS, unzip the new archive and replace `Codex Remote.app` in Applications. Keep the configuration and runtime data in your user directory.
+3. Open the updated host and wait for the service. The APP authenticates with its saved password if still valid, or you can rescan.
 
-Matching adapter compatibility fingerprints reuse the shared connection. Healthy older adapters also keep working; the top card offers **更新连接** (Update connection) as an optional action. Select it and confirm when idle, since updating restarts Codex App. UI, host API, or version-only changes do not require an adapter update.
+Matching adapter compatibility fingerprints reuse the shared connection. You can also keep using a healthy older adapter. Windows offers **更新连接** (Update connection) on the status card. On macOS, choose **继续使用原连接** (Keep current connection) to defer the update. Confirm updates only when idle, since they restart the desktop app. Changes limited to the UI, host API, or version number do not require an adapter update.
 
 Migrating from early versions that still lock the main EXE requires exiting both the old host and Codex once. See [Updating the EXE while keeping Codex running](docs/EXE更新不退出Codex.md) for cache, fingerprint, and migration details.
 
 ### Connection states
 
-Connection preparation, errors, and recovery appear at the top of the Connection page, without a restart dialog at startup.
+**macOS** looks for `Codex.app` or a Codex-enabled `ChatGPT.app` in `/Applications` and `~/Applications`. The app must have the bundle identifier `com.openai.codex` and include the bundled backend. Use the [terminal commands](#command-line-options) below to check installation paths. For a custom location, set `CODEX_REMOTE_DESKTOP_EXE` to the absolute path of the desktop app.
+
+If the desktop app needs a restart, macOS displays a confirmation dialog. The default action keeps the current app running. Confirming requests a normal quit. If the app is unresponsive, wait until tasks finish, quit the desktop app manually, and click **启动服务** (Start service).
+
+**Windows** shows connection preparation, errors, and recovery at the top of the Connection page, without a restart dialog at startup.
 
 | Status or notice | What to do |
 | --- | --- |
@@ -178,15 +194,15 @@ If process paths or permissions cannot be verified, the program asks for manual 
 
 **Double-clicking shows no new window, but the phone still connects.**
 
-The host may still be in the tray. Click its tray icon, open the EXE in the same installation directory again, or use **显示窗口** (Show window) in the tray menu. Use **退出程序** (Exit) before replacing the EXE.
+The host may still be running in the background. Click the Windows tray icon or open the same EXE again. On a Mac, click the blue double-ring icon in the menu bar and select **显示连接窗口** (Show connection window). Quit the host before replacing it.
 
 **A QR code appears, but the phone cannot connect.**
 
-QR codes use the selected address without a reachability check, including `127.0.0.1`, `localhost`, and IPv6 loopback addresses. On the phone, loopback points to the phone itself. For a direct connection, choose a reachable LAN or VPN address and check the firewall. For forwarding, use the actual public address; see [Phone and remote access](#phone-and-remote-access).
+QR codes use the selected address without a reachability check, including `127.0.0.1`, `localhost`, and IPv6 loopback addresses. On the phone, loopback points to the phone itself. For a direct connection, choose a reachable LAN or VPN address and check the firewall. On macOS, also check whether Codex Remote has permission to access the local network. For forwarding, use the actual public address. See [Phone and remote access](#phone-and-remote-access).
 
 **Settings or the password did not change after saving.**
 
-Check whether a launch argument or environment variable overrides the field, and select **保存并重启服务** (Save and restart service). For manual edits, use `codex-remote.json` beside the EXE. `.runtime/access.txt` records the current password; editing it does not change configuration.
+Check whether a launch argument or environment variable overrides the field, and select **保存并重启服务** (Save and restart service). For manual edits, use `codex-remote.json` in the [configuration directory](#getting-started). `.runtime/access.txt` records the current password; editing it does not change configuration.
 
 **Do I need to scan again after restarting the service?**
 
@@ -194,19 +210,19 @@ Rescan or update the saved password when a random password changes. With an unch
 
 **Why does the address not open a web page?**
 
-APP APIs are enabled by default. Enable **网页访问** (Web access) in Preferences → Edit connection settings, then save and restart the service. Enable **启动时打开网页** as well to open the local page automatically. The equivalent options are `--web` and `--open`.
+APP APIs are enabled by default. Enable **网页访问** (Web access) in [connection settings](#edit-connection-settings), then save and restart the service. Enable **启动时打开网页** as well to open the local page automatically. The equivalent options are `--web` and `--open`.
 
-**Why does Codex launched from the Start menu not share its connection?**
+**Why does Codex launched directly not share its connection?**
 
-Codex Remote prepares the shared connection. Start or repair it through this program. If an existing independent desktop must restart, the top card explains the impact and waits for confirmation.
+Codex Remote prepares the shared connection. Start or repair it through this program. If an existing independent desktop must restart, Codex Remote explains the impact and waits for confirmation.
 
 ## Phone and remote access
 
-For tunnels, port forwarding, or an HTTPS reverse proxy, click **自定义地址 (Custom address)** next to the copy button. Enter the complete external address, such as `http://203.0.113.8:18080` or `https://remote.example.com:8443`, then click **保存并使用 (Save and use)**. The QR code and copied link update immediately with the current access token; no service restart is needed. Local addresses remain available in the dropdown.
+For tunnels, port forwarding, or an HTTPS reverse proxy, click **自定义地址 (Custom address)** next to the copy button. Enter the complete external address, such as `http://203.0.113.8:18080` or `https://remote.example.com:8443`, then click **保存并使用 (Save and use)** on Windows or **保存 (Save)** on macOS. The QR code and copied link update immediately with the current access token; no service restart is needed. Local addresses remain available in the dropdown.
 
-The EXE remembers the root address in `.runtime/connection-address.json` beside the executable and selects it on the next launch. This file does not store tokens. Existing query strings and fragments are removed, and each service restart rebuilds the link with the new token. The app and web client require the service root `/`; configure reverse proxies at the domain root rather than a subpath such as `/codex/`.
+The host saves the root address in `.runtime/connection-address.json` under the [configuration directory](#getting-started) and selects it on the next launch. This file does not store tokens. Existing query strings and fragments are removed, and each service restart rebuilds the link with the new token. The app and web client require the service root `/`; configure reverse proxies at the domain root rather than a subpath such as `/codex/`.
 
-The default listener is `0.0.0.0:3210`. The address selector under Connect your phone offers local, LAN, VPN, and virtual-adapter candidates; selecting one updates the QR code and copied link. These candidates do not guarantee reachability, which depends on routing, Windows Firewall, and the VPN.
+The default listener is `0.0.0.0:3210`. The address selector under Connect your phone offers local, LAN, VPN, and virtual-adapter candidates; selecting one updates the QR code and copied link. These candidates do not guarantee reachability, which depends on routing, the host firewall, and the VPN.
 
 For local-only access, listen on `127.0.0.1`; a direct phone connection needs a reachable interface address. Public addresses must follow your forwarding configuration. The program does not configure firewalls, VPNs, or tunnels. TCP tools such as FRP can forward to `127.0.0.1:3210`; allow the corresponding ports.
 
@@ -263,7 +279,7 @@ Use the [desktop settings form](#edit-connection-settings) for everyday changes.
 
 ### Startup configuration file
 
-Copy [codex-remote.json.example](codex-remote.json.example) to `codex-remote.json` beside `codex-remote.exe`, replace the example password, and double-click the EXE:
+Copy [codex-remote.json.example](codex-remote.json.example) to `codex-remote.json` in the [configuration directory](#getting-started). Replace the example password before starting the host.
 
 ```json
 {
@@ -289,7 +305,7 @@ The [example configuration](codex-remote.json.example) includes a `field_desc` s
 | `password` | `--password`, fixed access password | Randomly generated at each startup |
 | `web` | `true` enables `--web`; `false` disables the web interface | `false` |
 | `open` | `true` corresponds to `--open`; `false` to `--no-open` | `false` |
-| `pause` | Wait for Enter on exit in terminal mode; `false` corresponds to `--no-pause` | `true` |
+| `pause` | Wait for Enter on exit in terminal mode. Use `--no-pause` to disable this | Windows `true`, macOS `false` |
 | `check` | `true` corresponds to `--check`, checking the installation and then exiting | `false` |
 | `help` | `true` corresponds to `--help` / `-h`, showing help and then exiting | `false` |
 
@@ -301,7 +317,14 @@ Precedence: **command line > environment variables > `codex-remote.json` > defau
 
 ### Command-line options
 
-Open a terminal in the program directory, for example Windows Command Prompt:
+In Terminal on a Mac, use `--check` to inspect the detected installation without launching the desktop app. This checks only the installation paths. To run the host in the terminal, quit the graphical host and use the second command.
+
+```bash
+"/Applications/Codex Remote.app/Contents/MacOS/codex-remote" --check
+"/Applications/Codex Remote.app/Contents/MacOS/codex-remote" --console --host 0.0.0.0 --port 3210
+```
+
+On Windows, run the following in Command Prompt from the program directory.
 
 ```cmd
 codex-remote.exe --host 0.0.0.0 --port 3210 --no-open
@@ -310,7 +333,7 @@ codex-remote.exe --host 0.0.0.0 --port 3210 --no-open
 | Option | Purpose / default behavior |
 | --- | --- |
 | `--console` | Use terminal mode instead of the default desktop window |
-| `--tray` | Start the desktop window in the system tray; used for login startup |
+| `--tray` | Start in the Windows system tray or Mac menu bar |
 | `--host <address>` | Listen address; overrides `HOST`; defaults to `0.0.0.0` (all IPv4 interfaces) |
 | `--port <port>` | Listen port; overrides `PORT`; defaults to `3210`, range 1–65535 |
 | `--password <password>` | Fixed access password |
@@ -329,12 +352,12 @@ codex-remote.exe --host 0.0.0.0 --port 3210 --no-open
 | `HOST` | Overrides the listen address in the configuration file; defaults to `0.0.0.0` (all IPv4 interfaces) |
 | `PORT` | Overrides the port in the configuration file; defaults to `3210`, range 1–65535 |
 | `CODEX_REMOTE_PASSWORD` | Fixed access password; otherwise uses the configuration file or generates one |
-| `CODEX_REMOTE_DESKTOP_EXE` | Absolute path to the Codex App desktop executable; otherwise discovered from the current Windows user's installation information |
+| `CODEX_REMOTE_DESKTOP_EXE` | Absolute path to the desktop EXE on Windows, or to the `.app` bundle or its main executable under `Contents/MacOS/` on macOS. Defaults to automatic discovery |
 | `TLS_CERT` | Path to a PEM certificate for HTTPS; must be set together with `TLS_KEY`; HTTP is the default |
 | `TLS_KEY` | Path to the HTTPS PEM private key |
-| `CODEX_REMOTE_RUNTIME_DIR` | Runtime data directory; defaults to `.runtime` beside the program, or in the project root when using `cargo run` |
+| `CODEX_REMOTE_RUNTIME_DIR` | Runtime data directory. Defaults to `.runtime` under the [configuration directory](#getting-started), or in the project root with `cargo run` |
 
-See [.env.example](.env.example) for all variable examples. **The program does not load `.env` files automatically.** Set variables in the launch terminal or Windows environment settings.
+See [.env.example](.env.example) for all variable examples. **The program does not load `.env` files automatically.** Set variables in the launch terminal or Windows environment settings. On a Mac, launch the app from the same shell to inherit its environment. For launches from Finder, use connection settings or the configuration file.
 
 `codex-remote.json` and `.runtime/` contain passwords, connection tokens, and runtime records. They are covered by `.gitignore`; do not share or commit them. `.runtime/access.txt` records the current password only; editing it does not change the login password.
 
@@ -359,13 +382,28 @@ Use `https://` after enabling it. The program does not issue certificates automa
 - Both the web client and Android APP support attaching images and files, sending attachment-only messages, previews, and downloads, with image thumbnails and file cards in a horizontal strip. Each message supports up to 8 attachments, with no hard per-file upload or download size limit. Files over 20 MiB trigger a notice, and downloading them requires additional confirmation. Automatic image previews have a 20 MiB budget; UTF-8 text previews are limited to 1 MiB. Download other formats and open them with an appropriate application. In the web client, files that have not yet been uploaded must be selected again after a page refresh. Host uploads are cached in `.runtime/uploads`; keep that directory with the runtime data because conversation history depends on it.
 - File previews read the host's current files. Deleted temporary files, expired links, and attachments containing only a cloud file ID cannot be recovered.
 - The project targets personal use, with no multi-user isolation or automation management. Available models and reasoning efforts come from the host. Anyone with login access can use the task and file capabilities exposed by the shared connection.
-- Windows native windows and Flutter layouts have automated verification. Physical-device keyboards, long-running sessions, and compatibility after desktop updates still need ongoing verification.
+- Windows native windows and Flutter layouts have automated verification. On macOS, tests on Apple silicon cover an [isolated desktop connection](verification/macos-desktop-readonly.json) and the [shared backend, login, and attachment reads](verification/macos-shared-readonly.json). Intel hardware remains untested. Both architectures require a compatible Codex App.
+- Physical-device keyboards, long-running sessions, and compatibility after desktop updates still need ongoing verification.
 
 ## Building from source
 
-GitHub Actions can package both the EXE and a formally signed APK. Push to `main` or trigger a workflow manually to download artifacts from Actions; pushing a version tag beginning with `v` publishes a Release automatically. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
+GitHub Actions packages the Windows EXE, universal macOS ZIP, and signed Android APK. Push to `main` or trigger a workflow manually to download artifacts from Actions. Pushing a version tag beginning with `v` publishes a Release automatically. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
 
-The root `VERSION` file manages versions across all components. With Python 3.11+, run `python scripts/version.py <new-version>` (replace the placeholder with the intended version) to update the EXE, Android APP, web client, and lockfiles while maintaining Android's internal build number. Run `python scripts/version.py --check` before a release.
+The root `VERSION` file manages versions across all components. With Python 3.11+, run `python scripts/version.py <new-version>` (replace the placeholder with the intended version) to update the host, Android APP, web client, and lockfiles while maintaining Android's internal build number. Run `python scripts/version.py --check` before a release.
+
+### macOS
+
+Install Xcode Command Line Tools and Rust 1.89+ with rustup. The repository includes built web assets in `public/`. If you changed `web/`, first run the three npm commands in the Windows section to update those assets. Then run these commands from the project root.
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo test --all-targets --locked
+bash scripts/package-macos.sh
+```
+
+The outputs are `dist/Codex Remote.app` and `dist/codex-remote-macos-universal.zip`. For local development, run `cargo run --locked -- --check` to inspect the desktop installation and `cargo run --locked` to open the host window. Development builds read configuration from the project root. The packaged app and standalone Mac executable share `~/Library/Application Support/Codex Remote/`.
+
+### Windows
 
 Prepare these tools on Windows:
 
@@ -385,11 +423,11 @@ copy /Y target\release\codex-remote.exe codex-remote.exe
 
 Then double-click `codex-remote.exe` in the project root. Build tools are not needed on the phone or other devices accessing the service.
 
-After changing the web client, build its assets before rebuilding Rust to embed the new pages in the EXE.
+### Project layout
 
 | Directory | Contents |
 | --- | --- |
-| `src/` | Rust desktop UI, startup, shared adapter, HTTP APIs, and authentication |
+| `src/` | Rust host, shared adapter, HTTP APIs, authentication, and Win32 and AppKit interfaces |
 | `APP/` | Flutter Android client, build instructions, and protocol tests |
 | `web/` | React + TypeScript web source, components, and tests |
 | `public/` | Built web assets embedded by Rust; do not edit directly |
@@ -401,9 +439,9 @@ See the [web workbench](web/README.md) for frontend development and test fixture
 
 ## Feedback and contributing
 
-When reporting an issue, include your Windows version, Codex App version, build version or commit, reproduction steps, and expected behavior. Remove access passwords, URL tokens, connection tokens, conversation content, and private file paths from logs and screenshots.
+When reporting an issue, include your Windows or macOS version, Codex App version, build version or commit, reproduction steps, and expected behavior. Remove access passwords, URL tokens, connection tokens, conversation content, and private file paths from logs and screenshots.
 
-For code changes, describe behavior changes and run relevant checks. Web changes need type checking, production builds, and phone layout verification. Windows GUI changes need launch, tray, and window-restore checks. Acceptance records document tested and unverified boundaries.
+For code changes, describe behavior changes and run relevant checks. Web changes need type checking, production builds, and phone layout verification. Desktop GUI changes need launch, tray or menu bar, and window-restore checks. Acceptance records document tested and unverified boundaries.
 
 ## Related documentation
 
@@ -414,7 +452,7 @@ The linked guides are currently in Chinese.
 - [System flow](docs/整体流程图.md): GUI startup, processes, shared connections, and data ownership.
 - [Windows GUI verification](verification/windows-gui/README.md): launch, single-instance restore, and tray tools.
 - [Acceptance record](docs/首版验收记录.md): automated checks, integration checks, and uncovered cases.
-- [GitHub build automation](docs/GitHub自动打包.md): EXE, signed APK, and release configuration.
+- [GitHub build automation](docs/GitHub自动打包.md): Windows EXE, universal macOS package, signed APK, and release configuration.
 - [Open-source integration references](docs/开源接入参考.md): design sources and pinned commits.
 - [Web workbench](web/README.md): frontend development and page verification.
 

@@ -1174,6 +1174,8 @@ impl Backend {
                         let (stream, _) = accepted.unwrap();
                         let state = shared.clone(); let events = notifications.clone();
                         connections.spawn(async move {
+                            // 回调签名由 tungstenite 指定，错误响应类型不能在此装箱。
+                            #[allow(clippy::result_large_err)]
                             let handshake = accept_hdr_async(stream, |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
                                 // 验证网关确实通过认证头连接，不接受漏传令牌的测试替身。
                                 assert_eq!(request.headers().get("authorization").unwrap(), format!("Bearer {TOKEN}").as_str());

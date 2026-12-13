@@ -2,6 +2,10 @@
 [resolver]
 incompatible-rust-versions = "fallback"
 
+# AppKit 控制台通过 SMAppService 管理当前用户的登录项。
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+
 # 发布程序静态链接 C 运行库，使用者不需要另装开发工具链。
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

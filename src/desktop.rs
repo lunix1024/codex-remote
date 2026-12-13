@@ -1,4 +1,4 @@
-//! 只连接 Codex 桌面 App 自带的后端。安装发现使用 Windows 包管理 API，
+//! 只连接 Codex 桌面 App 自带的后端。安装发现使用 Windows 包管理 API 或 macOS 应用包，
 //! 本项目不搜索 PATH、不查 npm，也不启动用户单独安装的 CLI。
 
 use crate::error::{AppError, Result};
@@ -59,6 +59,7 @@ struct DesktopPointer {
     desktop_exe: PathBuf,
 }
 
+#[cfg(windows)]
 pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     fn normalized(path: &Path) -> String {
         path.to_string_lossy()
@@ -70,22 +71,101 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     normalized(left) == normalized(right)
 }
 
-/// PE 校验只读取文件头，不执行候选程序。失效的桌面安装不会降级到另一份 CLI。
-async fn native_file(path: &Path) -> Result<PathBuf> {
+#[cfg(not(windows))]
+fn same_path(left: &Path, right: &Path) -> bool {
+    // macOS 允许使用区分大小写的卷，反斜杠也是合法文件名的一部分。
+    left == right
+}
+
+/// PE / Mach-O 校验只读取文件头，不执行候选程序。失效的安装不会降级到另一份 CLI。
+pub(crate) async fn native_file(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(AppError::internal("桌面程序必须使用绝对路径。"));
     }
     let canonical = tokio::fs::canonicalize(path)
         .await
         .map_err(|_| AppError::internal("桌面安装中的程序文件不存在。"))?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // macOS 候选路径从规范化后的应用包根目录构造，拒绝包内链接跳转到其他程序。
+        if canonical != path {
+            return Err(AppError::internal(
+                "桌面程序路径不能通过符号链接指向其他程序。",
+            ));
+        }
+        let metadata = tokio::fs::metadata(&canonical).await?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return Err(AppError::internal("桌面安装中的程序不可执行。"));
+        }
+    }
     let mut file = tokio::fs::File::open(&canonical).await?;
-    let mut header = [0u8; 2];
-    if file.read_exact(&mut header).await.is_err() || header != *b"MZ" {
+    let mut header = [0u8; 4];
+    if file.read_exact(&mut header).await.is_err() || !platform::is_native_header(&header) {
         return Err(AppError::internal(
-            "桌面安装中的程序不是有效的 Windows 可执行文件。",
+            "桌面安装中的程序不是有效的本机可执行文件。",
         ));
     }
     Ok(canonical)
+}
+
+// 新版 macOS 的 codex-cli/bin/codex 是转发脚本。与桌面自身一致，直接使用其中的
+// Mach-O 程序，兼容早期将 codex 放在 Resources 根目录的版本。
+#[cfg(target_os = "macos")]
+const MAC_BACKENDS: &[&str] = &[
+    "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "Contents/Resources/codex",
+];
+
+#[cfg(target_os = "macos")]
+fn desktop_bundle(executable: &Path) -> Option<&Path> {
+    let directory = executable.parent()?;
+    if !directory.ends_with("Contents/MacOS") {
+        return None;
+    }
+    directory
+        .parent()?
+        .parent()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
+}
+
+/// 安装发现与复用指针必须使用同一套后端布局。
+fn bundled_binaries(executable: &Path) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = desktop_bundle(executable) {
+        return MAC_BACKENDS.iter().map(|path| bundle.join(path)).collect();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(directory) = executable.parent() {
+        return vec![directory.join("resources").join("codex.exe")];
+    }
+    Vec::new()
+}
+
+/// 供内部 serve 和独立桥接共用，禁止把普通命令行安装当作内置后端。
+pub(crate) fn is_bundled_binary(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        path.ancestors().any(|bundle| {
+            bundle.extension().is_some_and(|ext| ext == "app")
+                && MAC_BACKENDS.iter().any(|name| {
+                    path.strip_prefix(bundle)
+                        .is_ok_and(|p| p == Path::new(name))
+                })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("codex.exe"))
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
+    }
 }
 
 fn validate_record(record: &ConnectionRecord) -> Result<()> {
@@ -118,16 +198,7 @@ fn validate_record(record: &ConnectionRecord) -> Result<()> {
         return Err(AppError::internal("桌面共享连接内容无效。"));
     }
     // 内部 serve 入口也不能附加任意全局 CLI；后端必须来自桌面安装目录的 resources。
-    if !record
-        .binary
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("codex.exe"))
-        || !record
-            .binary
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
-    {
+    if !is_bundled_binary(&record.binary) {
         return Err(AppError::internal(
             "共享后端必须来自 Codex App 的 resources 目录。",
         ));
@@ -278,13 +349,10 @@ async fn reusable(runtime: &Path) -> Result<Option<AttachedConnection>> {
         return Err(AppError::internal("桌面复用目录链接越界，未另开后端。"));
     }
     let record = read_record(&canonical).await?;
-    let expected = pointer
-        .desktop_exe
-        .parent()
-        .ok_or_else(|| AppError::internal("桌面复用记录无效。"))?
-        .join("resources")
-        .join("codex.exe");
-    if !same_path(&record.binary, &expected) {
+    if !bundled_binaries(&pointer.desktop_exe)
+        .iter()
+        .any(|expected| same_path(&record.binary, expected))
+    {
         return Err(AppError::internal("桌面复用记录的后端与安装不一致。"));
     }
     if !platform::process_exists(record.pid) || !platform::process_exists(record.engine_pid) {
@@ -370,12 +438,13 @@ fn package_paths() -> Result<Vec<PathBuf>> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn package_paths() -> Result<Vec<PathBuf>> {
-    Err(AppError::internal("桌面共享入口仅支持 Windows。"))
+    Err(AppError::internal("桌面共享入口仅支持 Windows 和 macOS。"))
 }
 
 /// 清单中的 Application Id=App 才是实际 GUI。安装目录可能保留会立即退出的别名。
+#[cfg(not(target_os = "macos"))]
 fn manifest_executable(text: &str) -> Option<PathBuf> {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_str(text);
@@ -410,34 +479,94 @@ fn manifest_executable(text: &str) -> Option<PathBuf> {
     }
 }
 
-pub async fn check() -> Result<DesktopInstallation> {
-    let explicit = std::env::var_os("CODEX_REMOTE_DESKTOP_EXE").map(PathBuf::from);
-    let candidates = if let Some(path) = explicit {
-        vec![path]
-    } else {
-        let mut candidates = vec![];
-        for directory in package_paths()? {
-            if let Ok(manifest) =
-                tokio::fs::read_to_string(directory.join("AppxManifest.xml")).await
-            {
-                if let Some(executable) = manifest_executable(&manifest) {
-                    candidates.push(directory.join(executable));
-                }
+#[cfg(not(target_os = "macos"))]
+async fn default_candidates() -> Result<Vec<PathBuf>> {
+    let mut candidates = vec![];
+    for directory in package_paths()? {
+        if let Ok(manifest) = tokio::fs::read_to_string(directory.join("AppxManifest.xml")).await {
+            if let Some(executable) = manifest_executable(&manifest) {
+                candidates.push(directory.join(executable));
             }
         }
-        candidates
+    }
+    Ok(candidates)
+}
+
+#[cfg(target_os = "macos")]
+async fn default_candidates() -> Result<Vec<PathBuf>> {
+    let mut directories = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::home_dir() {
+        directories.push(home.join("Applications"));
+    }
+    let mut candidates = vec![];
+    for directory in directories {
+        candidates.push(directory.join("Codex.app"));
+        candidates.push(directory.join("ChatGPT.app"));
+    }
+    Ok(candidates)
+}
+
+/// 支持指定 .app 目录或其真实主程序。两种输入均按包标识、清单与路径核对，
+/// 不能用同一目录下的任意辅助程序替换主程序。
+#[cfg(target_os = "macos")]
+fn macos_executable(candidate: &Path) -> Option<PathBuf> {
+    use std::ffi::{c_char, c_int, CStr, CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn codex_desktop_executable(
+            bundle: *const c_char,
+            output: *mut c_char,
+            capacity: usize,
+        ) -> c_int;
+    }
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let candidate = candidate.canonicalize().ok()?;
+    let bundle = if candidate.extension().is_some_and(|ext| ext == "app") {
+        &candidate
+    } else {
+        desktop_bundle(&candidate)?
     };
+    let input = CString::new(bundle.as_os_str().as_bytes()).ok()?;
+    let mut output = [0u8; libc::PATH_MAX as usize];
+    // 两个缓冲区在同步调用期间有效，返回值为 1 时才读取以 NUL 结尾的文件系统路径。
+    if unsafe { codex_desktop_executable(input.as_ptr(), output.as_mut_ptr().cast(), output.len()) }
+        != 1
+    {
+        return None;
+    }
+    let name = OsStr::from_bytes(CStr::from_bytes_until_nul(&output).ok()?.to_bytes());
+    if Path::new(name).file_name()? != name {
+        return None;
+    }
+    let executable = bundle.join("Contents/MacOS").join(name);
+    (candidate == bundle || candidate == executable).then_some(executable)
+}
+
+pub async fn check() -> Result<DesktopInstallation> {
+    let candidates = match std::env::var_os("CODEX_REMOTE_DESKTOP_EXE") {
+        Some(path) => vec![PathBuf::from(path)],
+        None => default_candidates().await?,
+    };
+    check_candidates(candidates).await
+}
+
+async fn check_candidates(candidates: Vec<PathBuf>) -> Result<DesktopInstallation> {
     for candidate in candidates {
+        #[cfg(target_os = "macos")]
+        let Some(candidate) = macos_executable(&candidate) else {
+            continue;
+        };
         let Ok(executable) = native_file(&candidate).await else {
             continue;
         };
-        let Some(directory) = executable.parent() else {
-            continue;
-        };
-        let Ok(binary) = native_file(&directory.join("resources").join("codex.exe")).await else {
-            continue;
-        };
-        return Ok(DesktopInstallation { executable, binary });
+        for path in bundled_binaries(&executable) {
+            let Ok(binary) = native_file(&path).await else {
+                continue;
+            };
+            return Ok(DesktopInstallation { executable, binary });
+        }
     }
     Err(AppError::internal(
         "未找到完整的 Codex App，请先安装并登录桌面 App。",
@@ -498,6 +627,8 @@ pub async fn desktop_command(
     }
     command
         .env("CODEX_CLI_PATH", adapter)
+        // 主机口令只供 HTTP 入口使用，不能继承给桌面或模型工具。
+        .env_remove("CODEX_REMOTE_PASSWORD")
         // CLI 路径只替换桌面的本地后端入口；不能强制所有 host 使用 CLI。
         // 新版 durable 默认连接云端，FORCE_CLI=1 会把它也改成同目录的适配器，
         // 与 local 争抢启动锁并使 Codex 自身初始化失败。显式移除还可覆盖旧桌面继承的值。
@@ -510,6 +641,9 @@ pub async fn desktop_command(
         windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
             | windows_sys::Win32::System::Threading::DETACHED_PROCESS,
     );
+    #[cfg(target_os = "macos")]
+    // 独立进程组避免终端的 Ctrl+C 同时传到 Codex 桌面和运行中的任务。
+    command.process_group(0).env_remove("ELECTRON_RUN_AS_NODE");
     Ok(command)
 }
 
@@ -657,23 +791,53 @@ async fn start_desktop(
 mod tests {
     use super::*;
 
+    fn fixture_installation(root: &Path) -> DesktopInstallation {
+        #[cfg(target_os = "macos")]
+        let executable = root.join("Codex.app/Contents/MacOS/Codex");
+        #[cfg(not(target_os = "macos"))]
+        let executable = root.join("fake-app").join("Codex.exe");
+        DesktopInstallation {
+            binary: bundled_binaries(&executable).remove(0),
+            executable,
+        }
+    }
+
+    async fn native_fixture(path: &Path) {
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::write(path, b"\xcf\xfa\xed\xfe fixture")
+                .await
+                .unwrap();
+            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .await
+                .unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        tokio::fs::write(path, b"MZ fixture").await.unwrap();
+    }
+
     #[tokio::test]
     async fn desktop_startup_preserves_native_durable_routing() {
         // 新版桌面同时管理 local 与 durable。FORCE_CLI 会让云端 durable 也启动
         // 本地适配器，两份 app-server 争用同一 adapter.lock，进而使桌面初始化失败。
         // 回归从真实桌面命令构造处检查：移除继承的强制路由，但保留 local 的入口。
-        let installation = DesktopInstallation {
-            executable: PathBuf::from(r"C:\App\Codex.exe"),
-            binary: PathBuf::from(r"C:\App\resources\codex.exe"),
-        };
         let root = tempfile::tempdir().unwrap();
-        let exe = root.path().join("codex-remote.exe");
-        tokio::fs::write(&exe, b"MZ fake host only").await.unwrap();
+        let installation = fixture_installation(root.path());
+        let exe = root.path().join("codex-remote");
+        native_fixture(&exe).await;
         let runtime = root.path().join("desktop-session-0123456789abcdefabcd");
         let command = desktop_command(&installation, &exe, &runtime)
             .await
             .unwrap();
         let environment: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("CODEX_REMOTE_PASSWORD")),
+            Some(&None)
+        );
         assert_eq!(
             environment.get(std::ffi::OsStr::new("CODEX_APP_SERVER_FORCE_CLI")),
             Some(&None),
@@ -837,10 +1001,8 @@ mod tests {
         let runtime = tokio::fs::canonicalize(root.path()).await.unwrap();
         let directory = runtime.join("desktop-session-0123456789abcdefabcd");
         tokio::fs::create_dir(&directory).await.unwrap();
-        let resources = runtime.join("fake-app").join("resources");
-        tokio::fs::create_dir_all(&resources).await.unwrap();
-        let binary = resources.join("codex.exe");
-        tokio::fs::write(&binary, b"MZ fixture only").await.unwrap();
+        let installation = fixture_installation(&runtime);
+        native_fixture(&installation.binary).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let backend = tokio::spawn(async move {
@@ -849,12 +1011,12 @@ mod tests {
         let record = directory.join("connection.json");
         storage::write_json(&record, &json!({
             "url":format!("ws://127.0.0.1:{port}"), "token":"a".repeat(43),
-            "binary":binary, "pid":std::process::id(), "enginePid":std::process::id(), "kind":"desktop-shared",
+            "binary":installation.binary, "pid":std::process::id(), "enginePid":std::process::id(), "kind":"desktop-shared",
         })).await.unwrap();
         storage::write_json(
             &runtime.join("desktop-current.json"),
             &json!({
-                "connectionFile":record, "desktopExe":runtime.join("fake-app").join("Codex.exe"),
+                "connectionFile":record, "desktopExe":installation.executable,
             }),
         )
         .await
@@ -865,6 +1027,7 @@ mod tests {
         assert!(record.exists(), "失败校验不能删除旧连接或历史文件");
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn manifest_uses_registered_app_and_decodes_xml() {
         let xml = r#"<Package><Applications><Application Id="Other" Executable="bad.exe"/><Application Id="App" Executable="app\ChatGPT.exe"/></Applications></Package>"#;
@@ -874,12 +1037,90 @@ mod tests {
         );
         assert!(manifest_executable("<broken").is_none());
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_checks_bundle_and_executable_for_both_desktop_layouts() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        for (name, backend) in [
+            ("Codex", "Contents/Resources/codex"),
+            (
+                "ChatGPT",
+                "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            ),
+        ] {
+            let bundle = root_path.join(format!("测试 {name}.app"));
+            let gui = bundle.join("Contents/MacOS").join(name);
+            let binary = bundle.join(backend);
+            native_fixture(&gui).await;
+            native_fixture(&binary).await;
+            tokio::fs::write(
+                bundle.join("Contents/Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+                <key>CFBundleIdentifier</key><string>com.openai.codex</string>
+                <key>CFBundlePackageType</key><string>APPL</string>
+                <key>CFBundleExecutable</key><string>{name}</string></dict></plist>"#
+                ),
+            )
+            .await
+            .unwrap();
+            for input in [&bundle, &gui] {
+                let installation = check_candidates(vec![input.clone()]).await.unwrap();
+                assert_eq!(installation.executable, gui);
+                assert_eq!(installation.binary, binary);
+                assert!(is_bundled_binary(&binary));
+            }
+            let helper = gui.with_file_name("helper");
+            native_fixture(&helper).await;
+            assert!(check_candidates(vec![helper]).await.is_err());
+            // 即使文件名和魔数符合，也不能越过应用包使用外部 CLI。
+            tokio::fs::remove_file(&binary).await.unwrap();
+            std::os::unix::fs::symlink(&gui, &binary).unwrap();
+            assert!(check_candidates(vec![bundle]).await.is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_rejects_unrelated_bundles_scripts_and_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let installation = fixture_installation(&root.path().canonicalize().unwrap());
+        let bundle = desktop_bundle(&installation.executable).unwrap();
+        native_fixture(&installation.executable).await;
+        native_fixture(&installation.binary).await;
+        tokio::fs::write(
+            bundle.join("Contents/Info.plist"),
+            r#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>com.example.other</string>
+            <key>CFBundleExecutable</key><string>Codex</string></dict></plist>"#,
+        )
+        .await
+        .unwrap();
+        assert!(check_candidates(vec![bundle.to_owned()]).await.is_err());
+        tokio::fs::set_permissions(&installation.binary, std::fs::Permissions::from_mode(0o600))
+            .await
+            .unwrap();
+        assert!(native_file(&installation.binary).await.is_err());
+        tokio::fs::write(&installation.executable, b"#!/bin/sh\nexit 0\n")
+            .await
+            .unwrap();
+        assert!(native_file(&installation.executable).await.is_err());
+        assert!(!is_bundled_binary(Path::new(
+            "/tmp/Contents/Resources/codex"
+        )));
+        assert!(!same_path(Path::new("/Users/A"), Path::new("/Users/a")));
+    }
+
     #[test]
     fn connection_rejects_remote_urls_tokens_and_external_cli() {
+        let root = std::env::temp_dir();
         let mut record = ConnectionRecord {
             url: "ws://127.0.0.1:1234".into(),
             token: "a".repeat(43),
-            binary: PathBuf::from(r"C:\App\resources\codex.exe"),
+            binary: fixture_installation(&root).binary,
             pid: 1,
             engine_pid: 2,
             kind: "desktop-shared".into(),
@@ -897,12 +1138,15 @@ mod tests {
             assert!(validate_record(&record).is_err());
         }
         record.url = "ws://127.0.0.1:1234".into();
-        record.binary = PathBuf::from(r"C:\npm\codex.exe");
+        record.binary = root
+            .join("npm")
+            .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
         assert!(validate_record(&record).is_err());
     }
     #[test]
     fn pointer_rejects_other_directories_and_wrong_shape() {
-        let root = Path::new(r"C:\project\.runtime");
+        let runtime = std::env::temp_dir().join("project").join(".runtime");
+        let root = runtime.as_path();
         assert!(valid_pointer(
             root,
             &root
@@ -911,7 +1155,10 @@ mod tests {
         ));
         assert!(!valid_pointer(
             root,
-            Path::new(r"C:\other\desktop-session-0123456789abcdefabcd\connection.json")
+            &std::env::temp_dir()
+                .join("other")
+                .join("desktop-session-0123456789abcdefabcd")
+                .join("connection.json")
         ));
         assert!(!valid_pointer(root, &root.join("connection.json")));
     }

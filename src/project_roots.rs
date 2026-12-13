@@ -22,13 +22,13 @@ fn identity(path: &str) -> String {
     }
 }
 
-/// 先做无 IO 的字符串比较；仅在 Windows 的别名拼写不同时确认实际目录。
+/// 先做无 IO 的字符串比较；Windows 短路径和 macOS /var 等别名按实际目录确认。
 /// 必须匹配登记根本身，不能因为祖先目录相同就扩张项目范围。
 pub(crate) fn same_root(left: &str, right: &str) -> bool {
     if identity(left) == identity(right) {
         return true;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
             (Ok(left), Ok(right)) => {
@@ -37,13 +37,13 @@ pub(crate) fn same_root(left: &str, right: &str) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 
 /// 上游用原 cwd 字符串筛选历史，因此除了 Git 完整路径，还要保留项目入口的别名。
 /// 从已确认的物理根推导别名祖先，只对仍指向同一物理目录的候选追加原拼写。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn caller_aliases(mut paths: Vec<String>, root: &str) -> Vec<String> {
     let Ok(canonical_root) = std::fs::canonicalize(root) else {
         return paths;
@@ -112,7 +112,7 @@ fn registered_paths(output: &[u8], root: &str) -> Vec<String> {
     if !registered_as_written && !paths.iter().any(|path| same_root(path, root)) {
         return Vec::new();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let paths = if registered_as_written {
         paths
     } else {

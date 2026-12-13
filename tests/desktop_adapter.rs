@@ -8,13 +8,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 /// 每个适配器保留独立标准输入；测试结束时先关闭输入，再回收自己创建的进程。
-async fn start_adapter(binary: &Path, runtime: &Path, home: &Path, args: &[&str]) -> Child {
-    let installation = desktop::DesktopInstallation {
-        executable: binary.parent().unwrap().parent().unwrap().join("Codex.exe"),
-        binary: binary.to_path_buf(),
-    };
+async fn start_adapter(
+    installation: &desktop::DesktopInstallation,
+    runtime: &Path,
+    home: &Path,
+    args: &[&str],
+) -> Child {
     let exe = Path::new(env!("CARGO_BIN_EXE_codex-remote"));
-    let desktop_command = desktop::desktop_command(&installation, exe, runtime)
+    let desktop_command = desktop::desktop_command(installation, exe, runtime)
         .await
         .unwrap();
     let adapter = desktop_command
@@ -37,6 +38,8 @@ async fn start_adapter(binary: &Path, runtime: &Path, home: &Path, args: &[&str]
     command
         .args(args)
         .env("CODEX_HOME", home)
+        .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
+        .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -98,7 +101,7 @@ async fn stop_adapter(child: &mut Child) {
 /// 在隔离目录预置一段已结束的本地历史，模拟桌面重启后首次从手机打开。
 /// 测试只读取详情、核对订阅和加载快照，不调用 turn/start，也不复制登录态。
 #[tokio::test]
-#[ignore = "需要已安装的 Windows Codex App；仅恢复测试生成的历史"]
+#[ignore = "需要已安装的 Codex App；仅恢复测试生成的历史"]
 async fn mobile_resumes_isolated_desktop_history() {
     let installation = desktop::check().await.unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -120,7 +123,7 @@ async fn mobile_resumes_isolated_desktop_history() {
     tokio::fs::write(path, format!("{meta}\n{user}\n"))
         .await
         .unwrap();
-    let mut local = start_adapter(&installation.binary, &runtime, &home, &["app-server"]).await;
+    let mut local = start_adapter(&installation, &runtime, &home, &["app-server"]).await;
     initialize(&mut local, "adapter_resume_regression")
         .await
         .unwrap();
@@ -147,7 +150,7 @@ async fn mobile_resumes_isolated_desktop_history() {
 }
 
 #[tokio::test]
-#[ignore = "需要已安装的 Windows Codex App；使用隔离目录，不访问个人数据"]
+#[ignore = "需要已安装的 Codex App；使用隔离目录，不访问个人数据"]
 async fn shared_local_backend_survives_support_probes_and_restarts() {
     let installation = desktop::check().await.unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -158,19 +161,19 @@ async fn shared_local_backend_survives_support_probes_and_restarts() {
     // durable 保留原生云端路由后，仅 local 创建共享锁；版本与帮助探测仍需透明转发，
     // 不能因 local 已经持锁而把桌面辅助调用也拒绝。全程使用空目录和只读初始化。
     let args = ["app-server", "--analytics-default-enabled"];
-    let mut local = start_adapter(&installation.binary, &runtime, &home, &args).await;
+    let mut local = start_adapter(&installation, &runtime, &home, &args).await;
     let first = initialize(&mut local, "adapter_local_regression").await;
     let before = tokio::fs::read(runtime.join("connection.json")).await;
     let mut probes = Vec::new();
     for args in [&["--version"][..], &["app-server", "--help"][..]] {
-        let child = start_adapter(&installation.binary, &runtime, &home, args).await;
+        let child = start_adapter(&installation, &runtime, &home, args).await;
         probes.push(tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await);
     }
     let after = tokio::fs::read(runtime.join("connection.json")).await;
     stop_adapter(&mut local).await;
     let cleaned =
         !runtime.join("adapter.lock").exists() && !runtime.join("connection.json").exists();
-    let mut restarted = start_adapter(&installation.binary, &runtime, &home, &args).await;
+    let mut restarted = start_adapter(&installation, &runtime, &home, &args).await;
     let second = initialize(&mut restarted, "adapter_local_restart_regression").await;
     stop_adapter(&mut restarted).await;
     assert!(first.is_ok(), "本地桌面后端启动失败：{first:?}");
@@ -188,15 +191,17 @@ async fn shared_local_backend_survives_support_probes_and_restarts() {
 }
 
 #[tokio::test]
-#[ignore = "需要已安装的 Windows Codex App；只替换测试创建的 EXE，不访问个人数据"]
+#[ignore = "需要已安装的 Codex App；只替换测试创建的 EXE，不访问个人数据"]
 async fn replacing_host_executable_keeps_shared_backend_alive() {
     let installation = desktop::check().await.unwrap();
     let root = tempfile::tempdir().unwrap();
-    let host_exe = root.path().join("codex-remote.exe");
+    let host_exe = root
+        .path()
+        .join(format!("codex-remote{}", std::env::consts::EXE_SUFFIX));
     tokio::fs::copy(env!("CARGO_BIN_EXE_codex-remote"), &host_exe)
         .await
         .unwrap();
-    let runtime = root.path().join(".runtime");
+    let runtime = root.path().canonicalize().unwrap().join(".runtime");
     let session = runtime.join("desktop-session-0123456789abcdefabcd");
     let home = root.path().join("home");
     tokio::fs::create_dir_all(&session).await.unwrap();
@@ -221,6 +226,8 @@ async fn replacing_host_executable_keeps_shared_backend_alive() {
     command
         .args(["app-server"])
         .env("CODEX_HOME", &home)
+        .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
+        .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -229,6 +236,10 @@ async fn replacing_host_executable_keeps_shared_backend_alive() {
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command.spawn().unwrap();
     let initialized = initialize(&mut child, "adapter_replace_host_regression").await;
+    if let Err(message) = initialized {
+        stop_adapter(&mut child).await;
+        panic!("隔离后端启动失败：{message}");
+    }
     // 写入真实连接指针，再从正常 prepare 入口模拟主机服务更新后的重新连接。
     // 更新只针对本次临时创建的 EXE；现有 Codex 与实际安装目录中的文件完全不参与。
     let record_path = session.join("connection.json");
@@ -280,7 +291,6 @@ async fn replacing_host_executable_keeps_shared_backend_alive() {
     })
     .await;
     stop_adapter(&mut child).await;
-    assert!(initialized.is_ok(), "隔离后端启动失败：{initialized:?}");
     assert!(
         replaced.is_ok(),
         "Codex 桥接仍占用主 EXE，无法直接替换：{replaced:?}"

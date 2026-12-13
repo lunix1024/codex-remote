@@ -12,7 +12,7 @@ mod icons;
 #[path = "host_visual.rs"]
 mod visual;
 
-use super::{application_directory, configured_options, launch_with_ui, options, HostUi};
+use super::{application_directory, host_links::preferred_link_index, run_host_worker, HostUi};
 use codex_remote::{
     desktop::RestartPrompt,
     error::{AppError, Result},
@@ -390,36 +390,23 @@ impl Window {
         connection::starting(self);
         self.update_tray("Codex Remote · 正在启动");
         self.worker = Some(std::thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                let exe = std::env::current_exe()?;
-                let config = configured_options(&application_directory(&exe))?;
-                let options = options(&args, config)?;
-                let _ = sender.send(Event::Endpoint(options.host.clone(), options.port));
-                if options.check || options.help {
-                    return Err(AppError::new(
-                        400,
-                        "配置中的 check / help 仅用于诊断，请设为 false 后启动服务。",
-                    ));
-                }
-                let ready_sender = sender.clone();
-                let confirm_sender = sender.clone();
-                let runtime = tokio::runtime::Runtime::new()?;
-                let result = runtime.block_on(launch_with_ui(
-                    options,
-                    None,
-                    Some(HostUi {
-                        shutdown,
-                        ready: Box::new(move |links| {
-                            let _ = ready_sender.send(Event::Ready(links));
-                        }),
-                        confirm: Box::new(move |prompt| {
-                            connection::confirm_prompt(&confirm_sender, prompt, restart_authorized)
-                        }),
+            let ready_sender = sender.clone();
+            let confirm_sender = sender.clone();
+            let result = run_host_worker(
+                &args,
+                HostUi {
+                    shutdown,
+                    ready: Box::new(move |links| {
+                        let _ = ready_sender.send(Event::Ready(links));
                     }),
-                ));
-                runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-                result
-            })();
+                    confirm: Box::new(move |prompt| {
+                        connection::confirm_prompt(&confirm_sender, prompt, restart_authorized)
+                    }),
+                },
+                |host, port| {
+                    let _ = sender.send(Event::Endpoint(host, port));
+                },
+            );
             let _ = sender.send(Event::Finished(result.map_err(|error| error.to_string())));
         }));
     }
@@ -956,30 +943,6 @@ fn copy_wide(buffer: &mut [u16], value: &str) {
     for (slot, value) in buffer.iter_mut().take(127).zip(value.encode_utf16()) {
         *slot = value;
     }
-}
-
-/// 手机通常使用局域网；优先常见私网地址，避免把虚拟网卡或回环放在默认位置。
-fn preferred_link_index(addresses: &[String]) -> usize {
-    addresses
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, address)| {
-            let host = url::Url::parse(address)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_default();
-            if host.starts_with("192.168.") {
-                0
-            } else if host.starts_with("10.") {
-                1
-            } else if host == "127.0.0.1" || host == "[::1]" {
-                4
-            } else {
-                2
-            }
-        })
-        .map(|(index, _)| index)
-        .unwrap_or(0)
 }
 
 /// 复用项目现有品牌图标并预乘透明度；窗口及托盘无需依赖磁盘旁的图片文件。
@@ -2280,17 +2243,5 @@ mod tests {
                 DestroyIcon(icon);
             }
         }
-    }
-
-    #[test]
-    fn phone_link_defaults_to_lan_before_vpn_or_loopback() {
-        let links = [
-            "http://127.0.0.1:3210/#token=fixture",
-            "http://10.10.10.1:3210/#token=fixture",
-            "http://192.168.1.10:3210/#token=fixture",
-        ]
-        .map(str::to_owned);
-        assert_eq!(preferred_link_index(&links), 2);
-        assert_eq!(preferred_link_index(&links[..2]), 1);
     }
 }

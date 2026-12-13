@@ -13,7 +13,7 @@ use tokio::{
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let runtime_root = root.join(".runtime");
+    let runtime_root = root.join("target/verification");
     tokio::fs::create_dir_all(&runtime_root).await?;
     let directory = tempfile::Builder::new()
         .prefix("rust-shared-verify-")
@@ -26,7 +26,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::fs::create_dir(path).await?;
     }
     let installation = desktop::check().await?;
-    let exe = root.join("target/debug/codex-remote.exe");
+    let exe = root.join(format!(
+        "target/debug/codex-remote{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     if !exe.is_file() {
         return Err("请先 cargo build 生成 Rust 主程序".into());
     }
@@ -36,13 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .env("CODEX_REMOTE_DESKTOP_BINARY", &installation.binary)
         .env("CODEX_REMOTE_DESKTOP_RUNTIME", &session)
         .env("CODEX_HOME", &home)
-        .env(
-            "CODEX_APP_TOOLS_PIPE_PATH",
-            format!(
-                "\\\\.\\pipe\\codex-remote-readonly-unused-{}",
-                uuid::Uuid::new_v4()
-            ),
-        )
+        .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
         .env_remove("CODEX_THREAD_ID")
         .env_remove("CODEX_REMOTE_ATTACH_FILE")
         .stdin(Stdio::piped())
@@ -171,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .starts_with(mime));
         assert_eq!(response.bytes().await?.as_ref(), expected);
     }
-    // 只提供预览，旧的下载参数也不能把不支持的内容转成附件响应。
+    // 下载返回原件，预览与下载均需通过同一会话鉴权。
     let download = client
         .get(format!("{base}/api/files"))
         .header("cookie", &cookie)
@@ -181,7 +178,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .send()
         .await?;
-    assert_eq!(download.status(), 400);
+    assert_eq!(download.status(), 200);
+    assert!(download.headers()["content-disposition"]
+        .to_str()?
+        .starts_with("attachment"));
+    assert_eq!(download.bytes().await?.as_ref(), text_content.as_bytes());
     let missing = attachment_dir.join("不存在.png");
     assert_eq!(
         client
@@ -218,9 +219,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!record_path.exists());
     drop(_lock);
     directory.close()?;
-    let evidence = json!({"implementation":"rust","verifiedAtUnixMs":codex_remote::storage::now_ms(),"modelRequests":0,"createdThreads":0,"existingDesktopTouched":false,"realGuiStarted":false,"bundledRuntime":initialize["result"]["userAgent"],"stdioInitialized":true,"httpAuthenticated":true,"sharedBackend":true,"attachmentRead":{"unicodeTextPreview":true,"imagePreview":true,"downloadDisabled":true,"missingFile404":true},"backendReadableAfterGatewayExit":true,"eofCleanup":true,"temporaryFilesRemoved":true});
+    let evidence = json!({"implementation":"rust","verifiedAtUnixMs":codex_remote::storage::now_ms(),"modelRequests":0,"createdThreads":0,"existingDesktopTouched":false,"realGuiStarted":false,"bundledRuntime":initialize["result"]["userAgent"],"stdioInitialized":true,"httpAuthenticated":true,"sharedBackend":true,"attachmentRead":{"unicodeTextPreview":true,"imagePreview":true,"originalDownload":true,"missingFile404":true},"backendReadableAfterGatewayExit":true,"eofCleanup":true,"temporaryFilesRemoved":true});
     codex_remote::storage::write_json(
-        &root.join("verification/rust-shared-readonly.json"),
+        &root.join(if cfg!(target_os = "macos") {
+            "verification/macos-shared-readonly.json"
+        } else {
+            "verification/rust-shared-readonly.json"
+        }),
         &evidence,
     )
     .await?;

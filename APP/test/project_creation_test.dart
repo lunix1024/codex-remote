@@ -38,6 +38,11 @@ class _Host extends RemoteApi {
           'parent': 'D:\\',
           'directories': ['已有', '示例 + 项目'],
         },
+        '/Users/开发' => {
+          'path': folder,
+          'parent': '/Users',
+          'directories': ['新项目', '新项目 '],
+        },
         _ => {'path': folder, 'parent': r'D:\代码', 'directories': []},
       };
     }
@@ -159,6 +164,19 @@ void main() {
     expect(find.textContaining('将直接使用已有项目'), findsOneWidget);
     await tap(tester, '创建会话');
     expect(host.writes.single['projectId'], 'old');
+  });
+
+  testWidgets('Mac 项目选择保留 POSIX 路径和文件夹末尾空格', (tester) async {
+    w.projects.single['path'] = '/Users/开发/已有';
+    await mount(tester);
+    await tap(tester, '新建项目');
+    await tap(tester, '选择电脑上的文件夹');
+    expect(host.visits.single, '/Users/开发');
+    await tap(tester, '新项目 ');
+    expect(host.visits.last, '/Users/开发/新项目 ');
+    await tap(tester, '选择此文件夹');
+    await tap(tester, '创建项目并开始');
+    expect(host.writes.first['path'], '/Users/开发/新项目 ');
   });
 
   testWidgets('返回目录页和取消表单均不提交，旧主机保留无项目', (tester) async {

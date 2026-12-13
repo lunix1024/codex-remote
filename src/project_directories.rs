@@ -28,6 +28,71 @@ fn regular_directory(metadata: &fs::Metadata) -> bool {
     metadata.is_dir() && !metadata.is_symlink()
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{
+        ffi::CStr,
+        fs, io,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        path::{Path, PathBuf},
+    };
+
+    /// 系统临时目录经常以 /var 开头。只展开已核对目标的根级系统别名，
+    /// 再逐级检查 /private 下的真实路径，不提前解析用户目录中的符号链接。
+    pub(super) fn expand_alias(path: &Path) -> PathBuf {
+        for (alias, target) in [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = path.strip_prefix(alias) {
+                if fs::read_link(alias)
+                    .is_ok_and(|link| Path::new("/").join(link) == Path::new(target))
+                {
+                    return Path::new(target).join(rest);
+                }
+            }
+        }
+        path.to_owned()
+    }
+
+    // /Users 所在的 APFS 数据卷也可能带 MNT_DONTBROWSE，不能仅依据该标识过滤。
+    fn project_volume(flags: u32, kind: &[u8]) -> bool {
+        flags & libc::MNT_LOCAL as u32 != 0
+            && flags & libc::MNT_AUTOMOUNTED as u32 == 0
+            && !matches!(kind, b"devfs" | b"autofs")
+    }
+
+    /// 仅打开目录元数据。检查挂载属性时仍禁止跟随任意层级的符号链接。
+    pub(super) fn local_directory(path: &Path) -> io::Result<bool> {
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_EVTONLY | libc::O_NOFOLLOW_ANY)
+            .open(path)?;
+        // statfs 仅包含标量和固定长度数组，先清零未使用的字符。调用期间目录句柄保持有效。
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stat) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let kind = stat.f_fstypename.map(|byte| byte as u8);
+        Ok(CStr::from_bytes_until_nul(&kind)
+            .is_ok_and(|kind| project_volume(stat.f_flags, kind.to_bytes())))
+    }
+
+    #[test]
+    fn excludes_remote_automatic_and_device_mounts() {
+        let local = libc::MNT_LOCAL as u32;
+        assert!(project_volume(local | libc::MNT_DONTBROWSE as u32, b"apfs"));
+        assert!(!project_volume(0, b"smbfs"));
+        assert!(!project_volume(0, b"nfs"));
+        assert!(!project_volume(local, b"devfs"));
+        assert!(!project_volume(
+            local | libc::MNT_AUTOMOUNTED as u32,
+            b"autofs"
+        ));
+    }
+}
+
 fn resolve(path: &str) -> Result<String> {
     let invalid = || {
         AppError::new(
@@ -37,6 +102,8 @@ fn resolve(path: &str) -> Result<String> {
     };
     validate_path(path).map_err(|_| invalid())?;
     let path = Path::new(path);
+    #[cfg(target_os = "macos")]
+    let path = macos::expand_alias(path);
     // 先逐级检查再解析实际路径。只检查最后一层会遗漏祖先目录的联接点。
     let mut current = std::path::PathBuf::new();
     for part in path.components() {
@@ -44,10 +111,14 @@ fn resolve(path: &str) -> Result<String> {
             return Err(invalid());
         }
         current.push(part);
-        if current.is_absolute()
-            && !regular_directory(&fs::symlink_metadata(&current).map_err(directory_error)?)
-        {
-            return Err(invalid());
+        if current.is_absolute() {
+            if !regular_directory(&fs::symlink_metadata(&current).map_err(directory_error)?) {
+                return Err(invalid());
+            }
+            #[cfg(target_os = "macos")]
+            if !macos::local_directory(&current).map_err(directory_error)? {
+                return Err(invalid());
+            }
         }
     }
     canonical_local(fs::canonicalize(path).map_err(directory_error)?).map_err(|_| invalid())
@@ -84,6 +155,10 @@ pub async fn list(path: String) -> Result<Value> {
         for entry in fs::read_dir(&path).map_err(directory_error)? {
             let entry = entry.map_err(directory_error)?;
             if entry.metadata().is_ok_and(|m| regular_directory(&m)) {
+                #[cfg(target_os = "macos")]
+                if !macos::local_directory(&entry.path()).unwrap_or(false) {
+                    continue;
+                }
                 if let Ok(name) = entry.file_name().into_string() {
                     names.push(name);
                 }
@@ -118,6 +193,59 @@ pub async fn project_path(path: String) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_system_aliases_work_but_nested_links_and_devices_stay_blocked() {
+        use std::os::unix::fs::symlink;
+        for alias in ["/var", "/tmp", "/etc"] {
+            assert_eq!(resolve(alias).unwrap(), format!("/private{alias}"));
+        }
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let child = base.path().join("Mac 项目 + 空格");
+        fs::create_dir_all(child.join("子目录")).unwrap();
+        let link = base.path().join("tmp");
+        symlink(&child, &link).unwrap();
+        let page = list(base.path().to_str().unwrap().to_owned())
+            .await
+            .unwrap();
+        assert_eq!(page["directories"], json!(["Mac 项目 + 空格"]));
+        assert_eq!(page["parent"], "/private/tmp");
+        let registered = project_path(child.to_str().unwrap().to_owned())
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&registered), child.canonicalize().unwrap());
+        for rejected in [
+            link.clone(),
+            link.join("子目录"),
+            child.join(".."),
+            "/dev".into(),
+            "/dev/fd".into(),
+        ] {
+            let path = rejected.to_str().unwrap().to_owned();
+            assert_eq!(list(path.clone()).await.unwrap_err().status, 400);
+            assert_eq!(project_path(path).await.unwrap_err().status, 400);
+        }
+        // 目录被替换为链接后，提交不能复用之前的浏览结果。
+        let selected = child.join("子目录");
+        fs::remove_dir(&selected).unwrap();
+        symlink(base.path(), &selected).unwrap();
+        assert!(project_path(selected.to_str().unwrap().to_owned())
+            .await
+            .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_picker_navigates_from_root_without_exposing_devices() {
+        assert_eq!(list("".into()).await.unwrap()["directories"], json!(["/"]));
+        let page = list("/".into()).await.unwrap();
+        assert_eq!(page["parent"], "");
+        let directories = page["directories"].as_array().unwrap();
+        assert!(directories.contains(&json!("Users")));
+        assert!(!directories.contains(&json!("dev")));
+        assert!(project_path("/".to_owned()).await.is_err());
+    }
+
     #[tokio::test]
     async fn browse_root_but_only_register_real_subdirectories() {
         let base = tempfile::tempdir().unwrap();
@@ -132,6 +260,8 @@ mod tests {
         fs::remove_dir(&child).unwrap();
         assert_eq!(project_path(path).await.unwrap_err().status, 404);
         let traversal = base.path().join("..");
-        assert!(list(traversal.to_string_lossy().into_owned()).await.is_err());
+        assert!(list(traversal.to_string_lossy().into_owned())
+            .await
+            .is_err());
     }
 }

@@ -65,11 +65,7 @@ pub(super) unsafe fn load(w: &mut Window, force: bool) {
     if w.form.busy() {
         return;
     }
-    let environment = EnvironmentConfig {
-        host: std::env::var("HOST").ok(),
-        port: std::env::var("PORT").ok(),
-        password: std::env::var("CODEX_REMOTE_PASSWORD").ok(),
-    };
+    let environment = EnvironmentConfig::current();
     match Document::load(&w.form.directory, &w.args, environment) {
         Ok(document) => populate(w, document),
         Err(error) => {

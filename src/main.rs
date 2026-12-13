@@ -1,7 +1,11 @@
 // 发布和开发产物双击都不创建命令框；内部适配器仍使用父进程传入的协议管道。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
+mod host_links;
+#[cfg(target_os = "macos")]
+mod host_macos;
+#[cfg(any(windows, target_os = "macos", test))]
 mod host_settings;
 #[cfg(windows)]
 mod host_window;
@@ -121,16 +125,18 @@ fn configured_options(directory: &Path) -> Result<FileConfig> {
         })
 }
 
-fn options(args: &[OsString], config: FileConfig) -> Result<Options> {
-    options_with_environment(
-        args,
-        config,
-        EnvironmentConfig {
+impl EnvironmentConfig {
+    fn current() -> Self {
+        Self {
             host: std::env::var("HOST").ok(),
             port: std::env::var("PORT").ok(),
             password: std::env::var("CODEX_REMOTE_PASSWORD").ok(),
-        },
-    )
+        }
+    }
+}
+
+fn options(args: &[OsString], config: FileConfig) -> Result<Options> {
+    options_with_environment(args, config, EnvironmentConfig::current())
 }
 
 /// 优先级统一为命令行 > 环境变量 > 配置文件 > 默认值。
@@ -159,7 +165,7 @@ fn options_with_environment(
         // open=true 与 --open 相同，省略 web 时同时启用网页；显式矛盾在最终合并后报错。
         web: config.web.unwrap_or(config.open.unwrap_or(false)),
         open: config.open.unwrap_or(false),
-        pause: config.pause.unwrap_or(true),
+        pause: config.pause.unwrap_or(cfg!(windows)),
         password: environment.password.or(config.password),
     };
     let mut index = 0;
@@ -212,7 +218,7 @@ fn options_with_environment(
             _ => {
                 return Err(AppError::new(
                     400,
-                    "有参数没认出来，运行 codex-remote.exe --help 查看可用参数。",
+                    "有参数没认出来，请使用 --help 查看可用参数。",
                 ))
             }
         }
@@ -259,6 +265,12 @@ fn application_directory(exe: &Path) -> PathBuf {
             }
         }
     }
+    // Finder 可能从只读或随机挂载的路径启动 .app。配置与桥接缓存应跨升级保留，
+    // 也不能写入签名包内部。独立分发的 Mac 命令行入口与 .app 共用用户目录。
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::home_dir().filter(|path| path.is_absolute()) {
+        return home.join("Library/Application Support/Codex Remote");
+    }
     directory.to_path_buf()
 }
 
@@ -271,6 +283,28 @@ struct HostUi {
     ready: Box<dyn FnOnce(Vec<String>) + Send>,
     confirm: Box<dyn Fn(desktop::RestartPrompt<'_>) -> bool + Send>,
     shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+/// 两个原生窗口共用相同的配置读取、端口通知和后台服务生命周期。
+#[cfg(any(windows, target_os = "macos"))]
+fn run_host_worker(
+    args: &[OsString],
+    ui: HostUi,
+    endpoint: impl FnOnce(String, u16),
+) -> Result<()> {
+    let config = configured_options(&application_directory(&std::env::current_exe()?))?;
+    let options = options(args, config)?;
+    if options.check || options.help {
+        return Err(AppError::new(
+            400,
+            "配置中的 check / help 仅用于诊断，请设为 false 后启动服务。",
+        ));
+    }
+    endpoint(options.host.clone(), options.port);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(launch_with_ui(options, None, Some(ui)));
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
 }
 
 /// watch 会保留停止状态，避免服务尚在初始化时丢掉一次性的退出请求。
@@ -287,10 +321,10 @@ async fn launch_with_ui(
     internal: Option<&str>,
     mut ui: Option<HostUi>,
 ) -> Result<()> {
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return Err(AppError::new(
             400,
-            "当前版本仅支持安装了 Codex App 的 Windows 主机。",
+            "当前版本仅支持安装了 Codex App 的 Windows 或 macOS 主机。",
         ));
     }
     let exe = std::env::current_exe()?;
@@ -304,7 +338,12 @@ async fn launch_with_ui(
     let runtime = std::env::var_os("CODEX_REMOTE_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| application_directory(&exe).join(".runtime"));
-    tokio::fs::create_dir_all(&runtime).await?;
+    // 新建目录在写入连接信息前即为当前用户私有，不修改已有自定义目录权限。
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&runtime).await?;
     let runtime = tokio::fs::canonicalize(runtime).await?;
     // 启动锁与监听端口先取得，再发现/打开桌面；失败时不留下多余桌面实例。
     let _lock = platform::startup_lock(&runtime)?;
@@ -407,7 +446,10 @@ fn confirm_desktop_restart(prompt: desktop::RestartPrompt<'_>) -> bool {
     }
     println!("  💡 重启会关闭现有窗口，并中断正在执行的任务。");
     println!("     请先确认任务已完成或可以停止。");
+    #[cfg(windows)]
     println!("     如果桌面没有响应，会结束对应的桌面进程后重新打开。\n");
+    #[cfg(target_os = "macos")]
+    println!("     如果 Codex 集成在 ChatGPT 中，整个 ChatGPT 应用也会退出。\n");
     if optional {
         print!("     输入 y 重启并更新桥接，直接回车继续使用原桥接 [y/N]：");
     } else {
@@ -430,7 +472,32 @@ fn restart_answer(answer: &str) -> bool {
 
 /// 帮助文本供命令行和配置文件共用；显式 --help 始终可用，不受损坏配置文件影响。
 fn print_help() {
-    println!("✨ Codex Remote · 双击就能开工\n\n用法：codex-remote.exe [--console | --tray] [--host 地址] [--port 端口] [--password 固定口令] [--check] [--web] [--no-web] [--open] [--no-open] [--no-pause]\n\n双击默认打开图形控制台；最小化或关闭窗口后收到托盘，使用“退出程序”停止。\n--console 使用传统终端模式；--tray 启动后收起到托盘。\n可在窗口勾选开机启动，登录 Windows 后自动运行。\n默认只提供 APP 连接，不开启网页，也不打开浏览器。\n--web 启用网页访问；--open 同时启用网页并打开浏览器；--no-web 恢复仅 APP 模式。\n未配置时每次启动生成新口令，启动窗口的链接可直接粘贴到 APP 登录。\n启动配置可写入程序同目录的 codex-remote.json：{{\"password\":\"至少12个字符的口令\"}}。\n支持 host、port、password、web、open、pause、check、help，详见 codex-remote.json.example。\n优先级：命令行 > 环境变量 > 配置文件 > 默认值；固定口令支持 12 至 512 个 UTF-16 字符单位。");
+    let (program, window, directory) = if cfg!(target_os = "macos") {
+        (
+            "codex-remote",
+            "关闭窗口后可从菜单栏恢复。--tray 启动时隐藏窗口。",
+            "~/Library/Application Support/Codex Remote",
+        )
+    } else {
+        (
+            "codex-remote.exe",
+            "最小化或关闭窗口后可从托盘恢复。--tray 启动后收起到托盘。",
+            "程序所在目录",
+        )
+    };
+    println!(
+        r#"Codex Remote
+
+用法：{program} [--console | --tray] [--host 地址] [--port 端口] [--password 固定口令] [--check] [--web] [--no-web] [--open] [--no-open] [--no-pause]
+
+双击默认打开图形控制台，使用“退出程序”停止。{window}
+--console 使用终端模式，--check 只检查桌面安装。
+默认只提供 APP 连接。--web 启用网页，--open 同时打开浏览器，--no-web 恢复仅 APP 模式。
+未配置时每次启动生成新口令，连接链接可直接粘贴到 APP 登录。
+配置目录为 {directory}，cargo run 时使用项目根目录。
+codex-remote.json 支持 host、port、password、web、open、pause、check、help，详见 codex-remote.json.example。
+优先级为命令行 > 环境变量 > 配置文件 > 默认值。固定口令支持 12 至 512 个 UTF-16 字符单位。"#
+    );
 }
 
 fn main() {
@@ -440,7 +507,7 @@ fn main() {
     // 这一判断先于主机配置与 --help，保证辅助调用不会弹窗或返回主机自己的帮助文本。
     let executable = std::env::current_exe().ok();
     let adapter_entry = adapter::is_entry(executable.as_deref(), internal.as_deref());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if internal.is_none() && !adapter_entry {
         // 诊断参数继续输出到终端；日常运行默认使用窗口，--tray 供登录自启动使用。
         // 兼容配置文件中的诊断模式；读取失败交给图形窗口显示，不在这里吞掉错误。
@@ -458,11 +525,15 @@ fn main() {
         let tray = args.iter().any(|value| value == "--tray");
         args.retain(|value| value != "--console" && value != "--tray");
         if !console {
+            #[cfg(target_os = "macos")]
+            host_macos::run(args, tray);
+            #[cfg(windows)]
             if let Err(error) = host_window::run(args, tray) {
                 host_window::show_error(&error.to_string());
             }
             return;
         }
+        #[cfg(windows)]
         host_window::attach_console();
     }
     let runtime = match tokio::runtime::Runtime::new() {
@@ -480,15 +551,16 @@ fn main() {
                 1
             }
         };
-        // 适配器 stdin 的系统阻塞读不参与退出等待。内核在本进程退出时关闭 Job，
-        // 清理其普通子孙；此模式不显示留窗提示，不向协议 stdout 写入日志。
+        // 适配器不等待 stdin 阻塞读，不显示窗口，也不向协议 stdout 写入日志。
+        // 退出时由 Windows Job 或 macOS 的监护进程回收后端。
         std::process::exit(code);
     }
     if args.iter().any(|value| value == "--help" || value == "-h") {
         print_help();
         return;
     }
-    let mut pause = !args.iter().any(|value| value == "--no-pause") && internal.is_none();
+    let mut pause =
+        cfg!(windows) && !args.iter().any(|value| value == "--no-pause") && internal.is_none();
     // 开发产物与发布程序都复用应用目录定位规则，避免从不同目录启动时丢失固定配置。
     // 即使有更高优先级的口令，仍检查文件格式，及时提示磁盘配置错误。
     let configured = std::env::current_exe()
@@ -496,7 +568,7 @@ fn main() {
         .and_then(|exe| configured_options(&application_directory(&exe)))
         .and_then(|config| {
             // 即使后续参数校验失败，也尊重已成功读取的 pause=false；内部入口从不留窗。
-            pause = config.pause.unwrap_or(true)
+            pause = config.pause.unwrap_or(cfg!(windows))
                 && !args.iter().any(|value| value == "--no-pause")
                 && internal.is_none();
             options(&args, config)
@@ -656,7 +728,8 @@ mod tests {
             let expected_port = config.port.unwrap_or(3210);
             let parsed = options(&[], config).unwrap();
             assert_eq!(parsed.port, expected_port);
-            assert!(parsed.password.is_none() && parsed.pause);
+            assert!(parsed.password.is_none());
+            assert_eq!(parsed.pause, cfg!(windows));
             assert!(!parsed.web && !parsed.open && !parsed.check && !parsed.help);
         }
     }

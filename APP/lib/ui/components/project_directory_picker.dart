@@ -72,7 +72,8 @@ class _ProjectDirectoryPickerState extends State<ProjectDirectoryPicker> {
 
   void _go(String path) {
     FocusScope.of(context).unfocus();
-    _open(path.trim());
+    // macOS 文件夹名可以以空格结尾，裁掉它可能打开另一个同名目录。
+    _open(path.startsWith('/') ? path : path.trim());
   }
 
   @override
