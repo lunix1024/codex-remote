@@ -91,6 +91,15 @@ static NSImage *symbol(NSString *name, NSColor *color) {
         [NSImageSymbolConfiguration configurationWithHierarchicalColor:color]];
 }
 
+// 系统符号并非都呈正方形。按图标中心等比绘制，避免眼睛和箭头被纵向拉长。
+static void drawSymbol(NSImage *icon, CGFloat x, CGFloat y, CGFloat side) {
+    NSSize size = icon.size;
+    CGFloat longest = MAX(size.width, size.height);
+    if (longest <= 0) return;
+    CGFloat width = size.width * side / longest, height = size.height * side / longest;
+    [icon drawInRect:NSMakeRect(round(x - width / 2), round(y - height / 2), width, height)];
+}
+
 // 顶部使用原生红黄绿按钮。窗口内容采用左上角原点，侧边插画等比缩放并固定地平线，
 // 全屏和窄窗口都不裁掉接收天线。静止图不带信号波纹，用于配置页或服务已停止时。
 @interface CRSurface : NSView
@@ -125,7 +134,12 @@ static NSImage *symbol(NSString *name, NSColor *color) {
     if (_sidebar || NSMinY(area) > 1) {
         NSGradient *fade = [[NSGradient alloc] initWithStartingColor:sky
             endingColor:[sky colorWithAlphaComponent:0]];
+        // 端点只限定渐变的纵向范围，水平方向会铺满当前绘图上下文。AppKit 不一定
+        // 为子视图裁剪，需把侧栏和高窗口下首页的过渡色都限制在各自的插画内。
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(area);
         [fade drawFromPoint:area.origin toPoint:NSMakePoint(0, NSMinY(area) + height * 0.37) options:0];
+        [NSGraphicsContext restoreGraphicsState];
     }
 }
 @end
@@ -141,7 +155,8 @@ static CRSurface *surface(NSView *parent, NSRect frame, NSColor *fill, CGFloat r
 // 不自行处理鼠标与键盘事件，保留 NSButton 的焦点、辅助功能、按下和禁用语义。
 // 为二维码单独留完整白色静区，四角线只画在外缘；所有二维码显示都关闭插值。
 typedef NS_ENUM(NSInteger, CRStyle) {
-    CRText, CRGlass, CRPrimary, CRSecondary, CRSelected, CRLink, CRDanger, CRAddress, CRCode
+    CRText, CRGlass, CRPrimary, CRSecondary, CRSelected, CRLink, CRDanger, CRAddress, CRCode,
+    CRNavigation, CRCurrentPage
 };
 @interface CRButton : NSButton
 @property CRStyle style;
@@ -156,11 +171,18 @@ typedef NS_ENUM(NSInteger, CRStyle) {
     NSRect b = self.bounds;
     CGFloat w = NSWidth(b), h = NSHeight(b);
     BOOL night = dark(self.effectiveAppearance);
+    BOOL selected = _style == CRCurrentPage;
+    BOOL navigation = _style == CRNavigation || selected;
     NSColor *fg = ink(), *bg = nil, *border = nil;
     switch (_style) {
         case CRPrimary:
-            bg = pair(0x6651ef, 0x715af3);
-            fg = NSColor.whiteColor;
+            // 不可用时保留清晰的文字，不把半透明白字叠在浅紫色背景上。
+            bg = self.enabled ? pair(0x6651ef, 0x715af3) : pair(0xededf5, 0x30303f);
+            fg = self.enabled ? NSColor.whiteColor : muted();
+            break;
+        case CRNavigation: case CRCurrentPage:
+            bg = selected ? pair(0xffffff, 0x443c70) : nil;
+            fg = selected ? pair(0x5540cf, 0xd5cdff) : pair(0x53556e, 0xc4c5dc);
             break;
         case CRSecondary: case CRAddress:
             bg = paper();
@@ -180,8 +202,14 @@ typedef NS_ENUM(NSInteger, CRStyle) {
     NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
                                                          xRadius:radius yRadius:radius];
     if (bg) {
-        [(self.enabled ? bg : [bg colorWithAlphaComponent:0.5]) setFill];
+        [(self.enabled || _style == CRPrimary ? bg : [bg colorWithAlphaComponent:0.5]) setFill];
         [shape fill];
+    }
+    // 左边的短线让当前页在弱色差和灰度显示下仍然易于辨认。
+    if (selected) {
+        [accent() setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1, (h - 20) / 2, 3, 20)
+                                         xRadius:1.5 yRadius:1.5] fill];
     }
     if (border) { [border setStroke]; [shape stroke]; }
     if (_style == CRCode) {
@@ -206,7 +234,7 @@ typedef NS_ENUM(NSInteger, CRStyle) {
         [[accent() colorWithAlphaComponent:0.16] setFill];
         [shape fill];
     }
-    if (!self.enabled) fg = [fg colorWithAlphaComponent:0.54];
+    if (!self.enabled && _style != CRPrimary) fg = [fg colorWithAlphaComponent:0.54];
     NSFont *font = self.font;
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -215,9 +243,11 @@ typedef NS_ENUM(NSInteger, CRStyle) {
     NSSize text = [self.title sizeWithAttributes:attrs];
     CGFloat gap = _glyph ? (self.title.length ? 24 : 16) : 0;
     CGFloat x = _style == CRAddress ? 16 : MAX(6, floor((w - text.width - gap) / 2));
-    if (_glyph) [symbol(_glyph, fg) drawInRect:NSMakeRect(x, floor((h - 16) / 2), 16, 16)];
+    if (navigation) { x = 15; gap = 30; }
+    if (_glyph)
+        drawSymbol(symbol(_glyph, fg), x + 8, h / 2, navigation || !self.title.length ? 19 : 16);
     if (_style == CRAddress)
-        [symbol(@"chevron.down", muted()) drawInRect:NSMakeRect(w - 30, (h - 12) / 2, 12, 12)];
+        drawSymbol(symbol(@"chevron.down", muted()), w - 24, h / 2, 12);
     x += gap;
     [self.title drawInRect:NSMakeRect(x, floor((h - text.height) / 2),
         MAX(0, w - x - (_style == CRAddress ? 38 : 2)), ceil(text.height) + 1) withAttributes:attrs];
@@ -259,6 +289,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     NSProgressIndicator *_spinner;
     NSTextField *_status, *_hint, *_heading, *_instruction, *_emptyTitle, *_detail, *_loginInfo;
     NSTextField *_host, *_port, *_password, *_visiblePassword, *_effect, *_formError;
+    NSTextField *_networkHelp, *_passwordHelp, *_invalidInput;
     NSDictionary *_state, *_configuration;
     NSString *_link;
     CRPage _page;
@@ -379,23 +410,25 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
 - (void)buildPreferences:(NSView *)root {
     _sidebar = surface(root, NSZeroRect, nil, 0);
     _sidebar.landscape = _sidebar.sidebar = YES;
-    addBrand(_sidebar, 24, 55);
-    [self add:_sidebar title:@"返回连接" icon:@"arrow.left" style:CRText
-         action:@selector(back:) frame:NSMakeRect(16, 105, 106, 38)];
-    _preferencesNav = [self add:_sidebar title:@"偏好设置" icon:@"slider.horizontal.3" style:CRText
-        action:@selector(settings:) frame:NSMakeRect(19, 168, 208, 46)];
-    _configNav = [self add:_sidebar title:@"连接配置" icon:@"network" style:CRText
-        action:@selector(config:) frame:NSMakeRect(19, 220, 208, 46)];
+    addBrand(_sidebar, 24, 62);
+    // 返回、偏好和配置共享图标与文字的起点，整行都是按钮的点击区域。
+    [self add:_sidebar title:@"返回连接" icon:@"arrow.left" style:CRNavigation
+         action:@selector(back:) frame:NSMakeRect(16, 104, 214, 40)];
+    surface(_sidebar, NSMakeRect(24, 154, 198, 1), pair(0xdadaf0, 0x41415e), 0);
+    _preferencesNav = [self add:_sidebar title:@"偏好设置" icon:@"slider.horizontal.3" style:CRNavigation
+        action:@selector(settings:) frame:NSMakeRect(16, 168, 214, 44)];
+    _configNav = [self add:_sidebar title:@"连接配置" icon:@"network" style:CRNavigation
+        action:@selector(config:) frame:NSMakeRect(16, 218, 214, 44)];
     _prefs = surface(root, NSZeroRect, nil, 0);
     label(_prefs, NSMakeRect(0, 30, 588, 40), @"偏好设置", 26, NSFontWeightBold, ink());
     label(_prefs, NSMakeRect(0, 84, 260, 22), @"通用", 14, NSFontWeightMedium, muted());
-    label(_prefs, NSMakeRect(0, 360, 260, 22), @"关于", 14, NSFontWeightMedium, muted());
+    label(_prefs, NSMakeRect(0, 376, 260, 22), @"关于", 14, NSFontWeightMedium, muted());
     NSArray *names = @[@"外观", @"登录时打开", @"关闭窗口时", @"Codex Remote"];
     NSArray *icons = @[@"sun.max", @"power", @"menubar.rectangle", @"info.circle"];
     NSArray *descriptions = @[@"", @"登录系统后自动启动并收起到菜单栏", @"收起到菜单栏，保持手机连接",
         [NSString stringWithFormat:@"版本 %@ · macOS", self.version]];
     for (NSUInteger i = 0; i < names.count; i++) {
-        CGFloat y = i == 3 ? 398 : 118 + i * 81;
+        CGFloat y = i == 3 ? 416 : 118 + i * 81;
         CRSurface *tile = surface(_prefs, NSMakeRect(0, y + 4, 38, 38), pair(0xf0edff, 0x342e55), 10);
         NSImageView *icon = [NSImageView imageViewWithImage:symbol(icons[i], accent())];
         icon.frame = NSMakeRect(9, 9, 20, 20);
@@ -404,34 +437,38 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
         NSTextField *detail = label(_prefs, NSMakeRect(52, y + 26, 448, 24), descriptions[i],
                                       13, NSFontWeightRegular, muted());
         if (i == 1) _loginInfo = detail;
-        surface(_prefs, NSMakeRect(0, y + 60, 588, 1), line(), 0);
+        surface(_prefs, NSMakeRect(0, i == 3 ? 490 : y + 60, 588, 1), line(), 0);
     }
     _theme = [NSSegmentedControl segmentedControlWithLabels:@[@"跟随系统", @"浅色", @"深色"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(themeChanged:)];
     _theme.frame = NSMakeRect(372, 122, 216, 34);
     _theme.accessibilityLabel = @"外观";
-    _theme.selectedSegment = [NSUserDefaults.standardUserDefaults integerForKey:@"HostAppearance"];
+    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@"HostAppearance"];
+    _theme.selectedSegment = mode >= 0 && mode < _theme.segmentCount ? mode : 0;
     [self themeChanged:nil];
     [_prefs addSubview:_theme];
-    _login = [[NSSwitch alloc] initWithFrame:NSMakeRect(540, 204, 46, 30)];
+    _login = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, 207, 46, 30)];
     _login.target = self;
     _login.action = @selector(login:);
     _login.accessibilityLabel = @"登录时打开";
     [_prefs addSubview:_login];
     [self refreshLogin];
-    label(_prefs, NSMakeRect(0, 525, 394, 22), @"退出后，电脑上的任务会继续运行。",
+    label(_prefs, NSMakeRect(0, 521, 394, 22), @"退出后，电脑上的任务会继续运行。",
           13, NSFontWeightRegular, muted());
     [self add:_prefs title:@"退出程序" icon:@"power" style:CRDanger action:@selector(exit:)
-         frame:NSMakeRect(466, 516, 122, 38)];
+         frame:NSMakeRect(466, 510, 122, 42)];
 }
 
 // 所有输入都只写入当前草稿。隐藏口令时只保留安全控件，不在普通文本框留下副本。
 - (NSTextField *)input:(NSString *)title frame:(NSRect)frame secure:(BOOL)secure {
     NSTextField *field = secure ? [NSSecureTextField new] : [NSTextField new];
-    field.frame = frame;
-    field.font = [NSFont systemFontOfSize:16];
     field.bezelStyle = NSTextFieldRoundedBezel;
     field.controlSize = NSControlSizeLarge;
+    field.font = [NSFont systemFontOfSize:16];
+    // 原生编辑器按字体和控件规格决定基线。拉高边框不会让文字或光标居中，
+    // 因此只给定行宽，在预留行内按系统高度摆放，保留原生选区和键盘焦点环。
+    CGFloat height = ceil(field.intrinsicContentSize.height);
+    field.frame = NSMakeRect(NSMinX(frame), floor(NSMidY(frame) - height / 2), NSWidth(frame), height);
     field.accessibilityLabel = title;
     field.delegate = self;
     [_form addSubview:field];
@@ -445,23 +482,25 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
         14, NSFontWeightRegular, muted());
     label(_form, NSMakeRect(0, 124, 340, 24), @"监听地址", 14, NSFontWeightSemibold, ink());
     label(_form, NSMakeRect(450, 124, 138, 24), @"端口", 14, NSFontWeightSemibold, ink());
-    _host = [self input:@"监听地址" frame:NSMakeRect(0, 149, 434, 39) secure:NO];
-    _port = [self input:@"端口" frame:NSMakeRect(450, 149, 138, 39) secure:NO];
-    label(_form, NSMakeRect(0, 199, 588, 24), @"0.0.0.0 监听所有 IPv4 网卡，127.0.0.1 仅限本机。",
-        13, NSFontWeightRegular, muted());
-    label(_form, NSMakeRect(0, 247, 588, 24), @"固定访问口令（可选）", 14, NSFontWeightSemibold, ink());
-    NSRect secret = NSMakeRect(0, 273, 535, 39);
+    _host = [self input:@"监听地址" frame:NSMakeRect(0, 147, 434, 39) secure:NO];
+    _port = [self input:@"端口" frame:NSMakeRect(450, 147, 138, 39) secure:NO];
+    _networkHelp = label(_form, NSMakeRect(0, 190, 588, 38), @"", 13, NSFontWeightRegular, muted());
+    label(_form, NSMakeRect(0, 244, 588, 24), @"固定访问口令（可选）", 14, NSFontWeightSemibold, ink());
+    NSRect secret = NSMakeRect(0, 267, 536, 39);
     _password = [self input:@"固定访问口令" frame:secret secure:YES];
     _visiblePassword = [self input:@"固定访问口令" frame:secret secure:NO];
+    _visiblePassword.placeholderString = _password.placeholderString = @"留空则每次启动自动生成";
     _visiblePassword.hidden = YES;
-    _reveal = [self add:_form title:@"" icon:@"eye" style:CRText action:@selector(reveal:)
-        frame:NSMakeRect(543, 273, 45, 39)];
-    _reveal.accessibilityLabel = @"显示口令";
-    label(_form, NSMakeRect(0, 323, 588, 25), @"固定口令需 12–512 个字符。留空时，每次启动服务会生成新口令。",
-        13, NSFontWeightRegular, muted());
-    _formError = label(_form, NSMakeRect(0, 351, 588, 46), @"", 13, NSFontWeightMedium, danger());
-    CRSurface *box = surface(_form, NSMakeRect(0, 399, 588, 65), pair(0xf6f6fb, 0x242530), 12);
-    _effect = label(box, NSMakeRect(17, 13, 554, 47), @"", 14, NSFontWeightRegular, muted());
+    _reveal = [self add:_form title:@"" icon:@"eye" style:CRSelected action:@selector(reveal:)
+        frame:NSMakeRect(547, NSMinY(_password.frame) - 2, 41, NSHeight(_password.frame) + 4)];
+    _reveal.toolTip = _reveal.accessibilityLabel = @"显示口令";
+    _passwordHelp = label(_form, NSMakeRect(0, 310, 588, 24), @"", 13, NSFontWeightRegular, muted());
+    _formError = label(_form, NSMakeRect(0, 338, 588, 38), @"", 13, NSFontWeightMedium, danger());
+    CRSurface *box = surface(_form, NSMakeRect(0, 382, 588, 72), pair(0xf5f4fc, 0x262636), 12);
+    NSImageView *info = [NSImageView imageViewWithImage:symbol(@"info.circle", accent())];
+    info.frame = NSMakeRect(16, 26, 20, 20);
+    [box addSubview:info];
+    _effect = label(box, NSMakeRect(46, 0, 524, 50), @"", 14, NSFontWeightRegular, muted());
     surface(_form, NSMakeRect(0, 490, 588, 1), line(), 0);
     [self add:_form title:@"重新加载" icon:@"arrow.counterclockwise" style:CRText action:@selector(reload:)
          frame:NSMakeRect(0, 510, 126, 42)];
@@ -490,10 +529,14 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     [self buildForm:root];
     _window.delegate = self;
     [_window center];
-    [self windowDidResize:nil];
+    [self layoutPages];
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
+    [self layoutPages];
+}
+
+- (void)layoutPages {
     NSRect b = _window.contentView.bounds;
     CGFloat w = NSWidth(b), h = NSHeight(b);
     CGFloat width = floor(MIN(w * 0.47, h * 2 / 3));
@@ -572,8 +615,12 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _sidebar.hidden = home;
     _prefs.hidden = page != CRPreferences;
     _form.hidden = page != CRConfiguration;
-    _configNav.style = page == CRConfiguration ? CRSelected : CRText;
-    _preferencesNav.style = page == CRPreferences ? CRSelected : CRText;
+    // NSButton 的 state 会随重复点击翻转。导航高亮只跟随真正打开的页面，
+    // 包括再次点击当前页、取消放弃草稿和加载设置失败的情况。
+    _configNav.style = page == CRConfiguration ? CRCurrentPage : CRNavigation;
+    _preferencesNav.style = page == CRPreferences ? CRCurrentPage : CRNavigation;
+    _configNav.accessibilitySelected = page == CRConfiguration;
+    _preferencesNav.accessibilitySelected = page == CRPreferences;
     _configNav.needsDisplay = _preferencesNav.needsDisplay = YES;
     [_window recalculateKeyViewLoop];
 }
@@ -652,7 +699,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _service.hidden = busy || (failure && !binding);
     _service.title = ready ? @"停止服务" : stopped ? @"连接配置" : @"重试连接";
     _service.glyph = ready ? @"stop" : stopped ? @"slider.horizontal.3" : @"arrow.clockwise";
-    _configNav.enabled = _settings.enabled = !busy;
+    _preferencesNav.enabled = _configNav.enabled = _settings.enabled = !busy;
     _link = state[@"link"];
     _copyLink.enabled = ready && _link.length;
     _copyLink.title = @"复制连接链接";
@@ -815,7 +862,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _visiblePassword.hidden = YES;
     _password.hidden = NO;
     _reveal.glyph = @"eye";
-    _reveal.accessibilityLabel = @"显示口令";
+    _reveal.toolTip = _reveal.accessibilityLabel = @"显示口令";
     _reveal.needsDisplay = YES;
 }
 
@@ -834,7 +881,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _visiblePassword.hidden = NO;
     _password.hidden = YES;
     _reveal.glyph = @"eye.slash";
-    _reveal.accessibilityLabel = @"隐藏口令";
+    _reveal.toolTip = _reveal.accessibilityLabel = @"隐藏口令";
     _reveal.needsDisplay = YES;
     [_window makeFirstResponder:_visiblePassword];
 }
@@ -851,16 +898,30 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _host.stringValue = config[@"host"];
     _port.stringValue = config[@"port"];
     _password.stringValue = config[@"password"];
-    _password.placeholderString = @"留空则每次启动自动生成";
-    _formError.stringValue = @"";
+    [self showError:nil forInput:nil];
     [self updateForm];
     [self showPage:CRConfiguration];
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification {
     if (notification.object == _visiblePassword) _password.stringValue = _visiblePassword.stringValue;
-    _formError.stringValue = @"";
+    // 显示和隐藏口令共用同一份草稿。修改无关字段时仍保留原来的错误提示。
+    NSTextField *input = notification.object == _visiblePassword ? _password : notification.object;
+    if (!_invalidInput || input == _invalidInput) [self showError:nil forInput:nil];
     [self updateForm];
+}
+
+- (void)showError:(NSString *)message forInput:(NSTextField *)input {
+    // 字段校验失败时就地替换对应的说明，不挤动下方控件。文件冲突等全局错误另占一行。
+    _invalidInput = input;
+    BOOL network = input == _host || input == _port;
+    _networkHelp.stringValue = network ? message : @"0.0.0.0 监听所有 IPv4 网卡，127.0.0.1 仅限本机。";
+    _networkHelp.alignment = input == _port ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    _networkHelp.textColor = network ? danger() : muted();
+    _passwordHelp.stringValue = input == _password ? message :
+        @"固定口令需 12–512 个字符。留空时，每次启动服务会生成新口令。";
+    _passwordHelp.textColor = input == _password ? danger() : muted();
+    _formError.stringValue = input ? @"" : (message ?: @"");
 }
 
 - (void)updateForm {
@@ -871,13 +932,16 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     BOOL random = !_password.stringValue.length;
     BOOL changed = ![_password.stringValue isEqual:_configuration[@"password"]];
     _effect.textColor = recovery ? pair(0xaa5305, 0xffba76) : muted();
-    if (recovery) {
-        _effect.stringValue = @"原设置未能载入，已用默认值填充表单。请核对地址、端口和口令，确认保存后将以当前设置启动服务。";
-        return;
-    }
-    _effect.stringValue = random ? @"重启后会生成新口令，旧链接将失效。请用手机重新扫码，电脑上的任务会继续运行。" :
+    _effect.stringValue = recovery ? @"无法读取原设置，已填入默认值。\n请核对地址、端口和口令，保存后将按当前设置启动服务。" :
+        random ? @"重启将生成新口令，旧链接失效。请重新扫码，电脑上的任务会继续运行。" :
         changed ? @"口令已更改。重启后请用新口令连接，电脑上的任务会继续运行。" :
         @"重启服务会短暂断开手机连接，电脑上的任务会继续运行。";
+    // 口令模式和恢复提示会改变文案行数，按实际换行高度与信息图标对齐。
+    NSRect bounds = _effect.superview.bounds;
+    NSRect text = NSMakeRect(NSMinX(_effect.frame), 0, NSWidth(_effect.frame), NSHeight(bounds));
+    text.size.height = ceil([_effect.cell cellSizeForBounds:text].height);
+    text.origin.y = floor(NSMidY(bounds) - NSHeight(text) / 2);
+    _effect.frame = text;
 }
 
 - (BOOL)submitForm:(NSString *)action {
@@ -885,9 +949,9 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
         @"port":_port.stringValue, @"password":_password.stringValue});
     if (result[@"error"]) {
         // 参数校验、端口预检或磁盘版本冲突都保留原服务和当前草稿，只聚焦错误字段。
-        _formError.stringValue = result[@"error"];
         NSString *field = result[@"field"] ?: @"";
         NSTextField *input = @{@"host":_host, @"port":_port, @"password":_password}[field];
+        [self showError:result[@"error"] forInput:input];
         if (input.enabled) [_window makeFirstResponder:input];
         return NO;
     }

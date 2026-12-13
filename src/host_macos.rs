@@ -407,6 +407,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_views_render_within_their_bounds() {
+        // AppKit 的窗口只能在主线程上创建。单独运行测试程序，避免在 Rust 测试工作线程
+        // 中初始化 NSApplication，也不会影响本机正在运行的主机、用户配置或菜单栏。
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("settings-ui");
+        let built = std::process::Command::new("clang")
+            .args([
+                "-fobjc-arc",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "ServiceManagement",
+                "tests/macos_settings.m",
+                "-o",
+            ])
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(built.success(), "无法构建 macOS 设置页测试");
+        assert!(std::process::Command::new(exe).status().unwrap().success());
+    }
+
+    #[test]
     fn migration_that_requires_attention_does_not_start_a_worker() {
         let root = tempfile::tempdir().unwrap();
         let mut host = Controller::new(root.path().into());
