@@ -243,6 +243,54 @@ fn script_activity(script: &str) -> Option<String> {
     None
 }
 
+/// 仅统计服务器已收到的差异文本，不读取磁盘，也不向时间线添加路径或正文。
+/// 上游更新文件时通常返回统一补丁，新增和删除时也可能直接给出整份文件。
+/// 统计口径与手机展开明细时一致；遇到空内容或不可识别的结果，保留「未知」。
+fn patch_counts(change: &Value) -> Option<(usize, usize)> {
+    let diff = change["diff"].as_str().filter(|text| !text.is_empty())?;
+    let kind = change["kind"]["type"]
+        .as_str()
+        .or_else(|| change["kind"].as_str());
+    let mut lines = diff.lines().peekable();
+    let mut header = None;
+    let mut hunk = false;
+    // 不为大补丁分配逐行字符串。优先定位第一个 @@；没有块头的简短片段跳过成对的路径头。
+    while let Some(line) = lines.next() {
+        if line.starts_with("@@") {
+            hunk = true;
+            break;
+        }
+        if header.is_none()
+            && line.starts_with("--- ")
+            && lines.peek().is_some_and(|s| s.starts_with("+++ "))
+        {
+            lines.next();
+            header = Some(lines.clone());
+        }
+    }
+    if !hunk {
+        if let Some(after_header) = header {
+            lines = after_header;
+        } else {
+            match kind {
+                Some("add") => return Some((diff.lines().count(), 0)),
+                Some("delete") => return Some((0, diff.lines().count())),
+                _ => lines = diff.lines().peekable(),
+            }
+        }
+    }
+    let mut added = 0;
+    let mut removed = 0;
+    for line in lines {
+        match line.as_bytes().first() {
+            Some(b'+') => added += 1,
+            Some(b'-') => removed += 1,
+            _ => {}
+        }
+    }
+    (added + removed > 0).then_some((added, removed))
+}
+
 /// 文字消息与结构化计划属于用户可见内容；推理和上下文压缩不进入公开过程。
 pub fn item(item: &Value) -> Option<Value> {
     let kind = item["type"].as_str()?;
@@ -260,6 +308,19 @@ pub fn item(item: &Value) -> Option<Value> {
         }
         _ => {
             let mut result = json!({"id":item["id"],"type":kind,"title":tool_title(item),"detailsDeferred":true});
+            if kind == "fileChange" {
+                if let Some(changes) = item["changes"].as_array().filter(|rows| !rows.is_empty()) {
+                    result["fileCount"] = json!(changes.len());
+                    // 只返回整次工具操作的完整统计。部分文件没有文本差异时，不能只报可见部分。
+                    let totals = changes.iter().try_fold((0, 0), |(added, removed), change| {
+                        patch_counts(change).map(|(a, r)| (added + a, removed + r))
+                    });
+                    if let Some((added, removed)) = totals {
+                        result["added"] = json!(added);
+                        result["removed"] = json!(removed);
+                    }
+                }
+            }
             for key in [
                 "status",
                 "exitCode",
@@ -355,6 +416,43 @@ pub fn event(mut event: Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_summary_counts_lines_without_exposing_patches() {
+        let raw = json!({"type":"fileChange","changes":[
+            {"kind":{"type":"update"},"path":"a","diff":"--- a\n+++ b\n@@ -2,1 +2,2 @@\n-old\n+new\n+++ code\n@@ -9 +10 @@\n--- text\n"},
+            {"kind":{"type":"add"},"path":"b","diff":"first\r\nsecond\r\n"},
+            {"kind":"delete","path":"c","diff":"secret"},
+            {"kind":"update","path":"d","diff":"-before\n+after"}
+        ]});
+        let result = item(&raw).unwrap();
+        assert_eq!(result["fileCount"], 4);
+        assert_eq!(result["added"], 5);
+        assert_eq!(result["removed"], 4);
+        assert!(result.get("changes").is_none());
+        assert!(!result.to_string().contains("secret"));
+        let message =
+            event(json!({"kind":"protocol","method":"item/completed","params":{"item":raw}}))
+                .unwrap();
+        assert_eq!(message["params"]["item"], result);
+    }
+
+    #[test]
+    fn missing_or_non_text_changes_never_look_like_zero_edits() {
+        for diff in [Value::Null, json!(""), json!("Binary files differ")] {
+            let result = item(&json!({"type":"fileChange","changes":[
+                {"path":"a","diff":"--- path\n+++ path\n+new"},
+                {"path":"b","diff":diff}
+            ]}))
+            .unwrap();
+            assert_eq!(result["fileCount"], 2);
+            assert!(result.get("added").is_none() && result.get("removed").is_none());
+        }
+        assert_eq!(
+            patch_counts(&json!({"diff":"--- path\n+++ path\n+new"})),
+            Some((1, 0))
+        );
+    }
 
     #[test]
     fn windows_shell_wrapper_displays_the_activity_instead_of_interpreter_name() {
