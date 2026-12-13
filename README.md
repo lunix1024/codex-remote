@@ -3,52 +3,37 @@
 </p>
 
 <p align="center">
-  <img src="assets/brand/host-logo.png" width="96" height="96" alt="Codex Remote 标识">
+  <img src="assets/brand/readme-logo.png" width="104" height="104" alt="Codex Remote 像素天线">
 </p>
 
 <h1 align="center">Codex Remote</h1>
 
-<h3 align="center">离开电脑，工作继续</h3>
-
 <p align="center">
-  在安卓手机上接着用 Windows 电脑或 Mac 上的 Codex App。<br>
-  同一个会话，查看回复、追加要求、处理审批，随时接回手里的工作。
+  <strong>在安卓手机上继续电脑里的 Codex 会话</strong><br>
+  扫码连接 Windows 电脑或 Mac，随时查看进度、追加要求、核对改动和处理审批。
 </p>
 
 <p align="center">
-  <img alt="Android 7.0 及以上" src="https://img.shields.io/badge/Android-7.0%2B-6485AB?style=flat-square&logo=android&logoColor=white&labelColor=29394D">
-  <img alt="Windows 主机" src="https://img.shields.io/badge/Host-Windows-6485AB?style=flat-square&labelColor=29394D">
-  <img alt="macOS 13 及以上主机" src="https://img.shields.io/badge/Host-macOS%2013%2B-6485AB?style=flat-square&labelColor=29394D">
-  <img alt="Rust 与 Flutter" src="https://img.shields.io/badge/Rust%20%2B%20Flutter-6485AB?style=flat-square&labelColor=29394D">
-  <a href="LICENSE"><img alt="许可证 MIT" src="https://img.shields.io/badge/License-MIT-6485AB?style=flat-square&labelColor=29394D"></a>
+  <img alt="Android 7.0+ ARM64" src="https://img.shields.io/badge/Android_7.0%2B-ARM64-6552ED?style=flat&logo=android&logoColor=white&labelColor=302B4A">
+  <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-6552ED?style=flat&labelColor=302B4A">
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-6552ED?style=flat&logo=apple&logoColor=white&labelColor=302B4A">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-6552ED?style=flat&labelColor=302B4A"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/lunix1024/codex-remote/releases">下载安装</a> · <a href="#开始使用">开始使用</a> · <a href="#桌面端使用">桌面端使用</a> · <a href="#功能一览">功能一览</a> · <a href="#常见问题">常见问题</a>
+  <a href="https://github.com/lunix1024/codex-remote/releases">下载安装</a> · <a href="#开始使用">开始使用</a> · <a href="#功能一览">手机功能</a> · <a href="#桌面端使用">桌面端使用</a> · <a href="#常见问题">常见问题</a>
 </p>
 
 <p align="center">
-  <sub>社区开发的非官方个人工具，与 OpenAI 无隶属关系。支持 Android 客户端及 Windows、macOS 主机。</sub>
-</p>
-
-<h3 align="center">电脑上管理连接，手机上继续工作</h3>
-
-<p align="center">
-  <img src="docs/assets/screenshots/host-connection.png" width="900" alt="Windows 桌面端：服务已就绪、连接二维码、地址选择与托盘入口">
-</p>
-
-<p align="center">双击启动，扫码连接。收起到 Windows 托盘或 Mac 菜单栏后，服务继续运行。</p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/mobile-inbox.png" width="31%" alt="安卓会话首页，按待处理、执行中和已完成筛选">
-  &ensp;
-  <img src="docs/assets/screenshots/mobile-chat.png" width="31%" alt="安卓实时对话，查看文件差异和执行状态，追加要求">
-  &ensp;
-  <img src="docs/assets/screenshots/mobile-approval.png" width="31%" alt="安卓命令审批，核对命令、原因与工作目录">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/overview-dark.png">
+    <img src="docs/assets/screenshots/overview-light.png" width="100%" alt="Mac 主机显示连接二维码，安卓手机按状态展示同一台电脑上的会话">
+  </picture>
 </p>
 
 <p align="center">
-  <sub>程序实际渲染的界面，使用独立演示数据；二维码、主机与会话内容均为示例。<a href="docs/assets/screenshots/README.md">截图版本与采集说明</a></sub>
+  <sub>电脑端与手机端原型预览。图中二维码仅作演示，连接时请扫描自己电脑上的二维码。 <a href="docs/assets/screenshots/README.md">图片来源</a></sub><br>
+  <sub>社区开发的个人工具，与 OpenAI 无隶属关系。</sub>
 </p>
 
 ## 开始使用
@@ -67,11 +52,58 @@ Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 
 1. **准备电脑。** 首次连接时可能需要重启 Codex App。**如果 Mac 上的 Codex 集成在 ChatGPT 中，确认重启会关闭整个 ChatGPT 应用。** 请先完成或停止正在执行的任务。
 2. **启动主机。** 双击 `codex-remote.exe` 或 `Codex Remote.app`，等待“服务已就绪”。若需要重启桌面，程序会先征求确认，见[连接状态](#连接状态)。
 3. **选择地址。** 选择手机可访问的局域网或 VPN 地址。使用内网映射或端口转发时，点击“自定义地址”填写对外地址。二维码会随选择更新，点击可放大。
-4. **手机扫码。** 安装并打开 APK，点击“扫码连接”；已有主机时，在“主机”页点击“扫码添加”。连接成功后记住主机，下次自动恢复。
+4. **手机扫码。** 安装并打开安卓 App，点击“扫码连接”，扫描电脑主机窗口里的二维码。连接成功后，App 会记住这台电脑，下次启动时尝试自动连接。
+
+添加另一台电脑时，进入“主机 → 扫码添加”。如果已连接其他主机，请核对目标后点击“连接并切换”。更新已有连接时，点开已保存的电脑，选择“重新扫码”。
 
 也可点击电脑上的“复制连接链接”，粘贴到 App 的“主机地址”，自动提取地址和访问口令。手动填写时，可在 `.runtime/access.txt` 查看当前口令。全新安装的 `.runtime/` 位于上表的用户目录，升级时会[沿用原有运行目录](#更新程序)。
 
 主机默认监听所有 IPv4 网卡的 `3210` 端口，只提供安卓 App 使用的 API。请在 App 内扫码或粘贴链接。
+
+<a id="可以做什么"></a>
+
+## 功能一览
+
+在手机上打开电脑里正在进行的会话，就能看到最新回复和执行进度。返回列表时，电脑上的任务会继续运行。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/android-dark.png">
+    <img src="docs/assets/screenshots/android-light.png" width="100%" alt="手机原型从左到右展示会话筛选、对话里的文件改动和命令审批">
+  </picture>
+</p>
+
+<p align="center"><sub>安卓交互原型 · 会话筛选 · 实时查看文件改动 · 命令审批</sub></p>
+
+| 手机入口 | 可以做什么 |
+| --- | --- |
+| **会话** | 按标题搜索，按项目或状态筛选。“待处理”包括待审批、待补充信息和结果待确认等会话。状态筛选只统计已加载的会话 |
+| **项目** | 按电脑上的目录查看会话，选择“无项目”，或从电脑已有文件夹添加项目 |
+| **＋** | 选择主机、项目和会话偏好，确认后新建会话 |
+| **主机** | 扫码或手动添加电脑，编辑、切换或删除连接。凭据保存在系统安全存储中，一次连接一台电脑 |
+| **设置** | 查看账户额度和归档会话，选择浅色、深色或跟随系统 |
+
+**进入对话后**
+
+- **跟进任务**　展开执行过程和文件改动，任务运行时可以追加要求或停止任务。完成后的未读标记按主机和会话保存在手机上。
+- **处理审批**　先核对命令、申请原因和工作目录，再决定是否允许。直接返回会保留待审批状态。手机也能处理文件和权限请求，或回答补充问题。
+- **调整偏好**　点击输入框旁的模型摘要，调整模型、思考强度和审核权限。选用 Plan 模式后，可先查看计划，再在同一会话里开始执行。
+- **查看附件**　每条消息最多可附带 8 个文件，支持预览图片和文本、另存原件。宽屏可同时查看会话列表和对话内容。
+
+<details>
+<summary>查看安卓 App 实际界面 · 主机管理、新建会话和深色对话</summary>
+
+<p align="center">
+  <img src="docs/assets/screenshots/mobile-hosts.png" width="31%" alt="管理已保存的电脑，扫码或手动添加主机">
+  &ensp;
+  <img src="docs/assets/screenshots/mobile-new.png" width="31%" alt="选择主机、项目和会话偏好，开始新会话">
+  &ensp;
+  <img src="docs/assets/screenshots/mobile-chat-dark.png" width="31%" alt="深色对话中的文件改动与测试进度">
+</p>
+
+</details>
+
+可用选项取决于主机及 Codex App 实验性的 app-server 支持。使用 Plan 模式时，请同步更新主机和 App。详见[安卓客户端指南](APP/README.md)和[使用限制](#使用限制)。
 
 ## 桌面端使用
 
@@ -117,59 +149,16 @@ Mac 在 `Codex Remote.app` 的偏好设置中开启“登录时打开”。若�
 这三项设置只在主机窗口中修改。校验或保存失败时会保留输入。
 
 <details>
-<summary>查看连接配置界面</summary>
+<summary>查看 Windows 连接配置原型</summary>
 
 <p align="center">
-  <img src="docs/assets/screenshots/host-configuration.png" width="900" alt="Windows 连接配置：监听地址、端口、遮挡的口令与保存并重启服务">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/connection-settings-dark.png">
+    <img src="docs/assets/screenshots/connection-settings-light.png" width="100%" alt="Windows 连接配置原型，可编辑监听地址、端口和固定访问口令">
+  </picture>
 </p>
 
 </details>
-
-<a id="可以做什么"></a>
-
-## 功能一览
-
-Codex Remote 让安卓 APP 与电脑上的 Codex App 使用同一个后端，在两端继续同一个会话。
-
-| 场景 | 功能 |
-| --- | --- |
-| 管理电脑连接 | 原生窗口、托盘或菜单栏、登录自启动、连接配置与保存后重启服务 |
-| 连接手机 | 扫码连接、扫码添加或重新扫码；也支持粘贴完整链接和手动输入 |
-| 继续已有工作 | 浏览、筛选和搜索历史及归档会话。可在已有项目中或无项目时新建会话，也可在手机上选择电脑文件夹来新建项目 |
-| 跟进任务 | 实时回复与工具进展，执行中追加要求或停止，展开查看执行过程 |
-| 查看会话状态 | 执行中、完成、待审批、待补充信息等状态；完成结果未读标记按主机和会话保存在本机 |
-| 调整会话偏好 | 模型、思考强度和审核模式以主机实际支持与保存值为准 |
-| 先规划再执行 | 单次 Plan 模式、结构化计划卡片，确认后在同一会话开始执行或继续调整 |
-| 在手机确认操作 | 处理后端支持的命令、文件、权限审批，以及单选、多选、自由和私密补充回答 |
-| 发送与查看附件 | 每条消息最多 8 个附件，图片预览、文件卡片、文本预览和原件另存为 |
-| 切换多台主机 | 添加、编辑、删除和切换主机，使用系统安全存储，一次连接一台 |
-| 查看账户额度 | 周剩余额度、重置时间与账户信息，具体字段以 Codex App 后端实际返回为准 |
-| 适应不同屏幕 | 手机底部导航、宽屏双栏，可跟随系统或手动选择深浅色，查看并复制会话详情 |
-
-<details>
-<summary>查看更多手机界面</summary>
-
-<p align="center">
-  <img src="docs/assets/screenshots/conversation-dark.png" width="32%" alt="深色聊天界面">
-  &ensp;
-  <img src="docs/assets/screenshots/threads.png" width="32%" alt="项目筛选与会话列表">
-</p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/settings.png" width="32%" alt="会话设置：普通与 Plan 模式、模型、五档思考强度和审核权限">
-  &ensp;
-  <img src="docs/assets/screenshots/approval.png" width="32%" alt="手机处理命令审批">
-</p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/attachments.png" width="32%" alt="图片附件与文件卡片">
-  &ensp;
-  <img src="docs/assets/screenshots/thread-details.png" width="32%" alt="会话名称、项目与工作目录详情">
-</p>
-
-</details>
-
-本项目依赖 Codex App 实验性的 app-server 能力，桌面更新后可能需要适配。Plan 需要主机与 APP 同步更新，且后端支持相应协议；额度未提供时显示暂不可用。详细操作见[安卓客户端](APP/README.md)，支持边界见[使用限制](#使用限制)。
 
 ## 更新与排障
 

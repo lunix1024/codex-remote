@@ -3,52 +3,37 @@
 </p>
 
 <p align="center">
-  <img src="assets/brand/host-logo.png" width="96" height="96" alt="Codex Remote logo">
+  <img src="assets/brand/readme-logo.png" width="104" height="104" alt="Codex Remote pixel art antenna">
 </p>
 
 <h1 align="center">Codex Remote</h1>
 
-<h3 align="center">Step away from your computer. Keep working.</h3>
-
 <p align="center">
-  Use Codex App on your Windows PC or Mac from your Android phone.<br>
-  Read replies, add instructions, and handle approvals in the same conversation.
+  <strong>Continue a Codex conversation on your Android phone.</strong><br>
+  Scan a code on your PC or Mac to follow progress, review file changes, and approve commands.
 </p>
 
 <p align="center">
-  <img alt="Android 7.0 or later" src="https://img.shields.io/badge/Android-7.0%2B-6485AB?style=flat-square&logo=android&logoColor=white&labelColor=29394D">
-  <img alt="Windows host" src="https://img.shields.io/badge/Host-Windows-6485AB?style=flat-square&labelColor=29394D">
-  <img alt="macOS 13 or later host" src="https://img.shields.io/badge/Host-macOS%2013%2B-6485AB?style=flat-square&labelColor=29394D">
-  <img alt="Rust and Flutter" src="https://img.shields.io/badge/Rust%20%2B%20Flutter-6485AB?style=flat-square&labelColor=29394D">
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-6485AB?style=flat-square&labelColor=29394D"></a>
+  <img alt="Android 7.0+ ARM64" src="https://img.shields.io/badge/Android_7.0%2B-ARM64-6552ED?style=flat&logo=android&logoColor=white&labelColor=302B4A">
+  <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-6552ED?style=flat&labelColor=302B4A">
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-6552ED?style=flat&logo=apple&logoColor=white&labelColor=302B4A">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-6552ED?style=flat&labelColor=302B4A"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/lunix1024/codex-remote/releases">Download</a> · <a href="#getting-started">Get started</a> · <a href="#desktop-controls">Desktop controls</a> · <a href="#features">Features</a> · <a href="#faq">FAQ</a>
+  <a href="https://github.com/lunix1024/codex-remote/releases">Download</a> · <a href="#getting-started">Get started</a> · <a href="#features">Android features</a> · <a href="#desktop-controls">Desktop controls</a> · <a href="#faq">FAQ</a>
 </p>
 
 <p align="center">
-  <sub>An unofficial, community-developed tool for personal use, with no affiliation with OpenAI. Supports Android clients and Windows or macOS hosts.</sub>
-</p>
-
-<h3 align="center">Manage connections on your computer. Keep working on your phone.</h3>
-
-<p align="center">
-  <img src="docs/assets/screenshots/host-connection.png" width="900" alt="Windows desktop: service ready, connection QR code, address selection, and system tray controls">
-</p>
-
-<p align="center">Double-click to start, scan to connect, and keep the service running in the Windows system tray or Mac menu bar.</p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/mobile-inbox.png" width="31%" alt="Android conversation list with task status filters">
-  &ensp;
-  <img src="docs/assets/screenshots/mobile-chat.png" width="31%" alt="Live conversation with a file diff, test progress, and follow-up input">
-  &ensp;
-  <img src="docs/assets/screenshots/mobile-approval.png" width="31%" alt="Review a command, its purpose, and the working directory on Android">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/overview-dark.png">
+    <img src="docs/assets/screenshots/overview-light.png" width="100%" alt="The macOS host prototype with a pairing code beside the Android conversation list">
+  </picture>
 </p>
 
 <p align="center">
-  <sub>Actual application rendering with isolated demo data. QR codes, hosts, and conversation content are examples; the interface is shown in Chinese. <a href="docs/assets/screenshots/README.md">Screenshot versions and capture notes</a></sub>
+  <sub>Desktop and mobile prototypes with example data. Scan the code on your own computer to connect. <a href="docs/assets/screenshots/README.md">Image sources</a></sub><br>
+  <sub>An unofficial community project for personal use. Not affiliated with OpenAI.</sub>
 </p>
 
 ## Getting started
@@ -67,11 +52,58 @@ The universal Mac package includes Apple silicon and Intel builds. Testing so fa
 1. **Prepare the computer.** Initial sharing may require restarting Codex App. **If Codex is part of ChatGPT on your Mac, confirming a restart closes the entire ChatGPT application.** Finish or stop any running tasks first.
 2. **Start the host.** Double-click `codex-remote.exe` or `Codex Remote.app` and wait for **服务已就绪** (Service ready). The host asks for confirmation before restarting the desktop app. See [Connection states](#connection-states).
 3. **Choose an address.** Select a LAN or VPN address the phone can reach. For tunnels or port forwarding, use **自定义地址** (Custom address) to enter the external URL. The QR code updates with the address. Click it to enlarge.
-4. **Scan on the phone.** Install and open the APK, then select **扫码连接** (Scan to connect). To add another host, select **扫码添加** (Scan to add) on the **主机** (Hosts) tab. Successful connections are remembered and restored on later launches.
+4. **Scan on the phone.** Install and open the Android app, tap **扫码连接** (Scan to connect), and scan the QR code in the host window. The app remembers the computer and tries to reconnect on the next launch.
+
+To add another computer, go to **主机 → 扫码添加** (Hosts → Scan to add). If already connected, verify the target and tap **连接并切换** (Connect and switch). To refresh a saved connection, select the host and tap **重新扫码** (Rescan).
 
 Alternatively, select **复制连接链接** (Copy connection link) on the computer and paste it into **主机地址** (Host address) in the app. It extracts the address and access password. For manual entry, find the current password in `.runtime/access.txt`. New installations keep `.runtime/` in the user directory listed above. [Upgrades](#update-the-program) reuse the existing runtime directory.
 
 The host listens on all IPv4 interfaces on port `3210` by default. It serves the Android app API only. Scan the code or paste the link in the app.
+
+<a id="what-you-can-do"></a>
+
+## Features
+
+Open a conversation on your phone to see what Codex is doing on your computer. You can return to the list without stopping the task.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/android-dark.png">
+    <img src="docs/assets/screenshots/android-light.png" width="100%" alt="Android prototypes showing status filters, a live code diff, and a command approval">
+  </picture>
+</p>
+
+<p align="center"><sub>Android prototype · Conversation list · Live file changes · Command approval</sub></p>
+
+| In the app | What you can do |
+| --- | --- |
+| **会话** (Conversations) | Search by title or filter by project and status. **待处理** (Needs attention) includes approvals, questions, and results that need confirmation. Status filters apply to loaded conversations. |
+| **项目** (Projects) | Browse by folder, show conversations without a project, or add an existing folder from the computer. |
+| **＋** (New) | Choose the host, project, and conversation preferences before starting. |
+| **主机** (Hosts) | Scan, add, edit, switch, or remove computers. The app uses secure storage and connects to one host at a time. |
+| **设置** (Settings) | View available account limits and archived conversations. Choose light, dark, or system appearance. |
+
+**Inside a conversation**
+
+- **Follow progress.** Expand tool activity and file changes, add instructions while a task runs, or stop it. Completion markers are stored on your phone for each host and conversation.
+- **Review requests.** Check the command, reason, and working directory before deciding. Going back leaves the request pending. The app also handles file and permission approvals and follow-up questions.
+- **Set preferences.** Tap the model summary by the message box to choose a model, reasoning effort, and review permissions. Select Plan to review a proposed plan before starting work in the same conversation.
+- **Send attachments.** Attach up to eight files per message, preview images and text, or download originals. Wide screens show the list and conversation side by side.
+
+<details>
+<summary>View Android app screenshots of host management, a new conversation, and dark mode</summary>
+
+<p align="center">
+  <img src="docs/assets/screenshots/mobile-hosts.png" width="31%" alt="Saved hosts and scan to add">
+  &ensp;
+  <img src="docs/assets/screenshots/mobile-new.png" width="31%" alt="Choose a host, project, and preferences for a new conversation">
+  &ensp;
+  <img src="docs/assets/screenshots/mobile-chat-dark.png" width="31%" alt="Follow file edits and test progress in dark mode">
+</p>
+
+</details>
+
+Available controls depend on the host and the experimental Codex App server. Keep both devices up to date for Plan support. See the [Android guide](APP/README.md) and [limitations](#limitations).
 
 ## Desktop controls
 
@@ -117,59 +149,16 @@ Leaving the password blank generates a new one each time the service starts. Res
 Edit these three settings in the host window only. If validation or saving fails, your input stays in the form.
 
 <details>
-<summary>View the connection settings window</summary>
+<summary>Preview the Windows connection settings prototype</summary>
 
 <p align="center">
-  <img src="docs/assets/screenshots/host-configuration.png" width="900" alt="Windows connection settings: listen address, port, masked password, and Save and restart service">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/connection-settings-dark.png">
+    <img src="docs/assets/screenshots/connection-settings-light.png" width="100%" alt="Windows prototype with listen address, port, and optional fixed password">
+  </picture>
 </p>
 
 </details>
-
-<a id="what-you-can-do"></a>
-
-## Features
-
-Codex Remote connects the Android APP and desktop Codex App to the same backend, so you can continue the same conversation on either device.
-
-| Scenario | Features |
-| --- | --- |
-| Manage desktop connections | Native desktop window, system tray or menu bar, login startup, connection settings, and service restart |
-| Connect a phone | Scan to connect, add, or rescan a host; paste complete links or enter details manually |
-| Continue existing work | Browse and search past or archived conversations. Filter by project, start a conversation with or without a project, or choose a host folder from Android to create a project |
-| Follow tasks | Stream replies and tool activity, add instructions during execution, stop tasks, and expand execution details |
-| Check conversation status | Running, completed, awaiting approval or input; unread completion markers stored locally per host and conversation |
-| Adjust preferences | Models, reasoning efforts, and review modes follow the host's supported options and actual saved values |
-| Plan before execution | Single-use Plan mode and structured plan cards; start execution in the same conversation or keep refining |
-| Confirm actions | Handle supported command, file, and permission approvals, plus single-choice, multiple-choice, free-text, and private answers |
-| Work with attachments | Up to 8 attachments per message, image previews, file cards, text previews, and original downloads |
-| Switch hosts | Add, edit, delete, and switch hosts with system secure storage; connect to one host at a time |
-| View account limits | Weekly remaining quota, reset time, and account information, depending on what the Codex App backend returns |
-| Use different screens | Bottom navigation on phones, two columns on wide screens, system or manual theme selection, and copyable conversation details |
-
-<details>
-<summary>More phone screenshots</summary>
-
-<p align="center">
-  <img src="docs/assets/screenshots/conversation-dark.png" width="32%" alt="Conversation in dark mode">
-  &ensp;
-  <img src="docs/assets/screenshots/threads.png" width="32%" alt="Project filtering and conversation list">
-</p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/settings.png" width="32%" alt="Conversation settings with normal and Plan modes, model, five reasoning efforts, and review permissions">
-  &ensp;
-  <img src="docs/assets/screenshots/approval.png" width="32%" alt="Handling a command approval on the phone">
-</p>
-
-<p align="center">
-  <img src="docs/assets/screenshots/attachments.png" width="32%" alt="Image attachments and file cards">
-  &ensp;
-  <img src="docs/assets/screenshots/thread-details.png" width="32%" alt="Conversation name, project, and working directory">
-</p>
-
-</details>
-
-This project depends on Codex App's experimental app-server capabilities and may need adaptation after desktop updates. Plan requires matching host and APP updates plus backend protocol support. Quota is shown as unavailable when not provided. See the [Android guide](APP/README.md) for detailed controls and [Limitations](#limitations) for supported behavior.
 
 ## Updating and troubleshooting
 
