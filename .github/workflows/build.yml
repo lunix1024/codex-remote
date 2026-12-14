@@ -109,9 +109,13 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           flutter pub get --enforce-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          flutter test --no-pub test/windows_attachments_test.dart test/ui_test.dart test/host_management_test.dart
+          flutter test --no-pub test/windows_attachments_test.dart test/attachment_download_test.dart test/windows_typography_test.dart test/ui_test.dart test/host_management_test.dart
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           flutter build windows --release --no-pub
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # 使用 Flutter 已经选定的 Visual Studio 工具链，运行 Windows 原生保存测试。
+          $cmake = (Select-String -LiteralPath 'build/windows/x64/CMakeCache.txt' -Pattern '^CMAKE_COMMAND:INTERNAL=(.+)$').Matches.Groups[1].Value
+          & $cmake --build 'build/windows/x64' --config Release --target check_attachment_download
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python windows/package_portable.py
 

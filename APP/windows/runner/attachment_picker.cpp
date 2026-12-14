@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <wrl/client.h>
 
+#include "attachment_download.h"
 #include "utils.h"
 
 namespace {
@@ -77,7 +78,9 @@ void RegisterAttachmentPicker(flutter::BinaryMessenger* messenger, HWND owner) {
   flutter::MethodChannel<EncodableValue> channel(
       messenger, "dev.codexremote/attachments",
       &flutter::StandardMethodCodec::GetInstance());
-  channel.SetMethodCallHandler([owner](const auto& call, auto result) {
+  // 选取、粘贴和另存为共用 Dart 侧的同一个通道，重复注册会覆盖原有处理器。
+  auto downloads = MakeDownloadHandler(owner);
+  channel.SetMethodCallHandler([owner, downloads](const auto& call, auto result) {
     EncodableList paths;
     HRESULT hr;
     if (call.method_name() == "pickFiles") {
@@ -85,7 +88,7 @@ void RegisterAttachmentPicker(flutter::BinaryMessenger* messenger, HWND owner) {
     } else if (call.method_name() == "clipboardFiles") {
       hr = ClipboardFiles(owner, paths);
     } else {
-      result->NotImplemented();
+      downloads(call, std::move(result));
       return;
     }
     if (FAILED(hr)) {

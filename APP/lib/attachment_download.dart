@@ -8,7 +8,8 @@ import 'attachments.dart';
 abstract final class AttachmentDownload {
   static const channel = MethodChannel('dev.codexremote/attachments');
 
-  /// 缓存路径由原生层生成；保存时原生层再次校验仅允许本应用下载目录内的文件。
+  /// 先向当前平台申请临时文件。主机原件分块写入后，只把路径传回原生层，
+  /// 由原生层核实路径归属。用户选定的最终位置始终留在系统保存对话框一侧。
   static Future<String> createCache() async =>
       (await channel.invokeMethod<String>('createDownload'))!;
   static Future<void> releaseCache(String path) async {
@@ -17,7 +18,7 @@ abstract final class AttachmentDownload {
     } on PlatformException {
       /* 清理失败不改变下载结果，系统仍可回收私有缓存。 */
     } on MissingPluginException {
-      /* 非安卓测试环境不持有原生缓存。 */
+      /* 没有注册平台通道的测试环境不持有原生缓存。 */
     }
   }
 
@@ -46,7 +47,7 @@ abstract final class AttachmentDownload {
   }
 
   /// 主机附件使用真实路径的 basename，防止“架构示意”这类展示标签丢失文件扩展名。
-  /// 路径分隔符、控制字符和保留标点只作为文件名替换，不参与手机端路径拼接。
+  /// 路径分隔符、控制字符和保留标点仅替换为下划线，不参与客户端路径拼接。
   static String fileName(AttachmentSource source, String mime) {
     var name = source.kind == AttachmentKind.local
         ? attachmentName(source.path!)

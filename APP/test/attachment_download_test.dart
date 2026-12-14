@@ -20,6 +20,7 @@ void main() {
   late Workbench w;
   late Directory cache;
   var cacheIndex = 0;
+  var releasedCaches = 0;
   int? largeSize;
   final saves = <Map<Object?, Object?>>[];
   late Completer<bool> saveReply;
@@ -40,6 +41,7 @@ void main() {
     downloads = 0;
     largeSize = null;
     cacheIndex = 0;
+    releasedCaches = 0;
     cache = await Directory.systemTemp.createTemp("download-test-");
     cookieSeen = false;
     failDownload = false;
@@ -102,6 +104,7 @@ void main() {
           if (call.method == 'releaseDownload') {
             final file = File(call.arguments['path'] as String);
             if (await file.exists()) await file.delete();
+            releasedCaches++;
             return null;
           }
           expect(call.method, 'save');
@@ -144,6 +147,23 @@ void main() {
     expect(find.text('中文 需求.pdf'), findsOneWidget);
   }
 
+  // 提示在 catch 内显示，清理在 finally 中异步执行。过渡动画还可能保留旧的
+  // “下载”标签，因此先等每次申请的缓存都释放，再核对磁盘内容及按钮状态。
+  Future<void> expectReleased(WidgetTester tester, int expected) async {
+    expect(cacheIndex, expected);
+    final download = find.descendant(
+      of: find.byType(AppBar),
+      matching: find.bySubtype<TextButton>(),
+    );
+    await until(
+      tester,
+      () =>
+          releasedCaches == expected &&
+          tester.widget<TextButton>(download).onPressed != null,
+    );
+    expect(await tester.runAsync(() => cache.list().isEmpty), isTrue);
+  }
+
   testWidgets('不支持预览的 PDF 可下载原始字节，取消不报错且可重试', (tester) async {
     await open(tester);
     await tester.tap(find.text('下载'));
@@ -163,11 +183,7 @@ void main() {
     await tester.pump();
     expect(downloads, 1);
     saveReply.complete(false);
-    // 状态过渡可能短暂保留旧标签；等待真正可点击的下载入口，避免取消后的竞态。
-    await until(
-      tester,
-      () => find.text('下载').hitTestable().evaluate().isNotEmpty,
-    );
+    await expectReleased(tester, 1);
     await tester.pumpAndSettle();
     expect(find.text('已保存到所选位置'), findsNothing);
     expect(find.textContaining('下载失败'), findsNothing);
@@ -176,6 +192,7 @@ void main() {
     await until(tester, () => saves.length == 2);
     saveReply.complete(true);
     await until(tester, () => find.text('已保存到所选位置').evaluate().isNotEmpty);
+    await expectReleased(tester, 2);
     await tester.pumpAndSettle();
     expect(downloads, 2);
     expect(find.text('已保存到所选位置'), findsOneWidget);
@@ -192,6 +209,8 @@ void main() {
       () => find.textContaining('下载失败').evaluate().isNotEmpty,
     );
     expect(saves, isEmpty);
+    await expectReleased(tester, 1);
+    await tester.pumpAndSettle();
     expect(find.text('下载'), findsOneWidget);
     // 清理上一条提示，再验证原生保存失败不会泄漏平台异常的内部编号。
     ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
@@ -201,7 +220,7 @@ void main() {
     await tester.tap(find.text('下载'));
     await until(tester, () => find.text('下载失败：文件保存失败').evaluate().isNotEmpty);
     expect(find.textContaining('PlatformException'), findsNothing);
-    expect(find.text('下载'), findsOneWidget);
+    await expectReleased(tester, 2);
     w.api!.close();
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -230,9 +249,28 @@ void main() {
     );
     saveReply.complete(true);
     await until(tester, () => find.text('已保存到所选位置').evaluate().isNotEmpty);
-    expect(await tester.runAsync(() => cache.list().isEmpty), isTrue);
+    await expectReleased(tester, 1);
     w.api!.close();
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('内联图片直接传递原件字节，系统另存为无需主机缓存路径', () async {
+    // Windows 原生通道有两种输入。主机 PDF 走路径，已在内存中的原图走字节。
+    // 包含零字节和高位字节，避免误把二进制内容当成字符串处理。
+    const inline = AttachmentSource(AttachmentKind.data, '截图', image: true);
+    final bytes = Uint8List.fromList([137, 80, 78, 71, 0, 255]);
+    saveReply.complete(true);
+    final saved = await AttachmentDownload.save(
+      inline,
+      FilePayload(bytes: bytes, mime: 'image/png', originalSize: bytes.length),
+    );
+    expect(saved, isTrue);
+    expect(saves.single['name'], '截图.png');
+    expect(saves.single['mime'], 'image/png');
+    expect(saves.single['bytes'], orderedEquals(bytes));
+    expect(saves.single.containsKey('path'), isFalse);
+    expect(cacheIndex, 0);
+    expect(downloads, 0);
   });
 
   test('文件名保留真实扩展名，内联图片补后缀，拒绝把压缩图保存为原件', () async {

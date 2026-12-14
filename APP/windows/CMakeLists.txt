@@ -53,6 +53,9 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
+# 原生回归只在显式请求 check_attachment_download 时运行。普通发布构建及
+# 便携包仍只包含客户端，无需在用户电脑上部署测试程序。
+add_subdirectory("test")
 
 
 # Generated plugin build rules, which manage building the plugins and adding
