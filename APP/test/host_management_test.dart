@@ -93,6 +93,22 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets(
+    'Windows 主机页保留手动添加并隐藏扫码入口',
+    (tester) async {
+      await mount(
+        tester,
+        await create(),
+        size: const Size(1280, 720),
+        onConnected: () {},
+      );
+      expect(find.text('手动添加').hitTestable(), findsOneWidget);
+      expect(find.byIcon(Icons.qr_code_scanner), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
   testWidgets('首页电脑图标与主机管理入口在大字号下保留单行名称', (tester) async {
     final w = await create();
     for (final scale in [1.0, 1.6, 2.4]) {

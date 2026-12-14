@@ -158,7 +158,8 @@ class _HostManagementState extends State<_HostManagement> {
                 const SizedBox(height: 12),
                 for (final option in [
                   ('edit', Icons.edit_outlined, '编辑'),
-                  ('scan', Icons.qr_code_scanner, '重新扫码'),
+                  if (supportsConnectionScan)
+                    ('scan', Icons.qr_code_scanner, '重新扫码'),
                   if (current) ('logout', Icons.logout_rounded, '退出登录'),
                   ('delete', Icons.delete_outline_rounded, '删除'),
                 ])
@@ -287,12 +288,14 @@ class _HostManagementState extends State<_HostManagement> {
                 child: Text(error, style: TextStyle(color: colors.error)),
               ),
             const SizedBox(height: 22),
-            FilledButton.icon(
-              onPressed: busy ? null : scan,
-              icon: const Icon(Icons.qr_code_scanner, size: 20),
-              label: const Text('扫码添加'),
-            ),
-            const SizedBox(height: 10),
+            if (supportsConnectionScan) ...[
+              FilledButton.icon(
+                onPressed: busy ? null : scan,
+                icon: const Icon(Icons.qr_code_scanner, size: 20),
+                label: const Text('扫码添加'),
+              ),
+              const SizedBox(height: 10),
+            ],
             OutlinedButton(
               onPressed: busy ? null : () => edit(),
               style: OutlinedButton.styleFrom(
@@ -348,7 +351,7 @@ class _HostManagementState extends State<_HostManagement> {
               final actions = Wrap(
                 alignment: WrapAlignment.end,
                 spacing: 4,
-                children: [add, scanButton],
+                children: [add, if (supportsConnectionScan) scanButton],
               );
               if (constraints.maxWidth < 104 * scale + 208 * scale) {
                 return Column(

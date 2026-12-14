@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -7,6 +8,9 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'api.dart';
 import 'connection_store.dart';
 import 'workbench.dart';
+
+bool get supportsConnectionScan =>
+    defaultTargetPlatform != TargetPlatform.windows;
 
 /// 首次连接、主机管理和失效更新共用同一个扫码流程。
 /// 页面只把验证成功的连接交给工作台，不把二维码原文放入提示、日志或普通偏好。

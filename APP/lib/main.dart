@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io' show PathAccessException, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import 'api.dart';
 import 'host_management.dart';
@@ -21,15 +23,32 @@ export 'ui/workspace_home.dart' show ThreadList;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(
-    RemoteApp(workbench: Workbench(await SharedPreferences.getInstance())),
-  );
+  runApp(await createRemoteApp());
+}
+
+Future<RemoteApp> createRemoteApp() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    return RemoteApp(workbench: Workbench(prefs));
+  } on PathAccessException {
+    if (!Platform.isWindows) rethrow;
+    // 受限账户可能无法创建 Roaming 目录。仅普通偏好降级，凭据仍由安全存储管理。
+    SharedPreferencesStorePlatform.instance =
+        InMemorySharedPreferencesStore.empty();
+    final prefs = await SharedPreferences.getInstance();
+    return RemoteApp(workbench: Workbench(prefs), temporaryPreferences: true);
+  }
 }
 
 /// 主题偏好按设备保存，不随主机切换。没有记录时沿用 Android 的系统设置。
 class RemoteApp extends StatefulWidget {
-  const RemoteApp({super.key, required this.workbench});
+  const RemoteApp({
+    super.key,
+    required this.workbench,
+    this.temporaryPreferences = false,
+  });
   final Workbench workbench;
+  final bool temporaryPreferences;
   @override
   State<RemoteApp> createState() => _RemoteAppState();
 }
@@ -63,8 +82,26 @@ class _RemoteAppState extends State<RemoteApp> {
     themeMode: mode,
     theme: RemoteTheme.build(Brightness.light),
     darkTheme: RemoteTheme.build(Brightness.dark),
-    builder: (context, child) =>
-        RemoteMotionHost(child: RemoteBackdrop(child: child!)),
+    builder: (context, child) {
+      final content = RemoteMotionHost(child: RemoteBackdrop(child: child!));
+      if (!widget.temporaryPreferences) return content;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Material(
+            color: Theme.of(context).colorScheme.secondaryContainer,
+            child: const Padding(
+              padding: EdgeInsets.all(8),
+              child: Text(
+                '无法访问配置目录。关闭窗口后，草稿、已读记录和偏好设置将丢失。',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ),
+          Expanded(child: content),
+        ],
+      );
+    },
     home: Workspace(
       workbench: widget.workbench,
       themeMode: mode,
@@ -434,18 +471,21 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 10),
                 const Text('连接你的主机，让工作继续。'),
                 const SizedBox(height: 24),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: widget.w.loginBusy || widget.w.hostBusy
-                        ? null
-                        : () => showScanConnection(context, widget.w),
-                    icon: const Icon(Icons.qr_code_scanner),
-                    label: const Text('扫码连接'),
+                if (supportsConnectionScan) ...[
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: widget.w.loginBusy || widget.w.hostBusy
+                          ? null
+                          : () => showScanConnection(context, widget.w),
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('扫码连接'),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 16),
-                const Text('或手动输入／粘贴连接链接'),
+                  const SizedBox(height: 16),
+                  const Text('或手动输入／粘贴连接链接'),
+                ] else
+                  const Text('手动输入／粘贴连接链接'),
                 const SizedBox(height: 36),
                 // 手动登录与扫码共享同一个验证入口，键盘弹出时整页可滚动。
                 Container(

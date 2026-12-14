@@ -12,6 +12,7 @@ import 'workbench.dart';
 import 'requests.dart';
 import 'chat_questions.dart';
 import 'attachments.dart';
+import 'outgoing_attachment.dart';
 import 'user_message.dart';
 import 'image_preview.dart';
 import 'session_settings.dart';
@@ -23,6 +24,18 @@ import 'ui/components/attachment_tile.dart';
 import 'ui/components/execution_status_bar.dart';
 import 'ui/motion/remote_motion.dart';
 export 'attachments.dart' show hostPath;
+
+/// 保留 EditableText 的粘贴动作，普通文本仍沿用系统的选区和撤销处理。
+class _ComposerPasteAction extends Action<PasteTextIntent> {
+  _ComposerPasteAction(this.paste);
+  final Future<void> Function(VoidCallback pasteText) paste;
+
+  @override
+  void invoke(PasteTextIntent intent) {
+    final original = callingAction;
+    unawaited(paste(() => original?.invoke(intent)));
+  }
+}
 
 /// 对话列表保存滚动位置；只有用户接近底部时才跟随流式回复，阅读历史不会被抢走。
 class Conversation extends StatefulWidget {
@@ -626,6 +639,62 @@ class _ConversationState extends State<Conversation> {
     );
   }
 
+  Future<void> _paste(VoidCallback pasteText) async {
+    final generation = _threadGeneration;
+    final w = widget.w;
+    final thread = w.selected?['id'];
+    final host = w.address;
+    bool current() =>
+        mounted &&
+        generation == _threadGeneration &&
+        host == w.address &&
+        thread == w.selected?['id'] &&
+        _inputFocus.hasFocus;
+    try {
+      final paths = await AttachmentPicker.clipboardFiles();
+      if (!current()) return;
+      if (paths.isEmpty) {
+        pasteText();
+      } else {
+        await w.pickAttachments(images: false, pastedPaths: paths);
+      }
+    } on PlatformException {
+      if (!current()) return;
+      w.notice = '暂时无法读取剪贴板，请重试。';
+      w.emit();
+    }
+  }
+
+  Widget _composerMenu(BuildContext context, EditableTextState state) {
+    if (!AttachmentPicker.windows) {
+      return AdaptiveTextSelectionToolbar.editableText(
+        editableTextState: state,
+      );
+    }
+    // 仅复制了文件时 Flutter 默认不提供“粘贴”。
+    final buttons = state.contextMenuButtonItems.toList();
+    final index = buttons.indexWhere(
+      (item) => item.type == ContextMenuButtonType.paste,
+    );
+    final paste = ContextMenuButtonItem(
+      type: ContextMenuButtonType.paste,
+      label: '粘贴',
+      onPressed: () {
+        state.hideToolbar();
+        unawaited(_paste(() => state.pasteText(SelectionChangedCause.toolbar)));
+      },
+    );
+    if (index < 0) {
+      buttons.insert(0, paste);
+    } else {
+      buttons[index] = paste;
+    }
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: state.contextMenuAnchors,
+      buttonItems: buttons,
+    );
+  }
+
   /// 编辑区先给文字与附件一整行，模型和发送按钮共享下一行，窄屏也不挤占输入宽度。
   Widget _composer(Workbench w, bool compact) {
     final scheme = Theme.of(context).colorScheme;
@@ -675,38 +744,47 @@ class _ConversationState extends State<Conversation> {
               ),
             ),
           ),
-          TextField(
-            controller: input,
-            focusNode: _inputFocus,
-            minLines: 1,
-            maxLines: compact ? 2 : 5,
-            maxLength: 50000,
-            onChanged: w.setDraft,
-            decoration: InputDecoration(
-              counterText: '',
-              hintText: w.active
-                  ? w.capable('steer')
-                        ? '追加要求…'
-                        : '任务完成后发送…'
-                  : w.planning
-                  ? '描述需求，先制定计划…'
-                  : '给 Codex 发送消息…',
-              hintMaxLines: 1,
-              filled: false,
-              isDense: true,
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 9,
+          Actions(
+            actions: {
+              if (AttachmentPicker.windows)
+                PasteTextIntent: _ComposerPasteAction(_paste),
+            },
+            child: TextField(
+              contextMenuBuilder: _composerMenu,
+              controller: input,
+              focusNode: _inputFocus,
+              minLines: 1,
+              maxLines: compact ? 2 : 5,
+              maxLength: 50000,
+              onChanged: w.setDraft,
+              decoration: InputDecoration(
+                counterText: '',
+                hintText: w.active
+                    ? w.capable('steer')
+                          ? '追加要求…'
+                          : '任务完成后发送…'
+                    : w.planning
+                    ? '描述需求，先制定计划…'
+                    : '给 Codex 发送消息…',
+                hintMaxLines: 1,
+                filled: false,
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
               ),
             ),
           ),
           Row(
             children: [
               IconButton(
-                tooltip: '选择附件',
+                tooltip: AttachmentPicker.windows
+                    ? '选择文件（也可按 Ctrl+V 粘贴文件）'
+                    : '选择附件',
                 onPressed:
                     w.canWrite && !w.preparingSend && !w.pickingAttachments
                     ? () => _chooseAttachment(context, w)
@@ -823,6 +901,10 @@ class _ConversationState extends State<Conversation> {
   }
 
   Future<void> _chooseAttachment(BuildContext context, Workbench w) async {
+    if (AttachmentPicker.windows) {
+      await w.pickAttachments(images: false);
+      return;
+    }
     final images = await showRemoteSheet<bool>(
       context: context,
       builder: (context) => SafeArea(

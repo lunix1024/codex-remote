@@ -976,7 +976,10 @@ class Workbench extends ChangeNotifier {
   }
 
   /// 捕获主机与会话世代，选择器返回时不会把其他会话的附件混进当前草稿。
-  Future<void> pickAttachments({required bool images}) async {
+  Future<void> pickAttachments({
+    required bool images,
+    List<String>? pastedPaths,
+  }) async {
     if (!canWrite || !capable('send') || pickingAttachments || preparingSend) {
       return;
     }
@@ -989,8 +992,14 @@ class Workbench extends ChangeNotifier {
     pickingAttachments = true;
     emit();
     try {
-      final picked = await AttachmentPicker.pick(images: images);
-      if (generation != _session || selected?['id'] != thread) {
+      final result = await AttachmentPicker.pick(
+        images: images,
+        room: maxOutgoingAttachments - draftAttachments.length,
+        pastedPaths: pastedPaths,
+      );
+      final picked = result.files;
+      if (picked.isEmpty) return;
+      if (_disposed || generation != _session || selected?['id'] != thread) {
         unawaited(
           AttachmentPicker.release(
             picked.map((file) => file['path'].toString()).toList(),
@@ -1008,7 +1017,7 @@ class Workbench extends ChangeNotifier {
       if (accepted.any((file) => file.size > largeAttachmentThreshold)) {
         notice = '已添加超过 20 MiB 的附件，上传可能需要较长时间，请留意流量和存储空间。';
       }
-      if (picked.length > room) {
+      if (result.overflow || picked.length > room) {
         notice = '一条消息最多附加 8 个文件，多余文件未添加。';
         unawaited(
           AttachmentPicker.release(

@@ -16,7 +16,7 @@
 | --- | --- |
 | `codex-remote.exe` | Windows x64 主机程序，含原生界面和 App 接口服务 |
 | `codex-remote-macos-universal.zip` | macOS 13 及以上通用包，解压得到 `Codex Remote.app`，包含 arm64 和 x86_64 |
-| `codex-remote.apk` | 仅支持 ARM64（arm64-v8a）的安卓安装包 |
+| `codex-remote-client.apk` | 仅支持 ARM64（arm64-v8a）的安卓安装包 |
 | `SHA256SUMS.txt` | Release 附件的完整性校验值 |
 
 ## 统一版本与发布
@@ -54,7 +54,7 @@ GitHub 先运行版本脚本测试与只读检查。任意清单、锁文件或�
 
 ## 安卓正式签名
 
-工作流使用 `flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi`，仅构建 `app-arm64-v8a-release.apk`，发布时统一命名为 `codex-remote.apk`。当前 Flutter 工具链为 ARM64 分包的内部构建编号加 2000，例如 `+14` 对应 APK 版本码 `2014`。为保证覆盖升级，请沿用同一签名和分包方式，并使用更大的内部编号。
+工作流使用 `flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi`，仅构建 `app-arm64-v8a-release.apk`，发布时统一命名为 `codex-remote-client.apk`。当前 Flutter 工具链为 ARM64 分包的内部构建编号加 2000，例如 `+14` 对应 APK 版本码 `2014`。为保证覆盖升级，请沿用同一签名和分包方式，并使用更大的内部编号。
 
 仓库 Settings → Secrets and variables → Actions 中配置以下四个 Repository secrets：
 

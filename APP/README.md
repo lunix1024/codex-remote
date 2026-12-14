@@ -1,8 +1,19 @@
-# Codex Remote 安卓客户端
+# Codex Remote Flutter 客户端
 
-安卓 App 使用 Flutter，直接连接 Windows 或 macOS 主机的 Rust HTTP / SSE 接口。扫码连接、登录和会话操作都在 App 内完成。
+Android 和 Windows 客户端共用 Flutter 界面，直接连接 Windows 或 macOS 主机的 Rust HTTP / SSE 接口。
 
-## 使用
+## Windows 客户端试用
+
+1. 在主机上启动 `codex-remote.exe`，等待服务就绪，复制客户端可访问的连接链接。
+2. 双击 `codex_remote_client-1.0.0-windows-x64.msi`，按提示为当前用户安装，然后从开始菜单打开 **Codex Remote Client**。卸载时在 Windows 设置的「应用 → 已安装的应用」中找到同名客户端。若使用便携 ZIP，请完整解压，保留 DLL 和 `data` 目录，运行 `codex_remote_client.exe`。
+3. 在「主机地址」中粘贴连接链接，确认地址和口令后点击「连接主机」。也可以分别输入地址和口令。Windows 版暂不支持摄像头扫码和将收到的附件另存到本机。
+4. 点击消息输入框旁的「＋」可多选文件。也可以在资源管理器中复制文件，然后在消息框里按 Ctrl+V 或右键粘贴。每条消息最多添加 8 个文件，点击发送后才会上传。
+
+在 Windows x64 上自行构建时，安装 Flutter 和带「使用 C++ 的桌面开发」工作负载的 Visual Studio 2022。在 `APP` 目录运行 `build-windows.cmd`，产物位于 `build\windows\x64\runner\Release\`。如果 Flutter 提示无法创建符号链接，可在 Windows 设置中开启开发人员模式后重试。
+
+如需生成单文件安装包，请另备 64 位 Python 3.12（使用其内置的 `msilib`），在 `APP` 目录运行 `build-windows.cmd msi`。已有 Release 构建时也可直接运行 `python windows/package_msi.py`。安装包输出到仓库的 `dist` 目录，安装客户端的电脑无需 Python 或 Flutter。
+
+## Android 使用
 
 从 [GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 下载与主机同版本的 APK，适用于 Android 7.0（API 24）及以上且支持 ARM64（arm64-v8a）的设备。自行构建的正式包见[构建和检查](#构建和检查)。
 

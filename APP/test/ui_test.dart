@@ -7,39 +7,82 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:codex_remote/main.dart';
 import 'package:codex_remote/ui/components/brand_mark.dart';
 import 'package:codex_remote/workbench.dart';
 
+class _DeniedPreferences extends InMemorySharedPreferencesStore {
+  _DeniedPreferences() : super.empty();
+
+  @override
+  Future<Map<String, Object>> getAll() async =>
+      throw const PathAccessException('Roaming', OSError('Access denied', 5));
+}
+
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
-  testWidgets('粘贴登录链接立即拆分地址和 Token 并覆盖旧口令', (tester) async {
-    SharedPreferences.setMockInitialValues({});
-    final w = Workbench(await SharedPreferences.getInstance());
-    addTearDown(w.dispose);
-    // 只渲染登录页，不访问真实主机；从控件输入验证实际粘贴使用的 onChanged 路径。
-    await tester.pumpWidget(MaterialApp(home: LoginPage(w: w)));
-    final fields = find.byType(TextField);
-    const token = ' 中文 &+?#%= /2026 ';
-    final encoded = Uri(queryParameters: {'token': token}).query;
-    await tester.enterText(fields.at(1), '旧口令');
-    for (final separator in ['#', '?']) {
-      await tester.enterText(
-        fields.at(0),
-        'http://192.168.1.10:3210/$separator$encoded',
-      );
-      await tester.pump();
-      expect(
-        tester.widget<TextField>(fields.at(0)).controller!.text,
-        'http://192.168.1.10:3210/',
-      );
+  testWidgets(
+    'Windows 配置目录不可写时仍可打开登录页并提示临时状态',
+    (tester) async {
+      final original = SharedPreferencesStorePlatform.instance;
+      addTearDown(() {
+        SharedPreferences.resetStatic();
+        SharedPreferencesStorePlatform.instance = original;
+      });
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = _DeniedPreferences();
+      final app = await createRemoteApp();
+      await tester.pumpWidget(app);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('无法访问配置目录'), findsOneWidget);
+      expect(find.text('连接主机'), findsOneWidget);
+      expect(find.byIcon(Icons.qr_code_scanner), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !Platform.isWindows,
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+  testWidgets(
+    '粘贴登录链接立即拆分地址和 Token 并覆盖旧口令',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final w = Workbench(await SharedPreferences.getInstance());
+      addTearDown(w.dispose);
+      // 只渲染登录页，不访问真实主机；从控件输入验证实际粘贴使用的 onChanged 路径。
+      await tester.pumpWidget(MaterialApp(home: LoginPage(w: w)));
+      final windows =
+          Theme.of(tester.element(find.byType(LoginPage))).platform ==
+          TargetPlatform.windows;
+      expect(find.text('扫码连接'), windows ? findsNothing : findsOneWidget);
+      expect(find.text('连接主机'), findsOneWidget);
+      final fields = find.byType(TextField);
+      const token = ' 中文 &+?#%= /2026 ';
+      final encoded = Uri(queryParameters: {'token': token}).query;
+      await tester.enterText(fields.at(1), '旧口令');
+      for (final separator in ['#', '?']) {
+        await tester.enterText(
+          fields.at(0),
+          'http://192.168.1.10:3210/$separator$encoded',
+        );
+        await tester.pump();
+        expect(
+          tester.widget<TextField>(fields.at(0)).controller!.text,
+          'http://192.168.1.10:3210/',
+        );
+        expect(tester.widget<TextField>(fields.at(1)).controller!.text, token);
+      }
+      await tester.enterText(fields.at(0), 'http://10.8.0.2:3210/');
       expect(tester.widget<TextField>(fields.at(1)).controller!.text, token);
-    }
-    await tester.enterText(fields.at(0), 'http://10.8.0.2:3210/');
-    expect(tester.widget<TextField>(fields.at(1)).controller!.text, token);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
+  );
 
   testWidgets('会话顶部显示按工作目录匹配的项目名称', (tester) async {
     SharedPreferences.setMockInitialValues({});
