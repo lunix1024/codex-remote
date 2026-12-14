@@ -9,8 +9,8 @@
 <h1 align="center">Codex Remote</h1>
 
 <p align="center">
-  <strong>Continue a Codex conversation on your Android phone.</strong><br>
-  Scan a code on your PC or Mac to follow progress, review file changes, and approve commands.
+  <strong>Continue a Codex conversation on Android or another Windows PC.</strong><br>
+  Connect to the PC or Mac running Codex to follow progress, review file changes, and approve commands.
 </p>
 
 <p align="center">
@@ -38,7 +38,7 @@
 
 ## Getting started
 
-Download the host for your operating system and the matching Android APK from [GitHub Releases](https://github.com/lunix1024/codex-remote/releases). Development builds are available from [GitHub Actions](https://github.com/lunix1024/codex-remote/actions), or you can [build from source](#building-from-source).
+Download the host for the computer running Codex and a matching client for your phone or second Windows PC from [GitHub Releases](https://github.com/lunix1024/codex-remote/releases). Development builds are available from [GitHub Actions](https://github.com/lunix1024/codex-remote/actions), or you can [build from source](#building-from-source).
 
 Sign in to a compatible Codex App on your computer. Your phone needs **Android 7.0 (API 24) or later with ARM64 (arm64-v8a) support**. The host uses the backend included with Codex App, so you can run it without a separate Codex CLI installation.
 
@@ -47,18 +47,23 @@ Sign in to a compatible Codex App on your computer. Your phone needs **Android 7
 | Windows x64 | Keep `codex-remote.exe` in a stable location | `%APPDATA%\Codex Remote\` |
 | macOS 13 or later | Unzip `codex-remote-macos-universal.zip` and drag `Codex Remote.app` to Applications | `~/Library/Application Support/Codex Remote/` |
 
+| Client | Download and connect |
+| --- | --- |
+| Windows x64 | Extract the entire `codex-remote-client-windows-x64.zip` archive, run `codex_remote_client.exe`, and paste the host link. |
+| Android 7.0+ ARM64 | Install `codex-remote-client.apk`, then scan the QR code or paste the host link. |
+
 The universal Mac package includes Apple silicon and Intel builds. Testing so far covers Apple silicon. The app has an ad hoc signature and has not been notarized by Apple. If macOS blocks the downloaded app, you can [build it locally](#macos).
 
 1. **Prepare the computer.** Initial sharing may require restarting Codex App. **If Codex is part of ChatGPT on your Mac, confirming a restart closes the entire ChatGPT application.** Finish or stop any running tasks first.
 2. **Start the host.** Double-click `codex-remote.exe` or `Codex Remote.app` and wait for **服务已就绪** (Service ready). The host asks for confirmation before restarting the desktop app. See [Connection states](#connection-states).
 3. **Choose an address.** Select a LAN or VPN address the phone can reach. For tunnels or port forwarding, use **自定义地址** (Custom address) to enter the external URL. The QR code updates with the address. Click it to enlarge.
-4. **Scan on the phone.** Install and open the Android app, tap **扫码连接** (Scan to connect), and scan the QR code in the host window. The app remembers the computer and tries to reconnect on the next launch.
+4. **Connect the client.** On Android, tap **扫码连接** (Scan to connect) and scan the QR code in the host window. On Windows, paste the host link into **主机地址** (Host address) and click **连接主机** (Connect). The client remembers the computer and tries to reconnect on the next launch.
 
 To add another computer, go to **主机 → 扫码添加** (Hosts → Scan to add). If already connected, verify the target and tap **连接并切换** (Connect and switch). To refresh a saved connection, select the host and tap **重新扫码** (Rescan).
 
 Alternatively, select **复制连接链接** (Copy connection link) on the computer and paste it into **主机地址** (Host address) in the app. It extracts the address and access password. For manual entry, find the current password in `.runtime/access.txt`. New installations keep `.runtime/` in the user directory listed above. [Upgrades](#update-the-program) reuse the existing runtime directory.
 
-The host listens on all IPv4 interfaces on port `3210` by default. It serves the Android app API only. Scan the code or paste the link in the app.
+The host listens on all IPv4 interfaces on port `3210` by default. It serves the API used by the Android and Windows clients.
 
 <a id="what-you-can-do"></a>
 
@@ -297,7 +302,7 @@ Host settings and runtime data can contain passwords, connection tokens, and log
 
 ## Building from source
 
-GitHub Actions builds the Windows EXE, universal macOS ZIP, and signed Android APK only when you run the workflow manually or push a version tag beginning with `v`. Download manual builds from Actions. Tag pushes publish a GitHub Release once all three builds succeed. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
+GitHub Actions builds the Windows host EXE, universal macOS host ZIP, portable Windows client ZIP, and signed Android APK only when you run the workflow manually or push a version tag beginning with `v`. Download manual builds from Actions. Tag pushes publish a GitHub Release with a download guide once all four builds succeed. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
 
 The root `VERSION` file manages versions across all components. With Python 3.11+, run `python scripts/version.py <new-version>` (replace the placeholder with the intended version) to update the host, Android app, and Cargo lockfile while maintaining Android's internal build number. Run `python scripts/version.py --check` before a release.
 
@@ -330,7 +335,7 @@ Then double-click `codex-remote.exe` in the project root. Build tools are not ne
 | Directory | Contents |
 | --- | --- |
 | `src/` | Rust host, shared adapter, HTTP APIs, authentication, and Win32 and AppKit interfaces |
-| `APP/` | Flutter Android client, build instructions, and protocol tests |
+| `APP/` | Flutter Android and Windows clients, build instructions, and protocol tests |
 | `tests/`, `examples/` | Integration tests and shared backend/desktop verification |
 | `verification/windows-gui/` | Windows launch, single-instance restore, and tray verification tools |
 | `docs/` | Flows, implementation notes, and verification records |
@@ -352,7 +357,7 @@ The linked guides are currently in Chinese.
 - [System flow](docs/整体流程图.md): GUI startup, processes, shared connections, and data ownership.
 - [Windows GUI verification](verification/windows-gui/README.md): launch, single-instance restore, and tray tools.
 - [Acceptance record](docs/首版验收记录.md): automated checks, integration checks, and uncovered cases.
-- [GitHub build automation](docs/GitHub自动打包.md): Windows EXE, universal macOS package, signed APK, and release configuration.
+- [GitHub build automation](docs/GitHub自动打包.md): Windows and macOS hosts, Windows and Android clients, and release configuration.
 - [Open-source integration references](docs/开源接入参考.md): design sources and pinned commits.
 
 ## License

@@ -7,6 +7,9 @@ call flutter precache --windows || goto failed
 call flutter pub get || goto failed
 call flutter build windows --release --no-pub || goto failed
 echo Built codex_remote_client.exe. Keep the EXE, DLLs and data folder together.
+if /i "%~1"=="zip" (
+    python windows\package_portable.py || goto failed
+)
 if /i "%~1"=="msi" (
     python windows\package_msi.py || goto failed
 )

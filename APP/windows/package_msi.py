@@ -1,47 +1,20 @@
 """Build a per-user Windows x64 MSI with Python 3.12 x64 and Windows Installer."""
 import argparse
 import ctypes
-import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 import uuid
 
 import msilib as m
 from msilib import schema, sequence, add_data
 
-APP = Path(__file__).resolve().parents[1]
+from package_portable import APP, EXE, payload
+
 NAME = "Codex Remote Client"
-EXE = "codex_remote_client.exe"
 UPGRADE = "{1158CC36-770B-47C3-91DB-394B0571E83E}"
 INSTALL_KEY = r"Software\lunix1024\Codex Remote Client\Install"
 ICON = APP / "windows/runner/resources/app_icon.ico"
-CRT = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
-
-
-def payload(folder):
-    required = [EXE, "flutter_windows.dll", "flutter_secure_storage_windows_plugin.dll",
-                "url_launcher_windows_plugin.dll", "data/app.so", "data/icudtl.dat",
-                "data/flutter_assets/AssetManifest.bin"]
-    for name in required:
-        if not (folder / name).is_file():
-            raise FileNotFoundError(folder / name)
-    files = {f.relative_to(folder): f for f in folder.rglob("*")
-             if f.is_file() and f.suffix.lower() not in (".lib", ".exp", ".pdb")
-             and (f.suffix.lower() != ".exe" or f.name == EXE)}
-    if not all(Path(name) in files for name in CRT):
-        vswhere = Path(os.environ["SystemDrive"] + "/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe")
-        vs = subprocess.check_output([str(vswhere), "-latest", "-products", "*",
-                                      "-property", "installationPath"], text=True).strip()
-        redistributables = Path(vs) / "VC/Redist/MSVC"
-        runtime = max(redistributables.glob("*/x64/Microsoft.VC*.CRT"),
-                      key=lambda p: tuple(map(int, p.parts[-3].split("."))))
-        for name in CRT:
-            files.setdefault(Path(name), runtime / name)
-    files[Path("LICENSE")] = APP.parent / "LICENSE"
-    files[Path("THIRD_PARTY_NOTICES.md")] = APP / "THIRD_PARTY_NOTICES.md"
-    return files
 
 
 def database(path, version):

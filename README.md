@@ -9,8 +9,8 @@
 <h1 align="center">Codex Remote</h1>
 
 <p align="center">
-  <strong>在安卓手机上继续电脑里的 Codex 会话</strong><br>
-  扫码连接 Windows 电脑或 Mac，随时查看进度、追加要求、核对改动和处理审批。
+  <strong>用安卓手机或另一台 Windows 电脑继续 Codex 会话</strong><br>
+  连接运行 Codex 的 Windows 电脑或 Mac，随时查看进度、追加要求、核对改动和处理审批。
 </p>
 
 <p align="center">
@@ -38,7 +38,7 @@
 
 ## 开始使用
 
-从 [GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 下载对应系统的主机程序和同版本 Android APK。开发版可从 [GitHub Actions](https://github.com/lunix1024/codex-remote/actions) 获取，也可以[从源码构建](#源码构建)。
+从 [GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 下载主机程序和同版本客户端。运行 Codex 的电脑用主机包，远程操作的手机或另一台 Windows 电脑用客户端。开发版可从 [GitHub Actions](https://github.com/lunix1024/codex-remote/actions) 获取，也可以[从源码构建](#源码构建)。
 
 电脑需要安装并登录兼容的 Codex App。手机需要 **Android 7.0（API 24）及以上，支持 ARM64（arm64-v8a）**。主机使用 Codex App 自带的后端，无需单独安装 Codex CLI。
 
@@ -47,18 +47,23 @@
 | Windows x64 | 将 `codex-remote.exe` 放在固定目录 | `%APPDATA%\Codex Remote\` |
 | macOS 13 及以上 | 解压 `codex-remote-macos-universal.zip`，将 `Codex Remote.app` 拖到“应用程序” | `~/Library/Application Support/Codex Remote/` |
 
+| 客户端 | 下载与连接 |
+| --- | --- |
+| Windows x64 | 完整解压 `codex-remote-client-windows-x64.zip`，运行 `codex_remote_client.exe`，粘贴主机连接链接 |
+| Android 7.0+ ARM64 | 安装 `codex-remote-client.apk`，扫码或粘贴主机连接链接 |
+
 Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 上验证。应用使用本地临时签名（ad hoc），未经 Apple 公证。若系统阻止打开下载的应用，可[在本机从源码构建](#macos)。
 
 1. **准备电脑。** 首次连接时可能需要重启 Codex App。**如果 Mac 上的 Codex 集成在 ChatGPT 中，确认重启会关闭整个 ChatGPT 应用。** 请先完成或停止正在执行的任务。
 2. **启动主机。** 双击 `codex-remote.exe` 或 `Codex Remote.app`，等待“服务已就绪”。若需要重启桌面，程序会先征求确认，见[连接状态](#连接状态)。
 3. **选择地址。** 选择手机可访问的局域网或 VPN 地址。使用内网映射或端口转发时，点击“自定义地址”填写对外地址。二维码会随选择更新，点击可放大。
-4. **手机扫码。** 安装并打开安卓 App，点击“扫码连接”，扫描电脑主机窗口里的二维码。连接成功后，App 会记住这台电脑，下次启动时尝试自动连接。
+4. **连接客户端。** 在安卓 App 点击“扫码连接”，扫描主机窗口里的二维码。使用 Windows 客户端时，复制主机的连接链接，粘贴到“主机地址”后点击“连接主机”。连接成功后，客户端会记住这台电脑，下次启动时尝试自动连接。
 
 添加另一台电脑时，进入“主机 → 扫码添加”。如果已连接其他主机，请核对目标后点击“连接并切换”。更新已有连接时，点开已保存的电脑，选择“重新扫码”。
 
 也可点击电脑上的“复制连接链接”，粘贴到 App 的“主机地址”，自动提取地址和访问口令。手动填写时，可在 `.runtime/access.txt` 查看当前口令。全新安装的 `.runtime/` 位于上表的用户目录，升级时会[沿用原有运行目录](#更新程序)。
 
-主机默认监听所有 IPv4 网卡的 `3210` 端口，只提供安卓 App 使用的 API。请在 App 内扫码或粘贴链接。
+主机默认监听所有 IPv4 网卡的 `3210` 端口，提供 Android 和 Windows 客户端使用的 API。
 
 <a id="可以做什么"></a>
 
@@ -297,7 +302,7 @@ Codex Remote
 
 ## 源码构建
 
-GitHub Actions 仅在手动运行或推送 `v` 开头的版本标签时构建 Windows EXE、macOS 通用 ZIP 和正式签名 APK。手动构建的安装包可在 Actions 下载。推送版本标签后，三端构建全部成功才会发布 GitHub Release。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
+GitHub Actions 仅在手动运行或推送 `v` 开头的版本标签时构建 Windows 主机 EXE、macOS 通用主机 ZIP、Windows 便携客户端 ZIP 和正式签名 APK。手动构建的安装包可在 Actions 下载。推送版本标签后，四项构建全部成功才会发布 GitHub Release，发布说明顶部提供下载对照表。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
 
 各端版本统一由根目录 `VERSION` 管理。更新版本时使用 Python 3.11+ 执行 `python scripts/version.py <新版本号>`（将占位符替换为目标版本），脚本会同步主机、安卓及 Cargo 锁文件，并自动维护安卓内部构建编号；发布前执行 `python scripts/version.py --check`。
 
@@ -330,7 +335,7 @@ copy /Y target\release\codex-remote.exe codex-remote.exe
 | 目录 | 内容 |
 | --- | --- |
 | `src/` | Rust 主机与共享桥接、HTTP 接口、鉴权、Win32 和 AppKit 界面 |
-| `APP/` | Flutter 安卓客户端、构建说明与协议测试 |
+| `APP/` | Flutter 安卓与 Windows 客户端、构建说明与协议测试 |
 | `tests/`、`examples/` | 集成测试、共享后端与桌面连接验证 |
 | `verification/windows-gui/` | Windows 启动、单实例唤回和托盘现场验收工具 |
 | `docs/` | 流程、实现与验收记录 |
@@ -350,7 +355,7 @@ copy /Y target\release\codex-remote.exe codex-remote.exe
 - [整体流程图](docs/整体流程图.md)：GUI 启动、进程、共享连接和数据归属。
 - [Windows GUI 验收](verification/windows-gui/README.md)：启动、单实例唤回与托盘工具。
 - [验收记录](docs/首版验收记录.md)：自动回归、真实联调及未覆盖的边界。
-- [GitHub 自动打包](docs/GitHub自动打包.md)：Windows EXE、macOS 通用包、正式签名 APK 与发布配置。
+- [GitHub 自动打包](docs/GitHub自动打包.md)：Windows 和 macOS 主机、Windows 和安卓客户端的打包与发布配置。
 - [开源接入参考](docs/开源接入参考.md)：连接设计来源和固定提交记录。
 
 ## 许可证

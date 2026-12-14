@@ -1,14 +1,14 @@
 # GitHub 自动打包
 
-工作流位于 [build.yml](../.github/workflows/build.yml)，并行构建 Windows 主机、macOS 主机和安卓客户端。无需 OpenAI API Key，也不会连接个人 Codex 会话。
+工作流位于 [build.yml](../.github/workflows/build.yml)，并行构建 Windows 主机、macOS 主机、Windows 便携客户端和安卓客户端。无需 OpenAI API Key，也不会连接个人 Codex 会话。
 
 ## 触发和下载
 
 - 推送到 `main` 或其他分支不会自动构建。
 - 在 GitHub 中选择 Actions → 构建 Windows、macOS 和 Android → Run workflow，手动打包所选分支。手动构建不会发布 Release。
-- 推送以 `v` 开头的版本标签后，工作流等待三项构建全部成功，再创建或更新同名 GitHub Release，上传安装包和 SHA-256 校验文件。
+- 推送以 `v` 开头的版本标签后，工作流等待四项构建全部成功，再创建或更新同名 GitHub Release，上传安装包和 SHA-256 校验文件。
 
-构建完成后，可在对应运行的 Artifacts 中下载各平台产物，保留 30 天。Mac 选择 `codex-remote-macos-universal`。
+构建完成后，可在对应运行的 Artifacts 中下载各平台产物，保留 30 天。Windows 主机选择 `codex-remote-windows-x64`，Windows 便携客户端选择 `codex-remote-client-windows-x64`。M 系列和 Intel Mac 选择同一个 `codex-remote-macos-universal`。
 
 ### 发布文件
 
@@ -16,8 +16,11 @@
 | --- | --- |
 | `codex-remote.exe` | Windows x64 主机程序，含原生界面和 App 接口服务 |
 | `codex-remote-macos-universal.zip` | macOS 13 及以上通用包，解压得到 `Codex Remote.app`，包含 arm64 和 x86_64 |
+| `codex-remote-client-windows-x64.zip` | Windows x64 便携客户端，完整解压后运行 `codex_remote_client.exe` |
 | `codex-remote-client.apk` | 仅支持 ARM64（arm64-v8a）的安卓安装包 |
 | `SHA256SUMS.txt` | Release 附件的完整性校验值 |
+
+[发布脚本](../scripts/publish_release.py)用同一份清单生成下载表、校验文件和上传列表。下载表位于 Release 顶部，链接指向当前标签的四个程序包。首次发布时保留 GitHub 自动生成的更新记录；重跑时只替换下载表标记内的内容，保留其他说明。MSI 仅供本地按需构建。
 
 ## 统一版本与发布
 
@@ -45,6 +48,10 @@ git push origin v0.3.4
 ```
 
 GitHub 先运行版本脚本测试与只读检查。任意清单、锁文件或发布标签与 `VERSION` 不一致时，所有平台的构建均停止，不会进入签名和发布步骤。已发布的标签与安装包应保持不变，修复后使用新版本重新发布。
+
+## Windows 便携客户端
+
+`windows_client` 作业使用 Flutter 3.47.0 运行 Windows 相关测试并构建 Release。[打包脚本](../APP/windows/package_portable.py)把程序、引擎、插件、资源目录和 Visual C++ 运行库装入 ZIP，并检查压缩包完整性。可在本地进入 `APP` 目录运行 `build-windows.cmd zip` 复现。
 
 ## macOS 打包与签名
 
@@ -80,6 +87,6 @@ keyPassword=填写密钥密码
 
 ## 检查范围
 
-Windows 作业执行 `cargo test --all-targets --locked` 和 release 编译。macOS 作业运行相同的 Rust 测试，打包时验证双架构和应用签名，打包后检查主程序可执行权限和 ZIP 完整性。安卓作业固定 Flutter 3.47.0 与 Java 17，执行依赖锁文件校验、静态分析、测试、release 构建、APK 原生库架构检查及验签。
+Windows 主机作业执行 `cargo test --all-targets --locked` 和 release 编译。macOS 作业运行相同的 Rust 测试，打包时验证双架构和应用签名，打包后检查主程序可执行权限和 ZIP 完整性。安卓作业固定 Flutter 3.47.0 与 Java 17，执行依赖锁文件校验、静态分析、测试、release 构建、APK 原生库架构检查及验签。
 
-安装包构建成功表示代码检查与打包通过。实际连接仍需要 Windows 电脑或 Mac 已安装并登录兼容的 Codex App，且手机可以访问主机服务。Mac 的隔离桌面联调目前仅在 Apple Silicon 上完成。
+安装包构建成功表示代码检查与打包通过。实际连接仍需要 Windows 电脑或 Mac 已安装并登录兼容的 Codex App，且客户端可以访问主机服务。Mac 的隔离桌面联调目前仅在 Apple Silicon 上完成。
