@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,6 +12,43 @@ abstract final class RemoteTheme {
   static const press = RemoteMotion.press;
   static const quick = RemoteMotion.quick;
   static const structural = RemoteMotion.structural;
+
+  // 明确指定简体中文回退字体，避免 Windows 在同一行中混用不同地区的汉字字形。
+  static const _chinese = ['Microsoft YaHei UI', 'Microsoft YaHei'];
+  static bool get isWindows => defaultTargetPlatform == TargetPlatform.windows;
+  static FontWeight get emphasis =>
+      isWindows ? FontWeight.w600 : FontWeight.w700;
+
+  // 等宽字体通常不包含完整的中文字符集。代码区也使用正文的中文回退顺序，
+  // 这样文件名和命令输出里的汉字不会切换到系统自动匹配的其他字形。
+  static TextStyle code(double size, {Color? color, double? height}) =>
+      TextStyle(
+        fontFamily: isWindows ? 'Cascadia Mono' : 'monospace',
+        fontFamilyFallback: isWindows ? const ['Consolas', ..._chinese] : null,
+        letterSpacing: isWindows ? 0 : null,
+        fontSize: size,
+        color: color,
+        height: height,
+      );
+
+  static TextTheme _windowsText(TextTheme text) {
+    // 只调整字重和字距，保留各级标题原来的字号、行高与用户的字体缩放。
+    TextStyle? body(TextStyle? style) =>
+        style?.copyWith(fontWeight: FontWeight.w400, letterSpacing: 0);
+    TextStyle? title(TextStyle? style) =>
+        style?.copyWith(fontWeight: FontWeight.w600, letterSpacing: 0);
+    return text.copyWith(
+      bodyLarge: body(text.bodyLarge),
+      bodyMedium: body(text.bodyMedium),
+      bodySmall: body(text.bodySmall),
+      titleLarge: title(text.titleLarge),
+      titleMedium: title(text.titleMedium),
+      titleSmall: title(text.titleSmall),
+      headlineLarge: title(text.headlineLarge),
+      headlineMedium: title(text.headlineMedium),
+      headlineSmall: title(text.headlineSmall),
+    );
+  }
 
   static bool isDark(BuildContext context) =>
       Theme.of(context).brightness == Brightness.dark;
@@ -59,12 +97,20 @@ abstract final class RemoteTheme {
     final buttonShape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(15),
     );
-    final text = ThemeData(brightness: brightness).textTheme
-        .apply(bodyColor: scheme.onSurface, displayColor: scheme.onSurface);
+    final base = ThemeData(
+      brightness: brightness,
+      fontFamily: isWindows ? 'Segoe UI' : null,
+      fontFamilyFallback: isWindows ? _chinese : null,
+    ).textTheme;
+    final text = (isWindows ? _windowsText(base) : base).apply(
+      bodyColor: scheme.onSurface,
+      displayColor: scheme.onSurface,
+    );
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
       colorScheme: scheme,
+      fontFamilyFallback: isWindows ? _chinese : null,
       scaffoldBackgroundColor: paper,
       dividerColor: border,
       textTheme: text,

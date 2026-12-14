@@ -216,12 +216,7 @@ class _PatchLine extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Text(
           line,
-          style: TextStyle(
-            fontSize: 13,
-            fontFamily: 'monospace',
-            height: 1.65,
-            color: color,
-          ),
+          style: RemoteTheme.code(13, height: 1.65, color: color),
           maxLines: preview ? 1 : null,
           overflow: preview ? TextOverflow.ellipsis : null,
         ),
@@ -277,10 +272,7 @@ class _PatchViewer extends StatelessWidget {
                               Expanded(
                                 child: Text(
                                   p.path.isEmpty ? p.name : p.path,
-                                  style: const TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 14,
-                                  ),
+                                  style: RemoteTheme.code(14),
                                 ),
                               ),
                               const SizedBox(width: 8),

@@ -349,7 +349,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
         padding: const EdgeInsets.all(20),
         child: SelectableText(
           utf8.decode(file.bytes),
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+          style: RemoteTheme.code(13),
         ),
       );
     }

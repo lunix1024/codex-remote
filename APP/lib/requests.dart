@@ -592,7 +592,7 @@ class _ApprovalDetails extends StatelessWidget {
           title,
           textAlign: TextAlign.center,
           style: theme.textTheme.titleLarge?.copyWith(
-            fontWeight: FontWeight.bold,
+            fontWeight: RemoteTheme.emphasis,
           ),
         ),
         TextButton(
@@ -631,10 +631,7 @@ class _ApprovalDetails extends StatelessWidget {
           const SizedBox(height: 16),
           Text(detail.key, style: const TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 6),
-          SelectableText(
-            readable(detail.value),
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 14),
-          ),
+          SelectableText(readable(detail.value), style: RemoteTheme.code(14)),
         ],
         if (cwd.isNotEmpty || threadCwd.isNotEmpty) ...[
           const Divider(height: 32),
@@ -649,11 +646,7 @@ class _ApprovalDetails extends StatelessWidget {
               Expanded(
                 child: SelectableText(
                   cwd.isEmpty ? '会话目录  $threadCwd' : cwd,
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: scheme.onSurfaceVariant,
-                    fontFamily: 'monospace',
-                  ),
+                  style: RemoteTheme.code(14, color: scheme.onSurfaceVariant),
                 ),
               ),
             ],
@@ -668,10 +661,7 @@ class _ApprovalDetails extends StatelessWidget {
           ),
           expandedAlignment: Alignment.centerLeft,
           children: [
-            SelectableText(
-              readable(params),
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-            ),
+            SelectableText(readable(params), style: RemoteTheme.code(13)),
           ],
         ),
       ],
@@ -743,11 +733,10 @@ class _Terminal extends StatelessWidget {
               Expanded(
                 child: SelectableText(
                   command,
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 15,
+                  style: RemoteTheme.code(
+                    15,
                     height: 1.45,
-                    color: Color(0xfff9f9ff),
+                    color: const Color(0xfff9f9ff),
                   ),
                 ),
               ),

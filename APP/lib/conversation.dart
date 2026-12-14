@@ -819,7 +819,7 @@ class _ConversationState extends State<Conversation> {
                               'Plan',
                               style: TextStyle(
                                 color: scheme.primary,
-                                fontWeight: FontWeight.bold,
+                                fontWeight: RemoteTheme.emphasis,
                               ),
                             ),
                             const SizedBox(width: 6),
@@ -1174,22 +1174,7 @@ class _ConversationState extends State<Conversation> {
                 MarkdownBody(
                   data: text,
                   selectable: true,
-                  styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
-                      .copyWith(
-                        p: Theme.of(context).textTheme.bodyLarge
-                            ?.copyWith(height: 1.65),
-                        code: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 13,
-                          color: Theme.of(context).colorScheme.onSurface,
-                        ),
-                        codeblockDecoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
+                  styleSheet: _markdownStyle(context, plan: true),
                   onTapLink: (_, href, _) {
                     if (href != null) openReference(context, w, href);
                   },
@@ -1211,6 +1196,9 @@ class _ConversationState extends State<Conversation> {
                             ),
                             body: SafeArea(
                               child: Markdown(
+                                styleSheet: RemoteTheme.isWindows
+                                    ? _markdownStyle(context, plan: true)
+                                    : null,
                                 data: text,
                                 selectable: true,
                                 onTapLink: (_, href, _) {
@@ -1264,6 +1252,27 @@ class _ConversationState extends State<Conversation> {
       ),
     );
   }
+}
+
+MarkdownStyleSheet _markdownStyle(BuildContext context, {bool plan = false}) {
+  final theme = Theme.of(context);
+  final surface = theme.colorScheme.surfaceContainerHighest;
+  final heading = RemoteTheme.isWindows ? theme.textTheme.titleMedium : null;
+  return MarkdownStyleSheet.fromTheme(theme).copyWith(
+    p: theme.textTheme.bodyLarge?.copyWith(height: 1.65),
+    strong: TextStyle(fontWeight: RemoteTheme.emphasis),
+    h4: heading,
+    h5: heading,
+    h6: heading,
+    tableHead: RemoteTheme.isWindows
+        ? theme.textTheme.bodyMedium?.copyWith(fontWeight: RemoteTheme.emphasis)
+        : null,
+    code: RemoteTheme.code(13, color: theme.colorScheme.onSurface),
+    codeblockDecoration: BoxDecoration(
+      color: plan ? surface : surface.withValues(alpha: .6),
+      borderRadius: BorderRadius.circular(plan ? 12 : 14),
+    ),
+  );
 }
 
 class Message extends StatelessWidget {
@@ -1326,11 +1335,11 @@ class Message extends StatelessWidget {
                 excludeFromSemantics: true,
               ),
               const SizedBox(width: 9),
-              const Text(
+              Text(
                 'Codex',
                 style: TextStyle(
                   fontSize: 17,
-                  fontWeight: FontWeight.w700,
+                  fontWeight: RemoteTheme.emphasis,
                   letterSpacing: -.35,
                 ),
               ),
@@ -1415,19 +1424,7 @@ class Message extends StatelessWidget {
 
   Widget _markdown(BuildContext context, String text, String? cwd) =>
       MarkdownBody(
-        styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-          p: Theme.of(context).textTheme.bodyLarge?.copyWith(height: 1.65),
-          code: TextStyle(
-            fontFamily: 'monospace',
-            fontSize: 13,
-            color: Theme.of(context).colorScheme.onSurface,
-          ),
-          codeblockDecoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surfaceContainerHighest
-                .withValues(alpha: .6),
-            borderRadius: BorderRadius.circular(14),
-          ),
-        ),
+        styleSheet: _markdownStyle(context),
         data: text,
         selectable: true,
         onTapLink: (_, href, _) {
@@ -1896,7 +1893,7 @@ class _ToolRecordState extends State<ToolRecord> {
         if (item['command'] != null)
           SelectableText(
             readable(item['command']),
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            style: RemoteTheme.code(12),
           ),
         if (text.isNotEmpty)
           ConstrainedBox(
@@ -1906,7 +1903,7 @@ class _ToolRecordState extends State<ToolRecord> {
                 text.length > 80000
                     ? '仅显示最后 80,000 字符\n${text.substring(text.length - 80000)}'
                     : text,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                style: RemoteTheme.code(12),
               ),
             ),
           ),

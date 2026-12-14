@@ -265,9 +265,12 @@ class _HostManagementState extends State<_HostManagement> {
           children: [
             Semantics(
               header: true,
-              child: const Text(
+              child: Text(
                 '主机',
-                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  fontSize: 30,
+                  fontWeight: RemoteTheme.emphasis,
+                ),
               ),
             ),
             const SizedBox(height: 24),

@@ -139,8 +139,8 @@ class SettingsPage extends StatelessWidget {
                           plan is String && plan.isNotEmpty
                               ? 'Codex · $plan'
                               : 'Codex 信息',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w700,
+                          style: TextStyle(
+                            fontWeight: RemoteTheme.emphasis,
                             fontSize: 17,
                           ),
                         ),
@@ -196,7 +196,7 @@ class _Heading extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(
     text,
-    style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w700),
+    style: TextStyle(fontSize: 30, fontWeight: RemoteTheme.emphasis),
   );
 }
 

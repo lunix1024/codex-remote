@@ -383,12 +383,12 @@ class _Banner extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 '会话',
                 style: TextStyle(
                   fontSize: 32,
                   height: 1.32,
-                  fontWeight: FontWeight.w700,
+                  fontWeight: RemoteTheme.emphasis,
                 ),
               ),
               FractionallySizedBox(
@@ -458,7 +458,7 @@ class _Filters extends StatelessWidget {
                   value.label,
                   style: TextStyle(
                     fontSize: 14.5,
-                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                    fontWeight: active ? RemoteTheme.emphasis : FontWeight.w500,
                     color: active ? c.primary : c.onSurfaceVariant,
                   ),
                 ),
@@ -480,7 +480,7 @@ class _Filters extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 12,
                           color: c.primary,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: RemoteTheme.emphasis,
                         ),
                       ),
                     ),

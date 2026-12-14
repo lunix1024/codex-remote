@@ -258,7 +258,9 @@ class _Dock extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 12,
                       height: 1.3,
-                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                      fontWeight: active
+                          ? RemoteTheme.emphasis
+                          : FontWeight.w500,
                       color: color,
                     ),
                   ),
