@@ -84,6 +84,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # flutter-action 在 Windows 上也通过 Bash 调用 unzip 解压 SDK。
+      - name: 准备 Flutter 解压工具
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          unzip -v
+
       - name: 配置 Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
