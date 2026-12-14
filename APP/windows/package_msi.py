@@ -15,6 +15,7 @@ APP = Path(__file__).resolve().parents[1]
 NAME = "Codex Remote Client"
 EXE = "codex_remote_client.exe"
 UPGRADE = "{1158CC36-770B-47C3-91DB-394B0571E83E}"
+INSTALL_KEY = r"Software\lunix1024\Codex Remote Client\Install"
 ICON = APP / "windows/runner/resources/app_icon.ico"
 CRT = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 
@@ -72,7 +73,7 @@ def database(path, version):
     add_data(db, "Property", [
         ("UpgradeCode", UPGRADE), ("ARPPRODUCTICON", "Client.ico"),
         ("ARPNOMODIFY", "1"), ("DefaultUIFont", "Normal"),
-        ("SecureCustomProperties", "OLDCLIENT;NEWCLIENT"),
+        ("SecureCustomProperties", "OLDCLIENT;NEWCLIENT;INSTALLDIR"),
     ])
     add_data(db, "Upgrade", [
         (UPGRADE, None, version, None, 512, None, "OLDCLIENT"),
@@ -80,8 +81,12 @@ def database(path, version):
     ])
     add_data(db, "LaunchCondition", [
         ("Installed OR VersionNT64", "请使用 64 位 Windows。"),
+        ("Installed OR NOT ALLUSERS", "客户端仅支持为当前用户安装。"),
         ("Installed OR NOT NEWCLIENT", "已安装更新版本的 Codex Remote Client。"),
     ])
+    # Reuse the current user's last destination on upgrades and removal.
+    add_data(db, "RegLocator", [("ExistingFolder", 1, INSTALL_KEY, "INSTALLDIR", 18)])
+    add_data(db, "AppSearch", [("INSTALLDIR", "ExistingFolder")])
     return db
 
 
@@ -114,7 +119,7 @@ def add_files(db, files):
         guid = "{" + str(uuid.uuid5(uuid.UUID(UPGRADE), rel.as_posix())).upper() + "}"
         add_data(db, "Component", [(directory, guid, directory, 260, None, directory)])
         add_data(db, "FeatureComponents", [("Client", directory)])
-        add_data(db, "Registry", [(directory, 1, r"Software\lunix1024\Codex Remote Client\Install",
+        add_data(db, "Registry", [(directory, 1, INSTALL_KEY,
                                    directory, f"[{directory}]", directory)])
         add_data(db, "RemoveFile", [(directory, directory, None, directory, 2)])
     add_data(db, "Icon", [("Client.ico", m.Binary(str(ICON)))])
@@ -124,13 +129,49 @@ def add_files(db, files):
     cabinet.commit(db)
 
 
+def destination_dialogs(db):
+    welcome = m.Dialog(db, "Welcome", 50, 50, 398, 192, 3, NAME, "Path", "OK", "Cancel")
+    welcome.control("Logo", "Icon", 14, 12, 32, 32, 1, None, "Mark", None, None)
+    welcome.text("Title", 55, 18, 330, 23, 3, "{\\Heading}安装 Codex Remote Client")
+    welcome.text("Scope", 18, 52, 362, 20, 3, "仅为当前用户安装，并在开始菜单中添加快捷方式。")
+    welcome.text("Label", 18, 78, 360, 15, 3, "安装目录")
+    welcome.control("Path", "PathEdit", 18, 95, 293, 20, 7, "INSTALLDIR", None, "Browse", None)
+    browse = welcome.pushbutton("Browse", 318, 95, 62, 20, 3, "浏览…", "OK")
+    # Use a separate property so Cancel discards all navigation in the picker.
+    browse.event("[BrowsePath]", "[INSTALLDIR]", ordering=1)
+    browse.event("SpawnDialog", "ChooseFolder", ordering=2)
+    welcome.text("Hint", 18, 122, 362, 20, 3, "请选择有写入权限的专用文件夹。安装前请关闭客户端。")
+    welcome.line("Divider", 0, 151, 398, 1)
+    install = welcome.pushbutton("OK", 240, 161, 66, 20, 3, "安装", "Cancel")
+    install.event("SetTargetPath", "INSTALLDIR", ordering=1)
+    install.event("EndDialog", "Return", ordering=2)
+    welcome.pushbutton("Cancel", 314, 161, 66, 20, 3, "取消", "Path").event("EndDialog", "Exit")
+
+    picker = m.Dialog(db, "ChooseFolder", 50, 50, 370, 266, 3, "选择安装目录",
+                      "Drives", "Select", "Back")
+    picker.control("Drives", "DirectoryCombo", 14, 12, 208, 96, 0x30003,
+                   "BrowsePath", None, "Up", None)
+    picker.pushbutton("Up", 228, 12, 54, 19, 3, "上一级", "New").event("DirectoryListUp", "0")
+    picker.pushbutton("New", 288, 12, 68, 19, 3, "新建文件夹", "Folders").event("DirectoryListNew", "0")
+    picker.control("Folders", "DirectoryList", 14, 38, 342, 136, 7,
+                   "BrowsePath", None, "Folder", None)
+    picker.text("Label", 14, 181, 342, 15, 3, "所选目录")
+    picker.control("Folder", "PathEdit", 14, 197, 342, 20, 7,
+                   "BrowsePath", None, "Select", None)
+    picker.line("Divider", 0, 226, 370, 1)
+    select = picker.pushbutton("Select", 216, 236, 66, 20, 3, "确定", "Back")
+    select.event("[INSTALLDIR]", "[BrowsePath]", ordering=1)
+    select.event("EndDialog", "Return", ordering=2)
+    picker.pushbutton("Back", 290, 236, 66, 20, 3, "取消", "Drives").event("EndDialog", "Return")
+    add_data(db, "UIText", [("NewFolder", "CODEXR~1|Codex Remote Client")])
+
+
 def wizard(db):
     add_data(db, "TextStyle", [("Normal", "Microsoft YaHei UI", 9, 0, 0),
                                ("Heading", "Microsoft YaHei UI", 13, 0x53301B, 1)])
     add_data(db, "Binary", [("Mark", m.Binary(str(ICON)))])
+    destination_dialogs(db)
     for key, heading, body, action in [
-        ("Welcome", "安装 Codex Remote Client",
-         "仅为当前用户安装，并在开始菜单中添加快捷方式。请先关闭正在运行的客户端。", "安装"),
         ("Maintenance", "卸载 Codex Remote Client",
          "将移除客户端及开始菜单快捷方式。主机程序和个人设置会保留。", "卸载"),
         ("Finished", "安装完成", "从开始菜单打开 Codex Remote Client，粘贴主机连接链接即可开始使用。", None),
@@ -150,8 +191,6 @@ def wizard(db):
             message.condition("Hide", "REMOVE")
             dlg.text("RemovedTitle", 55, 18, 274, 23, 2, "{\\Heading}卸载完成").condition("Show", "REMOVE")
             dlg.text("RemovedText", 18, 54, 305, 34, 2, "已移除 Codex Remote Client。").condition("Show", "REMOVE")
-        if key == "Welcome":
-            dlg.text("Folder", 18, 89, 305, 29, 3, "[INSTALLDIR]")
         if progress:
             bar = dlg.control("Bar", "ProgressBar", 18, 93, 304, 12, 3, None, None, None, None)
             bar.mapping("SetProgress", "Progress")
@@ -164,8 +203,10 @@ def wizard(db):
         ok.event("EndDialog", "Return", ordering=2)
         if action:
             dlg.pushbutton("Cancel", 256, 130, 66, 20, 3, "取消", "OK").event("EndDialog", "Exit")
+    search = ("AppSearch", "NOT INSTALLDIR AND (Installed OR OLDCLIENT)", 400)
     add_data(db, "InstallUISequence", [
         ("FindRelatedProducts", None, 100), ("LaunchConditions", None, 200),
+        search,
         ("CostInitialize", None, 800), ("FileCost", None, 900), ("CostFinalize", None, 1000),
         ("Welcome", "NOT Installed", 1100), ("Maintenance", "Installed AND NOT REMOVE", 1110),
         ("Progress", None, 1200), ("ExecuteAction", None, 1300),
@@ -181,7 +222,7 @@ def wizard(db):
     add_data(db, "InstallExecuteSequence",
              [row for row in sequence.InstallExecuteSequence if row[0] in actions] +
              [("FindRelatedProducts", None, 100), ("LaunchConditions", None, 200),
-              ("RemoveExistingProducts", "OLDCLIENT", 1520)])
+              search, ("RemoveExistingProducts", "OLDCLIENT", 1520)])
     add_data(db, "AdminExecuteSequence", sequence.AdminExecuteSequence)
 
 
