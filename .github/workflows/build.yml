@@ -144,7 +144,8 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo test --locked --all-targets
-          bash scripts/package-macos.sh
+          # 公共构建没有本机私钥，显式保留原有临时签名；本机缺少证书时禁止自动回退。
+          bash scripts/package-macos.sh --ad-hoc
           # 主机只提供原生窗口入口，打包验证不启动桌面或写入用户设置。
           test -x "dist/Codex Remote.app/Contents/MacOS/codex-remote"
           unzip -tq dist/codex-remote-macos-universal.zip

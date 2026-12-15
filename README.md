@@ -52,7 +52,7 @@
 | Windows x64 | 完整解压 `codex-remote-client-windows-x64.zip`，运行 `codex_remote_client.exe`，粘贴主机连接链接 |
 | Android 7.0+ ARM64 | 安装 `codex-remote-client.apk`，扫码或粘贴主机连接链接 |
 
-Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 上验证。应用使用本地临时签名（ad hoc），未经 Apple 公证。若系统阻止打开下载的应用，可[在本机从源码构建](#macos)。
+Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 上验证。GitHub 下载包采用临时签名（ad hoc），未经 Apple 公证，升级后可能再次询问文件访问权限。经常在本机更新时，建议[用固定证书从源码构建](#macos)。
 
 1. **准备电脑。** 首次连接时可能需要重启 Codex App。**如果 Mac 上的 Codex 集成在 ChatGPT 中，确认重启会关闭整个 ChatGPT 应用。** 请先完成或停止正在执行的任务。
 2. **启动主机。** 双击 `codex-remote.exe` 或 `Codex Remote.app`，等待“服务已就绪”。若需要重启桌面，程序会先征求确认，见[连接状态](#连接状态)。
@@ -313,10 +313,16 @@ GitHub Actions 仅在手动运行或推送 `v` 开头的版本标签时构建 Wi
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --all-targets --locked
+# 每台 Mac 只需初始化一次，后续更新直接运行打包脚本。
+bash scripts/setup-macos-signing.sh
 bash scripts/package-macos.sh
 ```
 
-生成 `dist/Codex Remote.app` 和 `dist/codex-remote-macos-universal.zip`。本机开发可用 `cargo run --locked` 打开主机窗口。开发版和发布版共用[当前用户目录](#开始使用)中的连接配置。
+初始化脚本在登录钥匙串中创建专用自签名证书和不可导出的私钥，仅将证书指纹写入 `~/.config/codex-remote/macos-signing-identity`。首次签名时，钥匙串可能请求确认 `codesign` 使用该私钥。已有证书可跳过初始化，将 `MACOS_SIGNING_IDENTITY` 设为 `security find-identity -p codesigning` 列出的 40 位指纹。找不到指定身份时停止打包。
+
+打包生成 `dist/Codex Remote.app` 和 `dist/codex-remote-macos-universal.zip`。等任务结束，完全退出 Codex Remote 和正在使用的 ChatGPT 或 Codex，替换「应用程序」中的应用再打开。首次换签时若 macOS 询问访问「文稿」，可在「系统设置 → 隐私与安全 → 文件和文件夹」中允许相应应用访问。
+
+后续更新请沿用同一证书，避免混用 GitHub 下载包。可执行 `bash scripts/test-macos-signing.sh "/Applications/Codex Remote.app" "dist/Codex Remote.app"` 检查新旧两版的签名能否互认。本机开发可用 `cargo run --locked` 打开主机窗口。开发版和发布版共用[当前用户目录](#开始使用)中的连接配置。
 
 ### Windows
 

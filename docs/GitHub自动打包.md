@@ -57,7 +57,9 @@ GitHub 先运行版本脚本测试与只读检查。任意清单、锁文件或�
 
 `macos` 作业在 `macos-15` 上运行 Rust 测试，并执行 [package-macos.sh](../scripts/package-macos.sh)。脚本分别编译两个架构的主机，通过 `lipo` 合并并检查架构。应用版本写入 `Info.plist`，图标来自 `assets/brand/`。
 
-脚本使用本地临时签名（ad hoc），通过 `codesign --verify --strict` 后压缩整个应用包。工作流不使用 Developer ID，未提交 Apple 公证。若系统阻止打开下载的应用，可在 Mac 上[从源码构建](../README.md#macos)。
+GitHub 托管环境没有本机私钥，工作流显式传入 `--ad-hoc` 使用临时签名，通过双架构严格验签后压缩整个应用包。工作流不使用 Developer ID，未提交 Apple 公证。临时签名的身份与具体构建绑定，更新后可能再次弹出文件访问请求。详见 [Apple 关于代码签名要求的说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)。
+
+[本机打包](../README.md#macos)默认使用固定证书，并验证应用标识 `dev.codexremote.host` 和签名证书指纹。证书不可用时不会回退到临时签名。本机自签名证书仅供本地使用，无需向 GitHub 上传证书或私钥。
 
 ## 安卓正式签名
 

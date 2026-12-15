@@ -52,7 +52,7 @@ Sign in to a compatible Codex App on your computer. Your phone needs **Android 7
 | Windows x64 | Extract the entire `codex-remote-client-windows-x64.zip` archive, run `codex_remote_client.exe`, and paste the host link. |
 | Android 7.0+ ARM64 | Install `codex-remote-client.apk`, then scan the QR code or paste the host link. |
 
-The universal Mac package includes Apple silicon and Intel builds. Testing so far covers Apple silicon. The app has an ad hoc signature and has not been notarized by Apple. If macOS blocks the downloaded app, you can [build it locally](#macos).
+The universal Mac package includes Apple silicon and Intel builds. Testing so far covers Apple silicon. GitHub downloads are ad hoc signed and have not been notarized by Apple. macOS may ask for file access again after an update. For frequent local updates, [build with a consistent signing certificate](#macos).
 
 1. **Prepare the computer.** Initial sharing may require restarting Codex App. **If Codex is part of ChatGPT on your Mac, confirming a restart closes the entire ChatGPT application.** Finish or stop any running tasks first.
 2. **Start the host.** Double-click `codex-remote.exe` or `Codex Remote.app` and wait for **服务已就绪** (Service ready). The host asks for confirmation before restarting the desktop app. See [Connection states](#connection-states).
@@ -313,10 +313,16 @@ Install Xcode Command Line Tools and Rust 1.89+ with rustup. Run these commands 
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --all-targets --locked
+# Run setup once per Mac. Subsequent builds only need the packaging script.
+bash scripts/setup-macos-signing.sh
 bash scripts/package-macos.sh
 ```
 
-The outputs are `dist/Codex Remote.app` and `dist/codex-remote-macos-universal.zip`. For local development, run `cargo run --locked` to open the host window. Development and release builds share the settings in the [current user's data directory](#getting-started).
+Setup creates a dedicated self-signed certificate and a non-exportable private key in your login keychain. Only the certificate fingerprint is stored in `~/.config/codex-remote/macos-signing-identity`. Keychain may ask you to allow `codesign` to use the private key on first use. To use an existing identity, skip setup and set `MACOS_SIGNING_IDENTITY` to its 40-digit hexadecimal fingerprint from `security find-identity -p codesigning`. Packaging stops if the selected identity is missing.
+
+The outputs are `dist/Codex Remote.app` and `dist/codex-remote-macos-universal.zip`. Let active tasks finish, quit both Codex Remote and the connected ChatGPT or Codex app, replace the app in Applications, then reopen it. If macOS prompts for Documents access after switching identities, you can grant it to the named app under System Settings → Privacy & Security → Files & Folders.
+
+Keep using the same certificate for updates and avoid switching between local builds and GitHub downloads. Run `bash scripts/test-macos-signing.sh "/Applications/Codex Remote.app" "dist/Codex Remote.app"` to check whether the two builds have compatible signing identities. For local development, run `cargo run --locked` to open the host window. Development and release builds share the settings in the [current user's data directory](#getting-started).
 
 ### Windows
 
