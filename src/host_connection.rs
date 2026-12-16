@@ -241,8 +241,14 @@ pub(super) unsafe fn render(w: &Window) {
     } else {
         title
     };
+    // 账号提示只占用已就绪页面的副标题，不替换重启确认、修复进度和故障原因。
+    // 从确认页返回时重新使用本轮提示，保留用户原先选择的地址和可选更新入口。
+    let notice = match w.connection.phase {
+        Phase::Ready | Phase::UpdateAvailable => w.account_notice,
+        _ => None,
+    };
     SetWindowTextW(w.status, wide(title).as_ptr());
-    SetWindowTextW(w.detail, wide(description).as_ptr());
+    SetWindowTextW(w.detail, wide(notice.unwrap_or(description)).as_ptr());
     SetWindowTextW(
         GetDlgItem(w.hwnd, REPAIR as i32),
         wide(if w.connection.phase == Phase::UpdateAvailable {
@@ -260,7 +266,14 @@ pub(super) unsafe fn render(w: &Window) {
             (!w.form.busy() && !w.connection.busy()) as i32,
         );
     }
-    w.update_tray(&format!("Codex Remote · {title}"));
+    if let Some(message) = notice {
+        w.update_tray(&format!(
+            "Codex Remote · {title} · {}",
+            message.replace('\n', " ")
+        ));
+    } else {
+        w.update_tray(&format!("Codex Remote · {title}"));
+    }
     form::sync(w);
     w.layout();
 }

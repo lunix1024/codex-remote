@@ -96,6 +96,8 @@ enum Event {
         std::result::Result<super::host_settings::Document, super::host_settings::Failure>,
     ),
     Ready(Vec<String>),
+    // 一并传回本轮服务的停止信号，用来识别停止或换代后才被窗口读取的旧提示。
+    AccountNotice(&'static str, tokio::sync::watch::Receiver<bool>),
     UpdateAvailable,
     Finished(Result<()>),
     Confirm {
@@ -111,6 +113,7 @@ struct Window {
     stop: Option<tokio::sync::watch::Sender<bool>>,
     worker: Option<std::thread::JoinHandle<()>>,
     addresses: Vec<String>,
+    account_notice: Option<&'static str>,
     address: address::State,
     closing: bool,
     stopping: bool,
@@ -229,6 +232,7 @@ fn run_initialized(
             stop: None,
             worker: None,
             addresses: Vec::new(),
+            account_notice: None,
             address: address::State::default(),
             closing: false,
             stopping: false,
@@ -422,12 +426,17 @@ impl Window {
         self.worker = Some(std::thread::spawn(move || {
             let ready_sender = sender.clone();
             let confirm_sender = sender.clone();
+            let notice_sender = sender.clone();
+            let service = shutdown.clone();
             let result = run_host_worker(
                 &directory,
                 HostUi {
                     shutdown,
                     ready: Box::new(move |links| {
                         let _ = ready_sender.send(Event::Ready(links));
+                    }),
+                    notice: Box::new(move |message| {
+                        let _ = notice_sender.send(Event::AccountNotice(message, service.clone()));
                     }),
                     confirm: Box::new(move |prompt| {
                         connection::confirm_prompt(&confirm_sender, prompt, restart_authorized)
@@ -443,6 +452,7 @@ impl Window {
 
     unsafe fn clear_links(&mut self) {
         self.addresses.clear();
+        self.account_notice = None;
         // 仅撤下本轮链接的位置，保存的根地址和用户当前选择模式跨服务重启保留。
         self.address.custom_index = None;
         // 服务停止即撤下二维码，避免用户继续扫描上一轮启动的访问口令。
@@ -487,11 +497,26 @@ impl Window {
                     address::rebuild(self);
                     EnableWindow(self.copy, (!self.addresses.is_empty()) as i32);
                     EnableWindow(self.combo, (!self.addresses.is_empty()) as i32);
+                    // 就绪状态由卡片统一更新托盘提示，避免覆盖同一轮先到的账号提示。
                     connection::ready(self);
-                    self.update_tray("Codex Remote · 服务已就绪");
                     form::service_ready(self);
                 }
                 Event::Ready(_) => {}
+                Event::AccountNotice(message, service) => {
+                    // 停止时信号变为 true，服务结束时窗口释放这一轮唯一的发送端。
+                    // 即使下一轮已经启动，也不能沿用上轮已进入消息队列的提示。
+                    if self.closing || self.stopping || service.is_closed() || *service.borrow() {
+                        continue;
+                    }
+                    self.account_notice = Some(message);
+                    // 不切换页面、不唤起托盘、不更新二维码或修改可选更新的确认状态。
+                    if matches!(
+                        self.connection.phase,
+                        connection::Phase::Ready | connection::Phase::UpdateAvailable
+                    ) {
+                        connection::render(self);
+                    }
+                }
                 Event::Finished(result) => {
                     let deliberately_stopped = self.stopping;
                     self.stop = None;
@@ -1752,12 +1777,36 @@ mod tests {
             assert!(window.visual.qr.is_some(), "选择本机地址也应生成对应二维码");
             assert!(text(window.link).contains("127.0.0.1"));
             assert_ne!(IsWindowEnabled(GetDlgItem(window.hwnd, QR as i32)), 0);
+            // 已有二维码后才收到的账号提示不能重选网络地址、隐藏二维码或唤起托盘窗口。
+            let message = "启动时账号检查超时。\n请检查网络和代理，在 ChatGPT 新建窗口。";
+            window
+                .sender
+                .send(Event::AccountNotice(message, receiver.clone()))
+                .unwrap();
+            window.poll();
+            assert_eq!(IsWindowVisible(window.hwnd), 0);
+            assert!(window.visual.qr.is_some() && text(window.link).contains("127.0.0.1"));
+            assert_eq!(text(window.status), "服务已就绪");
             SendMessageW(window.combo, CB_SETCURSEL, 1, 0);
             window.select_link();
             assert!(window.visual.qr.is_some());
             window.show();
             assert_ne!(IsWindowVisible(window.hwnd), 0);
             window.layout();
+            assert_eq!(text(window.detail), message);
+            assert_ne!(IsWindowVisible(window.detail), 0);
+            assert_eq!(IsWindowVisible(GetDlgItem(window.hwnd, 207)), 0);
+            assert_ne!(IsWindowVisible(GetDlgItem(window.hwnd, 209)), 0);
+            assert_ne!(IsWindowVisible(GetDlgItem(window.hwnd, QR as i32)), 0);
+            // 取消更新确认后还原账号提示，不能覆盖或自动接受更新。
+            window.sender.send(Event::UpdateAvailable).unwrap();
+            window.poll();
+            window.command(REPAIR);
+            assert!(text(window.detail).contains("中断"));
+            window.command(CANCEL_REPAIR);
+            assert_eq!(text(window.detail), message);
+            assert_eq!(text(GetDlgItem(window.hwnd, REPAIR as i32)), "更新连接");
+            assert!(!*receiver.borrow());
             // 不能仅用 WM_COMMAND 验证自绘标题栏。实际鼠标必须命中按钮，空白区域仍可拖动。
             for id in [SETTINGS, MINIMIZE, MAXIMIZE, CLOSE] {
                 let control = GetDlgItem(window.hwnd, id as i32);
@@ -1818,6 +1867,7 @@ mod tests {
             window.poll();
             assert_eq!(text(window.status), "服务已停止");
             assert!(window.stop.is_none());
+            assert!(window.account_notice.is_none());
             window
                 .sender
                 .send(Event::Finished(Err(AppError::internal(
@@ -1837,6 +1887,7 @@ mod tests {
             // 再次进入合成的就绪状态，视觉验收不读取真实主机名或个人凭据。
             let (ready_stop, _) = tokio::sync::watch::channel(false);
             window.stop = Some(ready_stop);
+            connection::starting(window);
             EnableWindow(window.start, 0);
             EnableWindow(window.stop_button, 1);
             SetWindowTextW(GetDlgItem(window.hwnd, 215), wide("我的工作电脑").as_ptr());
@@ -1846,7 +1897,14 @@ mod tests {
                     "http://192.168.1.100:3210/#token=isolated-gui-fixture".into(),
                 ]))
                 .unwrap();
+            // 即使旧服务的检查结果晚于新一轮就绪，也不能将它显示在新连接上。
+            window
+                .sender
+                .send(Event::AccountNotice(message, receiver))
+                .unwrap();
             window.poll();
+            assert!(window.account_notice.is_none());
+            assert_ne!(IsWindowVisible(GetDlgItem(window.hwnd, 207)), 0);
             let hwnd = window.hwnd as usize;
             let sender = window.sender.clone();
             // 从独立线程请求截图，让 UI 先进入正常消息循环，系统主题可完成首次绘制。

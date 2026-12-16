@@ -16,6 +16,16 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::account_notice;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::matches_process as windows_package_matches;
+#[cfg(windows)]
+mod windows_account;
+#[cfg(windows)]
+mod windows_network;
+#[cfg(windows)]
+pub use windows_account::account_notice;
 
 /// 仅对可以通过重建桌面共享连接恢复的状态提供重启确认；安装和文件权限错误直接报告。
 const DESKTOP_RESTART_REQUIRED: &str = "DESKTOP_RESTART_REQUIRED";
@@ -379,7 +389,7 @@ fn package_paths() -> Result<Vec<PathBuf>> {
         GetPackagePathByFullName, GetPackagesByPackageFamily,
     };
     unsafe {
-        let family = platform::wide("OpenAI.Codex_2p2nqsd0c76g0");
+        let family = platform::wide(windows::FAMILY);
         let mut count = 0;
         let mut length = 0;
         let result = GetPackagesByPackageFamily(
@@ -602,7 +612,13 @@ pub async fn desktop_command(
         .parent()
         .ok_or_else(|| AppError::internal("桌面会话目录缺少运行目录。"))?;
     let adapter = crate::adapter_snapshot::prepare(exe, runtime).await?;
-    let mut command = tokio::process::Command::new(&installation.executable);
+    // 执行别名只改变 Windows 的激活入口。记录、工作目录、进程识别和内置 CLI
+    // 始终使用安装清单中的真实路径，不能把零字节的别名当作桌面二进制文件。
+    #[cfg(windows)]
+    let program = windows::launch_program(&installation.executable);
+    #[cfg(not(windows))]
+    let program = &installation.executable;
+    let mut command = tokio::process::Command::new(program);
     command
         .current_dir(installation.executable.parent().unwrap())
         .stdin(Stdio::null())
@@ -760,7 +776,16 @@ async fn start_desktop(
         let command = desktop_command(installation, exe, &directory).await?;
         macos::launch(installation, &command).await?
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let mut desktop = {
+        // 只有需要新开桌面才检查网络。等待后再解析别名并复查桌面，避免用户期间
+        // 从开始菜单打开的实例接收第二次激活，也不能把旧实例误认为带桥接的新进程。
+        windows_network::wait_for_service().await;
+        let mut command = desktop_command(installation, exe, &directory).await?;
+        assert_desktop_stopped(installation)?;
+        windows::spawn(&mut command, &installation.executable)?
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut desktop = desktop_command(installation, exe, &directory)
         .await?
         .spawn()
@@ -833,6 +858,32 @@ mod tests {
         }
         #[cfg(not(target_os = "macos"))]
         tokio::fs::write(path, b"MZ fixture").await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    #[ignore = "需本机已安装提供 chatgpt-desktop.exe 的官方 MSIX 包，仅检查正式启动命令"]
+    async fn registered_desktop_uses_package_specific_execution_alias() {
+        // 必须通过正式的命令构造验证，避免独立检查能找到别名、实际启动却仍直开 EXE。
+        let installation = check().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("test-host.exe");
+        native_fixture(&exe).await;
+        let command = desktop_command(&installation, &exe, &root.path().join("session"))
+            .await
+            .unwrap();
+        let command = command.as_std();
+        let expected = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("Microsoft/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0/chatgpt-desktop.exe");
+        assert!(
+            same_path(Path::new(command.get_program()), &expected),
+            "直开安装目录内的 EXE 会丢失 MSIX 包身份"
+        );
+        assert_eq!(command.get_current_dir(), installation.executable.parent());
+        assert!(command.get_args().next().is_none());
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "CODEX_CLI_PATH" && value.is_some()));
     }
 
     #[tokio::test]

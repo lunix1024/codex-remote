@@ -195,7 +195,9 @@ Once the service is ready, the host checks desktop sign-in once in the backgroun
 
 If the desktop app needs a restart, macOS displays a confirmation dialog. The default action keeps the current app running. Confirming requests a normal quit. If the app is unresponsive, wait until tasks finish, quit the desktop app manually, and click **启动服务** (Start service).
 
-**Windows** shows connection progress in the main window and provides repair and configuration options on the right when needed. Startup leaves the running Codex App intact.
+**Windows** shows connection progress in the main window. When opening a new desktop, the host prefers the verified Microsoft Store package’s own execution alias to preserve ChatGPT’s package identity and the local shared connection. If no matching alias is available, it uses the verified desktop EXE. Confirming a restart requests a normal close. If ChatGPT stays open, wait for tasks to finish, quit it manually, then start the service.
+
+Before a cold start, the host sends an anonymous HEAD request to `https://chatgpt.com/` using Windows proxy settings. It retries once on failure and waits up to about 5.8 seconds in total. The app still opens offline. Reusing a shared desktop skips this check. Once ready, the host checks sign-in once in the background over the existing connection. If a sign-in, timeout, or workspace routing notice appears above the QR code, check sign-in, network and proxy settings, then open a new ChatGPT window. Phone pairing stays available.
 
 | Status or notice | What to do |
 | --- | --- |

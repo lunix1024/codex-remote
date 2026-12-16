@@ -23,14 +23,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::fs::create_dir(&home).await?;
     tokio::fs::create_dir(&app_data).await?;
     let installation = desktop::check().await?;
+    // 验收发布包时使用同一个构建目录下的主程序，避免用旧的 debug 桥接验证新 EXE。
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     let exe = root.join(format!(
-        "target/debug/codex-remote{}",
+        "target/{profile}/codex-remote{}",
         std::env::consts::EXE_SUFFIX
     ));
     if !exe.is_file() {
         return Err("请先运行 cargo build，生成 Rust 主程序".into());
     }
     let mut command = desktop::desktop_command(&installation, &exe, &session).await?;
+    #[cfg(windows)]
+    let uses_alias = command.as_std().get_program() != installation.executable.as_os_str();
     // 本地共享入口应继续生效，但不能强制 durable 等其他 host 也走本地 CLI。
     // 同时检查正式命令的环境清理结果，防止空账号的隔离桌面未启用 durable 时漏掉回归。
     let native_routing = command
@@ -62,6 +70,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut record = None;
     let mut evidence = json!({"implementation":"rust","checkedAtUnixMs":storage::now_ms(),"isolatedDesktop":true,"modelRequests":0,"createdThreads":0,"existingDesktopStopped":false,"nativeDurableRoutingPreserved":native_routing,"independentAdapterExecutable":independent_adapter});
     let verification: Result<(), Box<dyn std::error::Error>> = async {
+        #[cfg(windows)]
+        {
+            // 必须检查真实返回的 GUI 进程，且在失败时仍进入下方隔离实例清理流程。
+            let identified = desktop::windows_package_matches(&gui, &installation.executable);
+            evidence["windowsExecutionAlias"] = json!(uses_alias);
+            evidence["windowsPackageIdentityMatches"] = json!(identified);
+            if uses_alias && !identified {
+                return Err("应用执行别名未激活所选 MSIX 包的桌面".into());
+            }
+        }
         let record_path = session.join("connection.json");
         let started = tokio::time::Instant::now();
         while !record_path.exists() {
@@ -88,6 +106,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rpc = Rpc::new(attached.url.clone(), attached.token.clone());
         record = Some(attached);
         rpc.connect().await?;
+        #[cfg(windows)]
+        {
+            // 使用空账号复现首次登录提示，随后同一连接必须还能执行普通 RPC。
+            // 只记录是否提示，绝不把账号内容或原始返回值保存为测试证据。
+            let notice = desktop::account_notice(&rpc).await;
+            evidence["loginNoticeOnEmptyHome"] =
+                json!(notice.is_some_and(|s| s.contains("尚未登录")));
+        }
         let loaded = rpc.call("thread/loaded/list", json!({"limit":10})).await;
         rpc.close();
         if loaded?["data"]

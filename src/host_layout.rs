@@ -152,7 +152,13 @@ pub(in super::super) unsafe fn layout(w: &Window) {
                 place(REPAIR, center - 146, qr_y - 132, 292, 36);
             }
             place(206, x, qr_y - 97, span, 38);
-            place(207, x, qr_y - 54, span, 24);
+            if w.account_notice.is_some() {
+                // 复用多行详情控件显示两行短提示，位置仍位于标题与二维码之间。
+                // 下方的口令提醒、地址选择和复制反馈始终独立，不随账号状态变化。
+                place(205, x, qr_y - 54, span, 48);
+            } else {
+                place(207, x, qr_y - 54, span, 24);
+            }
             place(QR, center - qr / 2, qr_y, qr, qr);
             let top = grid.qr_top();
             place(LINKS, center - 172, top, 344, 240);

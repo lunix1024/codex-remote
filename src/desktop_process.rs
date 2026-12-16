@@ -22,8 +22,8 @@ mod windows {
             },
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{
-                OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+                OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+                PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
         UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
@@ -37,10 +37,9 @@ mod windows {
     impl DesktopProcess {
         /// 先打开句柄再核对路径，只有确实属于目标安装的进程才进入关闭列表。
         /// 查询失败与已经退出分开处理；无法确认身份时停止操作，交给用户手动退出。
-        fn open(pid: u32, executable: &Path, terminate: bool) -> Result<Option<Self>> {
-            let rights = PROCESS_QUERY_LIMITED_INFORMATION
-                | SYNCHRONIZE
-                | if terminate { PROCESS_TERMINATE } else { 0 };
+        fn open(pid: u32, executable: &Path) -> Result<Option<Self>> {
+            // 同一个句柄只用于核对身份和等待退出，重启也不申请强制结束进程的权限。
+            let rights = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
             let raw = unsafe { OpenProcess(rights, 0, pid) };
             if raw.is_null() {
                 if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
@@ -87,7 +86,7 @@ mod windows {
     }
 
     /// 仅枚举当前登录会话中的目标 GUI，避开同名 CLI、其他应用和其他登录会话。
-    fn collect(executable: &Path, terminate: bool) -> Result<Vec<DesktopProcess>> {
+    fn collect(executable: &Path) -> Result<Vec<DesktopProcess>> {
         let mut session = 0;
         if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
             return Err(AppError::internal(
@@ -126,9 +125,7 @@ mod windows {
                         ));
                     }
                 } else if target_session == session {
-                    if let Some(process) =
-                        DesktopProcess::open(entry.th32ProcessID, executable, terminate)?
-                    {
+                    if let Some(process) = DesktopProcess::open(entry.th32ProcessID, executable)? {
                         processes.push(process);
                     }
                 }
@@ -144,7 +141,7 @@ mod windows {
     }
 
     pub(super) fn running(executable: &Path) -> Result<bool> {
-        Ok(!collect(executable, false)?.is_empty())
+        Ok(!collect(executable)?.is_empty())
     }
 
     /// 异步投递正常关闭请求，避免无响应窗口阻塞启动线程；只触达核验过的进程窗口。
@@ -176,10 +173,10 @@ mod windows {
         }
     }
 
-    /// 只能在用户明确确认后调用。先正常关闭，超时再结束已核验句柄对应的桌面进程。
-    /// 全部目标先取得权限，避免关闭一半后才发现剩余进程无权处理；完成后由调用方重新启动。
+    /// 只能在用户明确确认后请求正常关闭。ChatGPT 可能正在完成任务、等待保存
+    /// 或仅收起到托盘。无法确认已退出时必须保留原进程和共享记录，由用户手动处理。
     pub(super) async fn stop(executable: &Path) -> Result<()> {
-        let processes = collect(executable, true)?;
+        let processes = collect(executable)?;
         close_processes(processes, Duration::from_secs(8)).await
     }
 
@@ -192,21 +189,9 @@ mod windows {
             )
         };
         if !wait_closed(&processes, grace).await? {
-            for process in &processes {
-                if !process.exited()?
-                    && unsafe { TerminateProcess(process.raw(), 1) } == 0
-                    && !process.exited()?
-                {
-                    return Err(AppError::internal(
-                        "这次没能关闭 Codex App，请手动退出桌面后再试一次。",
-                    ));
-                }
-            }
-            if !wait_closed(&processes, Duration::from_secs(5)).await? {
-                return Err(AppError::internal(
-                    "Codex App 还在退出中，请稍后再启动工作台。",
-                ));
-            }
+            return Err(AppError::internal(
+                "ChatGPT 尚未退出。请等任务结束后手动退出桌面，再启动服务。",
+            ));
         }
         Ok(())
     }
@@ -275,7 +260,7 @@ mod windows {
         }
 
         #[tokio::test]
-        async fn restart_checks_full_path_and_closes_only_the_verified_fixture() {
+        async fn restart_checks_full_path_and_never_forces_an_unresponsive_desktop() {
             let mut child = fixture();
             let executable = std::env::current_exe().unwrap();
             let other_installation = executable
@@ -291,37 +276,37 @@ mod windows {
                 !running(&other_installation).unwrap(),
                 "同名但路径不同不能算作目标桌面"
             );
-            assert!(
-                DesktopProcess::open(child.0.id(), &other_installation, true)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(DesktopProcess::open(child.0.id(), &other_installation)
+                .unwrap()
+                .is_none());
             assert!(
                 child.0.try_wait().unwrap().is_none(),
                 "路径不匹配不能影响该进程"
             );
-            let process = DesktopProcess::open(child.0.id(), &executable, true)
+            let process = DesktopProcess::open(child.0.id(), &executable)
                 .unwrap()
                 .unwrap();
             assert!(!wait_closed(std::slice::from_ref(&process), Duration::ZERO)
                 .await
                 .unwrap());
-            close_processes(vec![process], Duration::ZERO)
+            // 隔离进程没有可接收 WM_CLOSE 的窗口，等价于仍有任务或驻留托盘而未退出。
+            // 确认重启只允许请求正常关闭，超时后不能继续强杀或另开一份桌面。
+            let error = close_processes(vec![process], Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap_err();
+            assert!(error.message.contains("手动退出"));
             assert!(
-                child.0.try_wait().unwrap().is_some(),
-                "无响应的已确认目标应完成退出"
+                child.0.try_wait().unwrap().is_none(),
+                "桌面未正常退出时应保留原进程"
             );
         }
 
         #[tokio::test]
         async fn normal_exit_is_observed_without_forcing_another_process() {
             let mut child = fixture();
-            let process =
-                DesktopProcess::open(child.0.id(), &std::env::current_exe().unwrap(), false)
-                    .unwrap()
-                    .unwrap();
+            let process = DesktopProcess::open(child.0.id(), &std::env::current_exe().unwrap())
+                .unwrap()
+                .unwrap();
             // 正常退出分支只观察句柄；此处由 fixture 所有者回收，不借用任何真实桌面。
             child.0.kill().unwrap();
             child.0.wait().unwrap();

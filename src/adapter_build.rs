@@ -8,6 +8,8 @@ pub(crate) const SOURCE_FILES: &[&str] = &[
     "src/adapter.rs",
     "src/adapter_snapshot.rs",
     "src/desktop.rs",
+    "src/desktop/windows.rs",
+    "src/desktop/windows_network.rs",
     "src/desktop/macos.rs",
     "src/desktop_macos.m",
     "src/platform.rs",
@@ -30,6 +32,11 @@ pub(crate) fn fingerprint(
     let mut hash = Sha256::new();
     add(&mut hash, "target", target.as_bytes());
     for path in SOURCE_FILES {
+        // 仅本机启动机制参与对应平台的指纹。账号提示是主机端只读检查，
+        // 改动提示文案不应触发桌面桥接升级。
+        if path.starts_with("src/desktop/windows") && !target.contains("-windows-") {
+            continue;
+        }
         if matches!(*path, "src/desktop_macos.m" | "src/desktop/macos.rs")
             && !target.ends_with("-apple-darwin")
         {
@@ -111,6 +118,8 @@ mod tests {
         for path in [
             "src/adapter.rs",
             "src/desktop.rs",
+            "src/desktop/windows.rs",
+            "src/desktop/windows_network.rs",
             "src/platform.rs",
             "Cargo.lock",
         ] {

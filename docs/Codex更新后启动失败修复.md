@@ -35,3 +35,50 @@ cargo run --locked --example verify_desktop
 这些验证不访问个人会话、不发送模型请求，也不停止当前桌面。空账号测试不会验证真实账号的云端登录或安装更新全过程；本次修复针对已从真实日志确认的启动路由冲突。
 
 本次结果：完整 Rust 测试 107 项通过；另行执行的真实内置后端测试 1 项通过；隔离桌面 GUI 初始化、共享握手和测试进程清理通过。继承 `CODEX_APP_SERVER_FORCE_CLI=1` 的启动场景也通过验证。
+
+## 2026-12-16 Windows 包身份与登录初始化复查
+
+截至本次排查，[OpenAI 发布说明](https://openai.com/index/meet-skydive/)写明 Skydive 首批面向 macOS，Windows 支持仍在计划中。本机 Store 包版本为 `26.1209.2770.0`，桌面日志应用版本为 `26.1209.22210`。分发的界面资源中没有找到 `codex-app-skydive` 或 `1240807495`。Windows 已有的“计算机使用”另有开关 `1506311413`，还依赖账号、策略和配置。不能用该功能的状态判断 Skydive 是否开放。
+
+### 同版本隔离对照
+
+开始菜单注册的应用为 `OpenAI.Codex_2p2nqsd0c76g0!App`，清单入口为 `app/ChatGPT.exe`。现用桌面由资源管理器启动的 Remote 托盘进程直接创建，未附加 GUI 参数。[GetPackageFullName](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagefullname) 返回 15700，启动日志同时出现 `windows_runtime_framework_identity_unavailable`。安装目录正确也可能丢失进程包身份。
+
+为保护正在运行的任务，对照组使用包自己的执行别名，未重启用户的开始菜单实例。各组使用同一安装、相同的 `app` 工作目录和创建标志。只在隔离验证时指定独立的 `--user-data-dir`、`CODEX_ELECTRON_USER_DATA_PATH` 和空 `CODEX_HOME`。没有测量用户从开始菜单手动冷启动时的父进程、工作目录和登录态。
+
+| 观测项 | 包别名，无桥接 | 直接打开 EXE，有桥接 | 包别名，有桥接 |
+| --- | --- | --- | --- |
+| GUI 包身份 | 匹配 | 缺失 | 匹配 |
+| 运行时身份不可用警告 | 无 | 有 | 无 |
+| 本地 app-server 来源 | app-package | override | override |
+| app-server 包身份 | 匹配 | 缺失 | 缺失 |
+| 本地共享连接 | 未启用 | 可建立 | 可建立 |
+
+原生路径由 ChatGPT 启动内置 `app/resources/codex.exe`，实测参数含 `features.windows_sandbox_service=true`、`--plugin-mcp-launch-cwd` 和 `--mcp-launch-cwd`。设置 `CODEX_CLI_PATH` 会让桌面选用 override，部分原生参数不会生成。桥接继续转发实际收到的参数，清理 CLI 覆盖并指回官方后端，仅给本地常驻调用追加带鉴权的回环监听选项。桌面仍使用 stdio，远程主机以第二客户端连接同一后端，durable 仍由桌面走云端 WebSocket。
+
+未强制补入沙箱服务参数或伪造包身份。当前版本若直接设置 `CODEX_APP_SERVER_WS_URL`，桌面会关闭工作区切换，所以保留 CLI 桥接。GUI 身份恢复不能证明所有原生能力都与独立启动一致。
+
+### 登录及网络证据
+
+- 11 月 28 日的历史日志走 app-package 路径。一次 `account/read` 用时 41,771 毫秒并返回 -32603，另有启动阶段 `getAuthStatus` 超时、Statsig 初始化报错和 `Workspace routing is unavailable`。之后账号读取恢复到毫秒级。没有找到与 macOS 完全相同的 `workspace routing discovery timed out` 文本。
+- 12 月 16 日现用 Remote 启动时，首次 `account/read` 和 `getAuthStatus` 分别为 6 和 9 毫秒，均成功。local 能初始化，durable 多次连接失败。另有无桥接历史记录也发生过 durable 断线。没有证据将云端重连归因于缺失包身份，也未取得可比较的同账号 Statsig 配置版本。
+- 本机已启用 Windows 系统代理，用户和机器级均未设置 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY。主机不修改代理设置。进程级代理覆盖和历史启动瞬间的网络状况无法从这些设置还原。
+
+### 新启动与恢复
+
+[ActivateApplication](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication) 没有单次环境块参数。本次利用 [MSIX 应用执行别名](https://devblogs.microsoft.com/insidemsix/activation-via-command-line/) 配合原有子进程环境，仅使用包专用目录下的 `chatgpt-desktop.exe`。启动前核对重解析点、包族、应用 ID 和实际路径。别名缺失或布局无法识别时沿用原 EXE。通过别名启动后再次核对进程包族与真实路径，无法确认时不重复启动。
+
+冷启动通过系统代理做匿名 HEAD 探测，单次上限 2.5 秒，首次失败后等待 0.8 秒再试一次。离线仍可打开桌面。共享连接就绪后后台只读检查一次 `account/read`，不刷新凭据。超时、明确的路由错误、ChatGPT 账号显式返回空路由或需要登录时显示固定提示。旧版缺少路由字段时不误报。该检查无法直接判断 Statsig 或 durable 连通性。
+
+测试时先等任务结束，然后退出旧主机和 ChatGPT，再运行新 EXE。只重启主机可能复用旧桥接。若账号初始化异常，检查登录、网络和代理后在 ChatGPT 新建窗口。确认重启只请求正常关闭，超时后保留桌面。实测时还需比较同账号的工作区切换、计算机使用、插件和云端连接，核对手机任务同步、审批与通知。
+
+以下命令使用合成数据或空账号。最后一项记录包身份、共享握手、空账号提示和清理结果，见 [Windows 隔离验收结果](../verification/rust-desktop-startup-readonly.json)。
+
+```powershell
+cargo test --locked
+cargo test --locked --lib desktop:: -- --include-ignored
+cargo test --locked --test desktop_adapter --test adapter_entry -- --ignored --test-threads=1
+cargo test --locked --bin codex-remote -- --ignored --test-threads=1
+cargo build --locked --release --bin codex-remote --example verify_desktop
+& '.\target\release\examples\verify_desktop.exe'
+```
