@@ -98,6 +98,7 @@ enum Event {
     Ready(Vec<String>),
     // 一并传回本轮服务的停止信号，用来识别停止或换代后才被窗口读取的旧提示。
     AccountNotice(&'static str, tokio::sync::watch::Receiver<bool>),
+    ExitWait(bool, tokio::sync::watch::Receiver<bool>),
     UpdateAvailable,
     Finished(Result<()>),
     Confirm {
@@ -428,6 +429,8 @@ impl Window {
             let confirm_sender = sender.clone();
             let notice_sender = sender.clone();
             let service = shutdown.clone();
+            let wait_sender = sender.clone();
+            let wait_service = shutdown.clone();
             let result = run_host_worker(
                 &directory,
                 HostUi {
@@ -437,6 +440,9 @@ impl Window {
                     }),
                     notice: Box::new(move |message| {
                         let _ = notice_sender.send(Event::AccountNotice(message, service.clone()));
+                    }),
+                    exit_wait: Box::new(move |waiting| {
+                        let _ = wait_sender.send(Event::ExitWait(waiting, wait_service.clone()));
                     }),
                     confirm: Box::new(move |prompt| {
                         connection::confirm_prompt(&confirm_sender, prompt, restart_authorized)
@@ -502,6 +508,14 @@ impl Window {
                     form::service_ready(self);
                 }
                 Event::Ready(_) => {}
+                Event::ExitWait(waiting, service) => {
+                    // 取消、退出程序或上轮结束后，队列里的旧进度不能再显示取消按钮，
+                    // 即便此时下一轮修复恰好也在等待桌面退出。
+                    if self.closing || self.stopping || service.is_closed() || *service.borrow() {
+                        continue;
+                    }
+                    connection::exit_wait(self, waiting);
+                }
                 Event::AccountNotice(message, service) => {
                     // 停止时信号变为 true，服务结束时窗口释放这一轮唯一的发送端。
                     // 即使下一轮已经启动，也不能沿用上轮已进入消息队列的提示。
@@ -865,7 +879,10 @@ impl Window {
                     return;
                 }
                 if self.visual.page == visual::Page::Connection
-                    && self.connection.phase == connection::Phase::ConfirmRestart
+                    && matches!(
+                        self.connection.phase,
+                        connection::Phase::ConfirmRestart | connection::Phase::WaitingForExit
+                    )
                 {
                     connection::command(self, CANCEL_REPAIR);
                     return;
@@ -2310,6 +2327,99 @@ mod tests {
                 .unwrap(),
             "卡片内连接修复验收失败"
         );
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；只模拟等待桌面退出和停止信号，不启动或关闭 ChatGPT"]
+    fn desktop_exit_wait_resumes_or_cancels_only_the_current_repair() {
+        use connection::Phase;
+        run_isolated(false, |window| unsafe {
+            let cancel = GetDlgItem(window.hwnd, CANCEL_REPAIR as i32);
+            let mut previous = None;
+            // 三次模拟修复分别让桌面自行退出、点击取消和按 Esc（统一转成 BACK）。
+            // 手动投递事件，避免启动真实服务或向任何外部窗口发送消息。
+            for action in [None, Some(CANCEL_REPAIR), Some(BACK)] {
+                let (stop, service) = tokio::sync::watch::channel(false);
+                window.stop = Some(stop);
+                let (reply, response) = mpsc::sync_channel(1);
+                window
+                    .sender
+                    .send(Event::Confirm {
+                        reason: "等待恢复共享连接".into(),
+                        reply,
+                    })
+                    .unwrap();
+                window.poll();
+                window.command(REPAIR);
+                assert_eq!(text(cancel), "取消");
+                window.command(CONFIRM_REPAIR);
+                assert!(response.try_recv().unwrap());
+                if let Some(old) = previous.take() {
+                    // 上轮自然结束时停止位仍为 false，必须通过通道关闭识别旧消息。
+                    window.sender.send(Event::ExitWait(true, old)).unwrap();
+                    window.poll();
+                }
+                assert!(window.connection.phase == Phase::Repairing);
+                window
+                    .sender
+                    .send(Event::ExitWait(true, service.clone()))
+                    .unwrap();
+                window.poll();
+                assert!(window.connection.phase == Phase::WaitingForExit);
+                assert_ne!(IsWindowVisible(window.detail), 0);
+                let message = text(window.detail);
+                for hint in ["Ctrl+Q", "托盘", "自动重连"] {
+                    assert!(message.contains(hint), "缺少退出提示 {hint}");
+                }
+                assert_eq!(text(cancel), "取消等待");
+                assert_ne!(IsWindowVisible(cancel), 0);
+                assert_ne!(IsWindowEnabled(cancel), 0);
+                assert_eq!(
+                    IsWindowEnabled(GetDlgItem(window.hwnd, CONFIRM_REPAIR as i32)),
+                    0
+                );
+                if let Some(command) = action {
+                    window.command(command);
+                    assert!(*service.borrow());
+                    window
+                        .sender
+                        .send(Event::ExitWait(false, service.clone()))
+                        .unwrap();
+                    window.poll();
+                    assert!(window.connection.phase == Phase::Stopping);
+                } else {
+                    window
+                        .sender
+                        .send(Event::ExitWait(false, service.clone()))
+                        .unwrap();
+                    window.poll();
+                    // 按钮已撤下；晚到的点击不能停止正在恢复的服务。
+                    window.command(CANCEL_REPAIR);
+                    assert!(window.connection.phase == Phase::Repairing);
+                    window
+                        .sender
+                        .send(Event::Ready(vec!["http://127.0.0.1:3210/".into()]))
+                        .unwrap();
+                    window
+                        .sender
+                        .send(Event::ExitWait(true, service.clone()))
+                        .unwrap();
+                    window.poll();
+                    assert!(window.connection.phase == Phase::Ready);
+                    assert!(!*service.borrow());
+                }
+                assert_eq!(text(cancel), "取消");
+                assert_eq!(IsWindowVisible(cancel), 0);
+                window.sender.send(Event::Finished(Ok(()))).unwrap();
+                window.poll();
+                assert!(window.connection.phase == Phase::Stopped);
+                assert!(window.worker.is_none());
+                previous = Some(service);
+            }
+            window.command(QUIT);
+            window.command(ACCEPT);
+        })
+        .unwrap();
     }
 
     #[test]

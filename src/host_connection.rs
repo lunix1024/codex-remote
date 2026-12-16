@@ -10,6 +10,8 @@ pub(super) enum Phase {
     Fault,
     ConfirmRestart,
     Repairing,
+    // 用户已确认修复，但桌面仍停留在托盘。等待期间保留取消入口，不重复请求关闭。
+    WaitingForExit,
     Stopping,
     Stopped,
 }
@@ -40,13 +42,16 @@ impl Default for State {
 }
 impl State {
     pub fn busy(&self) -> bool {
-        self.phase == Phase::Repairing
+        matches!(self.phase, Phase::Repairing | Phase::WaitingForExit)
     }
     pub fn animated(&self) -> bool {
         matches!(self.phase, Phase::Preparing | Phase::Repairing)
     }
     pub fn warning(&self) -> bool {
-        matches!(self.phase, Phase::UpdateAvailable | Phase::ConfirmRestart)
+        matches!(
+            self.phase,
+            Phase::UpdateAvailable | Phase::ConfirmRestart | Phase::WaitingForExit
+        )
     }
     pub fn fault(&self) -> bool {
         self.phase == Phase::Fault
@@ -147,9 +152,20 @@ pub(super) unsafe fn failed(w: &mut Window, reason: &str) {
     w.connection.restart_authorized = false;
     render(w);
 }
+/// 只有明确确认过的修复流程可以进入等待。忽略重复通知和就绪后才到达的进度，
+/// 避免过期的“取消等待”按钮停止已经连好的服务，也不打断用户正在浏览的其他页面。
+pub(super) unsafe fn exit_wait(w: &mut Window, waiting: bool) {
+    w.connection.phase = match (w.connection.phase, waiting) {
+        (Phase::Repairing, true) => Phase::WaitingForExit,
+        (Phase::WaitingForExit, false) => Phase::Repairing,
+        _ => return,
+    };
+    render(w);
+}
 pub(super) unsafe fn stopping(w: &mut Window) {
     w.connection.cancel_pending();
-    if !w.connection.busy() {
+    // 可选更新在重启服务时保留修复进度；用户取消等待时则立即撤下退出提示。
+    if w.connection.phase != Phase::Repairing {
         w.connection.phase = Phase::Stopping;
     }
     render(w);
@@ -163,6 +179,16 @@ pub(super) unsafe fn stopped(w: &mut Window) {
 }
 
 pub(super) unsafe fn command(w: &mut Window, id: usize) {
+    if id == CANCEL_REPAIR && w.connection.phase == Phase::WaitingForExit {
+        // 等待时仍需锁住配置和二次启动，只有取消可以越过 busy 检查。
+        // 仅通知当前工作线程停止，不再给 ChatGPT 发关闭消息，也不沿用本次重启授权。
+        if !w.closing && !w.stopping {
+            w.connection.restart_requested = false;
+            w.connection.restart_authorized = false;
+            w.request_stop();
+        }
+        return;
+    }
     if w.closing || w.form.busy() || w.connection.busy() {
         return;
     }
@@ -228,6 +254,10 @@ pub(super) unsafe fn render(w: &Window) {
             "将关闭并重新打开 Codex App，可能中断正在执行的任务。",
         ),
         Phase::Repairing => ("正在修复连接", "正在重新检查并恢复共享连接，请稍候…"),
+        Phase::WaitingForExit => (
+            "等待 ChatGPT 退出",
+            "任务结束后，在 ChatGPT 中按 Ctrl+Q，\n或右键 ChatGPT 托盘图标选择“退出”。\n退出后将自动重连。",
+        ),
         Phase::Stopping => ("正在停止服务", "正在断开手机连接，电脑上的任务继续运行。"),
         Phase::Stopped => (
             "服务已停止",
@@ -260,11 +290,19 @@ pub(super) unsafe fn render(w: &Window) {
         })
         .as_ptr(),
     );
+    // 与重启确认共用同一个原生按钮。离开等待阶段即恢复原文案和可用状态。
+    let waiting = w.connection.phase == Phase::WaitingForExit;
+    SetWindowTextW(
+        GetDlgItem(w.hwnd, CANCEL_REPAIR as i32),
+        wide(if waiting { "取消等待" } else { "取消" }).as_ptr(),
+    );
     for id in [REPAIR, CONFIRM_REPAIR, CANCEL_REPAIR, CONNECTION_SETTINGS] {
-        EnableWindow(
-            GetDlgItem(w.hwnd, id as i32),
-            (!w.form.busy() && !w.connection.busy()) as i32,
-        );
+        let enabled = if waiting {
+            id == CANCEL_REPAIR && !w.closing && !w.stopping
+        } else {
+            !w.form.busy() && !w.connection.busy()
+        };
+        EnableWindow(GetDlgItem(w.hwnd, id as i32), enabled as i32);
     }
     if let Some(message) = notice {
         w.update_tray(&format!(

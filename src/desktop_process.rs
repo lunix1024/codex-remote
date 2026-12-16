@@ -158,12 +158,18 @@ mod windows {
         1
     }
 
+    /// 始终检查最初核验过的进程句柄。用户可能在等待期间自行更新或打开另一份
+    /// 桌面，不能跟着新进程重复发送关闭请求，也不能仅凭窗口已隐藏就认为退出。
+    fn all_exited(processes: &[DesktopProcess]) -> Result<bool> {
+        processes.iter().try_fold(true, |all, process| {
+            process.exited().map(|exited| all && exited)
+        })
+    }
+
     async fn wait_closed(processes: &[DesktopProcess], duration: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + duration;
         loop {
-            if processes.iter().try_fold(true, |all, process| {
-                process.exited().map(|exited| all && exited)
-            })? {
+            if all_exited(processes)? {
                 return Ok(true);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -175,25 +181,46 @@ mod windows {
 
     /// 只能在用户明确确认后请求正常关闭。ChatGPT 可能正在完成任务、等待保存
     /// 或仅收起到托盘。无法确认已退出时必须保留原进程和共享记录，由用户手动处理。
-    pub(super) async fn stop(executable: &Path) -> Result<()> {
+    pub(super) async fn stop(
+        executable: &Path,
+        exit_wait: Option<&(dyn Fn(bool) + Sync)>,
+    ) -> Result<()> {
         let processes = collect(executable)?;
-        close_processes(processes, Duration::from_secs(8)).await
+        close_processes(processes, Duration::from_secs(8), exit_wait).await
     }
 
     /// 测试仅传入自己创建的子进程句柄，不枚举或关闭用户正在使用的真实桌面。
-    async fn close_processes(processes: Vec<DesktopProcess>, grace: Duration) -> Result<()> {
+    async fn close_processes(
+        processes: Vec<DesktopProcess>,
+        grace: Duration,
+        exit_wait: Option<&(dyn Fn(bool) + Sync)>,
+    ) -> Result<()> {
         unsafe {
             EnumWindows(
                 Some(close_window),
                 &processes as *const Vec<DesktopProcess> as LPARAM,
             )
         };
-        if !wait_closed(&processes, grace).await? {
-            return Err(AppError::internal(
-                "ChatGPT 尚未退出。请等任务结束后手动退出桌面，再启动服务。",
-            ));
+        if wait_closed(&processes, grace).await? {
+            return Ok(());
         }
-        Ok(())
+        // 新版 Windows 桌面可以把关闭最后一个窗口解释为收起到托盘。仅在主机
+        // 提供了提示和取消入口时继续等待，非交互调用仍按原来的时限返回错误。
+        let Some(notify) = exit_wait else {
+            return Err(AppError::internal(
+                "ChatGPT 尚未退出。请等任务结束后，在 ChatGPT 中按 Ctrl+Q 手动退出，再重试连接。",
+            ));
+        };
+        notify(true);
+        // 不派生后台任务。主机取消时会直接丢弃当前等待并释放句柄，之后即使
+        // 用户退出 ChatGPT 也不会触发重启，原有连接记录仍由用户保留。
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if all_exited(&processes)? {
+                notify(false);
+                return Ok(());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -221,7 +248,7 @@ mod windows {
                     "--nocapture",
                 ])
                 .env("CODEX_REMOTE_RESTART_FIXTURE", "1")
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
@@ -236,8 +263,9 @@ mod windows {
                     .map_while(std::result::Result::ok)
                 {
                     if line == "RESTART_FIXTURE_READY" {
+                        // 就绪后继续读取，直到测试进程自然结束。提前关闭管道会让
+                        // 子进程写入测试结果时失败，掩盖原本正常的退出状态。
                         let _ = sender.send(());
-                        break;
                     }
                 }
             });
@@ -256,7 +284,54 @@ mod windows {
             use std::io::Write;
             println!("RESTART_FIXTURE_READY");
             std::io::stdout().flush().unwrap();
-            std::thread::sleep(Duration::from_secs(30));
+            // 由测试持有 stdin 写端，释放它模拟用户从托盘正常退出，无需操作个人桌面。
+            let mut input = String::new();
+            let _ = std::io::stdin().read_line(&mut input);
+        }
+
+        #[tokio::test]
+        async fn tray_desktop_resumes_only_after_manual_exit() {
+            let mut child = fixture();
+            let process = DesktopProcess::open(child.0.id(), &std::env::current_exe().unwrap())
+                .unwrap()
+                .unwrap();
+            let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let notify = |waiting| events.send(waiting).unwrap();
+            let work = close_processes(vec![process], Duration::ZERO, Some(&notify));
+            tokio::pin!(work);
+            // 复现最后一个窗口已隐藏、进程仍驻留的情况。不能直接回到“重试连接”。
+            tokio::select! {
+                result = &mut work => panic!("托盘进程尚未退出就结束了修复：{result:?}"),
+                waiting = received.recv() => assert_eq!(waiting, Some(true)),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("缺少手动退出提示"),
+            }
+            assert!(child.0.try_wait().unwrap().is_none());
+            drop(child.0.stdin.take());
+            tokio::time::timeout(Duration::from_secs(4), work)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.try_recv(), Ok(false));
+            assert!(received.try_recv().is_err(), "同一次修复只能恢复一次");
+            assert!(child.0.wait().unwrap().success());
+        }
+
+        #[tokio::test]
+        async fn cancelling_tray_wait_keeps_the_verified_process_alive() {
+            let mut child = fixture();
+            let process = DesktopProcess::open(child.0.id(), &std::env::current_exe().unwrap())
+                .unwrap()
+                .unwrap();
+            let events = std::sync::Mutex::new(Vec::new());
+            let notify = |waiting| events.lock().unwrap().push(waiting);
+            // 主机的停止信号会丢弃等待中的 future。取消后既不再投递关闭消息，
+            // 也不能留下一个脱离当前服务、会在用户退出后重新打开桌面的后台任务。
+            let work = close_processes(vec![process], Duration::ZERO, Some(&notify));
+            assert!(tokio::time::timeout(Duration::from_millis(80), work)
+                .await
+                .is_err());
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert_eq!(*events.lock().unwrap(), vec![true]);
         }
 
         #[tokio::test]
@@ -291,7 +366,7 @@ mod windows {
                 .unwrap());
             // 隔离进程没有可接收 WM_CLOSE 的窗口，等价于仍有任务或驻留托盘而未退出。
             // 确认重启只允许请求正常关闭，超时后不能继续强杀或另开一份桌面。
-            let error = close_processes(vec![process], Duration::ZERO)
+            let error = close_processes(vec![process], Duration::ZERO, None)
                 .await
                 .unwrap_err();
             assert!(error.message.contains("手动退出"));
@@ -307,13 +382,16 @@ mod windows {
             let process = DesktopProcess::open(child.0.id(), &std::env::current_exe().unwrap())
                 .unwrap()
                 .unwrap();
-            // 正常退出分支只观察句柄；此处由 fixture 所有者回收，不借用任何真实桌面。
-            child.0.kill().unwrap();
-            child.0.wait().unwrap();
-            assert!(wait_closed(&[process], Duration::from_secs(1))
-                .await
-                .unwrap());
-            close_processes(Vec::new(), Duration::ZERO).await.unwrap();
+            // 宽限期内正常退出时直接继续，不应闪现手动退出提示。
+            drop(child.0.stdin.take());
+            close_processes(
+                vec![process],
+                Duration::from_secs(2),
+                Some(&|_| panic!("正常退出无需等待提示")),
+            )
+            .await
+            .unwrap();
+            assert!(child.0.wait().unwrap().success());
         }
     }
 }
@@ -389,9 +467,12 @@ pub(crate) fn running(executable: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) async fn stop(executable: &Path) -> Result<()> {
+pub(crate) async fn stop(
+    executable: &Path,
+    _exit_wait: Option<&(dyn Fn(bool) + Sync)>,
+) -> Result<()> {
     #[cfg(windows)]
-    return windows::stop(executable).await;
+    return windows::stop(executable, _exit_wait).await;
     #[cfg(target_os = "macos")]
     return macos::stop(executable).await;
     #[cfg(not(any(windows, target_os = "macos")))]

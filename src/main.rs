@@ -132,6 +132,9 @@ fn open_window(tray: bool) -> Result<()> {
 struct HostUi {
     ready: Box<dyn FnOnce(Vec<String>) + Send>,
     confirm: Box<dyn Fn(desktop::RestartPrompt<'_>) -> bool + Send>,
+    /// 只有 Windows 托盘驻留需要此进度通知。取消仍使用当前服务的停止信号。
+    #[cfg(windows)]
+    exit_wait: Box<dyn Fn(bool) + Send + Sync>,
     /// 登录状态与本地连接独立。界面只接收固定提示，不转交账号信息或上游错误正文。
     notice: Box<dyn Fn(&'static str) + Send + Sync>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -173,6 +176,8 @@ async fn launch(
     let HostUi {
         ready,
         confirm,
+        #[cfg(windows)]
+        exit_wait,
         notice,
         mut shutdown,
     } = ui;
@@ -197,10 +202,17 @@ async fn launch(
     // 启动锁与监听端口先取得，再发现/打开桌面；失败时不留下多余桌面实例。
     let _lock = platform::startup_lock(&runtime)?;
     let listener = bind_listener(&values.host, values.port)?;
-    // 初始化阶段也可取消。停止只释放主机资源，Codex 桌面与任务继续运行。
+    #[cfg(windows)]
+    let preparation =
+        desktop::prepare_with_exit_wait(&runtime, exe, confirm, Some(exit_wait.as_ref()));
+    #[cfg(target_os = "macos")]
+    let preparation = desktop::prepare_with_confirmation(&runtime, exe, confirm);
+    // 初始化阶段也可取消。若退出检测和取消同时就绪，先处理取消，
+    // 让等待流程随本轮服务一起释放，避免用户取消后又重启 ChatGPT。
     let attached = tokio::select! {
-        connection = desktop::prepare_with_confirmation(&runtime, exe, confirm) => connection?,
+        biased;
         _ = wait_for_stop(&mut shutdown) => return Ok(()),
+        connection = preparation => connection?,
     };
     server::run_with_rpc_ready(
         server::Config {

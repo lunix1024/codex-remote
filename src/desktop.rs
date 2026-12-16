@@ -687,6 +687,18 @@ pub async fn prepare_with_confirmation(
     exe: &Path,
     confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
 ) -> Result<AttachedConnection> {
+    prepare_with_exit_wait(runtime, exe, confirm, None).await
+}
+
+/// Windows 主机可在确认重启后展示手动退出提示。只有宽限期过后仍有进程
+/// 驻留才通知 true，全部正常退出后通知 false。未提供界面的调用仍有限时保护。
+pub async fn prepare_with_exit_wait(
+    runtime: &Path,
+    exe: &Path,
+    confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
+    exit_wait: Option<&(dyn Fn(bool) + Sync)>,
+) -> Result<AttachedConnection> {
+    let restart = || restart(runtime, exe, exit_wait);
     match prepare(runtime, exe).await {
         Ok(connection) => {
             let record = read_record(&connection.record_path).await?;
@@ -695,9 +707,9 @@ pub async fn prepare_with_confirmation(
                 Some(_) => Some("检测到旧版桥接仍在运行。重启 Codex App 后，可以启用当前程序附带的新版桥接。"),
                 None => Some("当前桥接没有构建信息，暂时无法确认是否为新版。可以重启 Codex App，切换到当前程序附带的桥接。"),
             };
-            refresh_adapter(connection, reason, confirm, || restart(runtime, exe)).await
+            refresh_adapter(connection, reason, confirm, restart).await
         }
-        attempt => recover_connection(attempt, confirm, || restart(runtime, exe)).await,
+        attempt => recover_connection(attempt, confirm, restart).await,
     }
 }
 
@@ -740,9 +752,17 @@ async fn recover_connection<T, F: std::future::Future<Output = Result<T>>>(
 
 /// 确认后重新发现当前安装并核验目标；不使用连接文件中的 PID 来结束任何进程。
 /// 只有桌面退出后才删除当前指针，历史会话目录保留，随后仍走正常共享启动与握手流程。
-async fn restart(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
+async fn restart(
+    runtime: &Path,
+    exe: &Path,
+    exit_wait: Option<&(dyn Fn(bool) + Sync)>,
+) -> Result<AttachedConnection> {
     let installation = check().await?;
-    crate::desktop_process::stop(&installation.executable).await?;
+    crate::desktop_process::stop(&installation.executable, exit_wait).await?;
+    // 等待手动退出期间，Microsoft Store 可能已经切换到新的安装目录。
+    // 重新解析当前包并只读检查是否已有新实例，不能沿用旧路径或再次请求关闭。
+    #[cfg(windows)]
+    let installation = check().await?;
     assert_desktop_stopped(&installation)?;
     match tokio::fs::remove_file(runtime.join("desktop-current.json")).await {
         Ok(()) => {}

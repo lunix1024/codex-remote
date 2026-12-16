@@ -197,6 +197,7 @@ pub(in super::super) unsafe fn layout(w: &Window) {
                 ),
                 Phase::Fault => ("暂时无法连接", "请查看问题详情，处理后重试连接。"),
                 Phase::ConfirmRestart => ("重启 Codex App？", ""),
+                Phase::WaitingForExit => ("请完全退出 ChatGPT", ""),
                 _ => ("", ""),
             };
             let status = text(w.status);
@@ -223,6 +224,7 @@ pub(in super::super) unsafe fn layout(w: &Window) {
                     place(CANCEL_REPAIR, center - 134, top, 112, 44);
                     place(CONFIRM_REPAIR, center - 10, top, 144, 44);
                 }
+                Phase::WaitingForExit => place(CANCEL_REPAIR, center - 84, top + 10, 168, 44),
                 _ => {}
             }
         }
