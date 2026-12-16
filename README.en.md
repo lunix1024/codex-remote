@@ -189,6 +189,10 @@ Migrating from early versions that still lock the main EXE requires exiting both
 
 **macOS** looks for `Codex.app` or a Codex-enabled `ChatGPT.app` in `/Applications` and `~/Applications`. The app must have the bundle identifier `com.openai.codex` and include the bundled backend. For a custom location, see [Advanced deployment](#advanced-deployment).
 
+Before opening a new desktop app, the host sends an HTTPS HEAD request to `https://chatgpt.com/` without account information or cookies. If the check fails, it waits briefly and retries once. macOS opens the app even if the service remains unavailable. Reusing a shared connection skips this check.
+
+Once the service is ready, the host checks desktop sign-in once in the background over the existing connection. **查看登录提示** (View sign-in notice) leaves pairing available. If account lookup times out or workspace routing fails, check your network and try **File → New Window** in ChatGPT. For a full restart, wait for tasks to finish, stop the service, quit ChatGPT with `⌘Q`, then start the service again. Restarting only the service reuses the shared desktop.
+
 If the desktop app needs a restart, macOS displays a confirmation dialog. The default action keeps the current app running. Confirming requests a normal quit. If the app is unresponsive, wait until tasks finish, quit the desktop app manually, and click **启动服务** (Start service).
 
 **Windows** shows connection progress in the main window and provides repair and configuration options on the right when needed. Startup leaves the running Codex App intact.

@@ -8,6 +8,7 @@ pub(crate) const SOURCE_FILES: &[&str] = &[
     "src/adapter.rs",
     "src/adapter_snapshot.rs",
     "src/desktop.rs",
+    "src/desktop/macos.rs",
     "src/desktop_macos.m",
     "src/platform.rs",
     "src/error.rs",
@@ -29,7 +30,9 @@ pub(crate) fn fingerprint(
     let mut hash = Sha256::new();
     add(&mut hash, "target", target.as_bytes());
     for path in SOURCE_FILES {
-        if *path == "src/desktop_macos.m" && !target.ends_with("-apple-darwin") {
+        if matches!(*path, "src/desktop_macos.m" | "src/desktop/macos.rs")
+            && !target.ends_with("-apple-darwin")
+        {
             continue;
         }
         add(&mut hash, path, &read(path)?);

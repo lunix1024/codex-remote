@@ -37,6 +37,8 @@ enum Action {
 enum Event {
     Endpoint(String, u16),
     Ready(Vec<String>),
+    // 登录检查只传预设文案。原始 RPC 响应、账号或错误详情不能进入窗口状态。
+    Notice(&'static str),
     Confirm(String, mpsc::SyncSender<bool>),
     UpdateAvailable(String),
     Finished(codex_remote::error::Result<()>),
@@ -59,6 +61,7 @@ struct Controller {
     stop: Option<watch::Sender<bool>>,
     pending: Option<mpsc::SyncSender<bool>>,
     update_reason: Option<String>,
+    notice: Option<&'static str>,
     after_stop: AfterStop,
     links: Vec<String>,
     custom: Option<String>,
@@ -81,6 +84,7 @@ impl Controller {
             stop: None,
             pending: None,
             update_reason: None,
+            notice: None,
             after_stop: AfterStop::Idle,
             links: Vec::new(),
             update: None,
@@ -119,8 +123,12 @@ impl Controller {
         std::thread::spawn(move || {
             let ready = sender.clone();
             let confirm = sender.clone();
+            let notice = sender.clone();
             let ui = HostUi {
                 shutdown,
+                notice: Box::new(move |message| {
+                    let _ = notice.send(Event::Notice(message));
+                }),
                 ready: Box::new(move |links| {
                     let _ = ready.send(Event::Ready(links));
                 }),
@@ -137,6 +145,7 @@ impl Controller {
         self.after_stop = next;
         self.links.clear();
         self.update_reason = None;
+        self.notice = None;
         // 关闭确认通道等价于拒绝，退出时不能让工作线程永远等待弹窗。
         self.pending.take();
         if let Some(stop) = &self.stop {
@@ -152,6 +161,7 @@ impl Controller {
         self.endpoint = None;
         self.links.clear();
         self.update_reason = None;
+        self.notice = None;
         self.pending.take();
         // 旧服务已释放启动锁和端口，此时才能启动下一轮或通知 AppKit 退出。
         self.update = Some(
@@ -176,6 +186,12 @@ impl Controller {
                 _ if stopping => continue,
                 Event::Endpoint(host, port) => self.endpoint = Some((host, port)),
                 Event::UpdateAvailable(reason) => self.update_reason = Some(reason),
+                Event::Notice(message) => {
+                    // 登录状态与手机连接相互独立。链接尚未生成时仅暂存提示；
+                    // 生成后随当前地址一起更新，不干扰重启确认或正在编辑的配置。
+                    self.notice = Some(message);
+                    self.show_links();
+                }
                 Event::Confirm(reason, reply) => {
                     self.pending = Some(reply);
                     self.update = Some(json!({"phase":"confirm","message":reason}));
@@ -211,6 +227,7 @@ impl Controller {
         self.update = Some(json!({
             "phase":"ready","addresses":addresses,"index":index,"link":link,
             "update":self.update_reason.as_deref().unwrap_or(""),
+            "notice":self.notice.unwrap_or_default(),
             "qr":qr_png(link).unwrap_or_default(),"custom":self.custom.as_deref().unwrap_or("")
         }));
     }
@@ -490,6 +507,61 @@ mod tests {
             RestartPrompt::AdapterUpdate("可更新"),
             true
         ));
+    }
+
+    #[test]
+    fn early_login_notice_waits_for_ready_and_expires_with_the_service() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        let (stop, shutdown) = watch::channel(false);
+        host.stop = Some(stop);
+        // 桌面检测和扫码服务有各自的就绪时间。先到的提示不能提前显示二维码、
+        // 触发重启，或覆盖启动中的页面。
+        host.sender.send(Event::Notice("请检查登录状态。")).unwrap();
+        assert_eq!(host.poll(), json!({}));
+        assert!(!*shutdown.borrow());
+        let ready = || Event::Ready(vec!["http://127.0.0.1:3210/#token=example".into()]);
+        host.sender.send(ready()).unwrap();
+        let state = host.poll();
+        assert_eq!(state["phase"], "ready");
+        assert_eq!(state["notice"], "请检查登录状态。");
+        assert!(!state["qr"].as_str().unwrap().is_empty());
+
+        host.handle(Action::Stop).unwrap();
+        host.sender.send(Event::Notice("过期提示")).unwrap();
+        assert_eq!(host.poll()["phase"], "stopping");
+        host.sender.send(Event::Finished(Ok(()))).unwrap();
+        assert_eq!(host.poll()["phase"], "stopped");
+        host.sender.send(ready()).unwrap();
+        assert_eq!(host.poll()["notice"], "");
+    }
+
+    #[test]
+    fn late_login_notice_preserves_qr_selected_address_and_update() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        let (stop, shutdown) = watch::channel(false);
+        host.stop = Some(stop);
+        host.sender
+            .send(Event::UpdateAvailable("可更新".into()))
+            .unwrap();
+        host.sender
+            .send(Event::Ready(vec![
+                "http://127.0.0.1:3210/#token=example".into(),
+                "http://192.168.1.8:3210/#token=example".into(),
+            ]))
+            .unwrap();
+        assert_eq!(host.poll()["index"], 1);
+        host.handle(Action::Select { index: 0 }).unwrap();
+        let before = host.poll();
+        host.sender.send(Event::Notice("登录检查超时。")).unwrap();
+        let after = host.poll();
+        assert_eq!(after["notice"], "登录检查超时。");
+        for key in ["phase", "index", "link", "qr", "update"] {
+            assert_eq!(after[key], before[key]);
+        }
+        assert!(!*shutdown.borrow());
+        assert!(host.pending.is_none());
     }
 
     #[test]

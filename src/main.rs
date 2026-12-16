@@ -132,6 +132,9 @@ fn open_window(tray: bool) -> Result<()> {
 struct HostUi {
     ready: Box<dyn FnOnce(Vec<String>) + Send>,
     confirm: Box<dyn Fn(desktop::RestartPrompt<'_>) -> bool + Send>,
+    /// 登录状态与本地连接独立。界面只接收固定提示，不转交账号信息或上游错误正文。
+    #[cfg(target_os = "macos")]
+    notice: Box<dyn Fn(&'static str) + Send + Sync>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -171,6 +174,8 @@ async fn launch(
     let HostUi {
         ready,
         confirm,
+        #[cfg(target_os = "macos")]
+        notice,
         mut shutdown,
     } = ui;
     // 保留现有 HTTPS 部署。证书配置不完整时在启动桌面前报错，不降级到 HTTP。
@@ -196,10 +201,10 @@ async fn launch(
     let listener = bind_listener(&values.host, values.port)?;
     // 初始化阶段也可取消。停止只释放主机资源，Codex 桌面与任务继续运行。
     let attached = tokio::select! {
-        connection = desktop::prepare_with_confirmation(&runtime, exe, |prompt| confirm(prompt)) => connection?,
+        connection = desktop::prepare_with_confirmation(&runtime, exe, confirm) => connection?,
         _ = wait_for_stop(&mut shutdown) => return Ok(()),
     };
-    server::run_with_ready(
+    server::run_with_rpc_ready(
         server::Config {
             runtime,
             tls,
@@ -208,7 +213,19 @@ async fn launch(
         attached,
         listener,
         async move { wait_for_stop(&mut shutdown).await },
-        ready,
+        move |links, _rpc| {
+            ready(links);
+            #[cfg(target_os = "macos")]
+            tokio::spawn(async move {
+                // 桌面完成共享握手后仍可能在等待工作区路由。此检查不占用二维码的启动路径，
+                // 也不建立额外的后端连接；服务结束后不再向下一轮窗口发送提示。
+                if let Some(message) = desktop::account_notice(&_rpc).await {
+                    if _rpc.connected() {
+                        notice(message);
+                    }
+                }
+            });
+        },
     )
     .await
 }

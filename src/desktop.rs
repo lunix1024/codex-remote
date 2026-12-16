@@ -12,6 +12,11 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::account_notice;
+
 /// 仅对可以通过重建桌面共享连接恢复的状态提供重启确认；安装和文件权限错误直接报告。
 const DESKTOP_RESTART_REQUIRED: &str = "DESKTOP_RESTART_REQUIRED";
 
@@ -585,8 +590,8 @@ fn assert_desktop_stopped(installation: &DesktopInstallation) -> Result<()> {
     Ok(())
 }
 
-/// 正式入口与隔离 GUI 验收共用同一份命令构造。验收只在返回的 Command 上追加
-/// 独立 Electron/CODEX_HOME 目录，不复制参数清理和桌面工具环境的核心实现。
+/// 正式入口与隔离 GUI 验收共用同一份桥接环境。macOS 正式启动只把指定的桥接
+/// 变量转交给 NSWorkspace；隔离验收仍可给 Command 追加独立的 Electron/CODEX_HOME。
 /// 桌面只持有独立桥接副本的路径，主机服务退出后即可替换用户下载的主 EXE。
 pub async fn desktop_command(
     installation: &DesktopInstallation,
@@ -642,7 +647,7 @@ pub async fn desktop_command(
             | windows_sys::Win32::System::Threading::DETACHED_PROCESS,
     );
     #[cfg(target_os = "macos")]
-    // 独立进程组避免主机进程组的退出信号中断桌面及运行中的任务。
+    // 隔离验收直接 spawn 时使用独立进程组；正式桌面的进程生命周期由系统管理。
     command.process_group(0).env_remove("ELECTRON_RUN_AS_NODE");
     Ok(command)
 }
@@ -750,6 +755,12 @@ async fn start_desktop(
         let _ = tokio::fs::remove_dir(&directory).await;
         return Err(error);
     }
+    #[cfg(target_os = "macos")]
+    let desktop_pid = {
+        let command = desktop_command(installation, exe, &directory).await?;
+        macos::launch(installation, &command).await?
+    };
+    #[cfg(not(target_os = "macos"))]
     let mut desktop = desktop_command(installation, exe, &directory)
         .await?
         .spawn()
@@ -757,7 +768,13 @@ async fn start_desktop(
     let record_path = directory.join("connection.json");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     loop {
-        if desktop.try_wait()?.is_some() {
+        // Launch Services 返回的应用不是主机子进程，不能用 waitpid 或持有子进程句柄。
+        // PID 仅用于判断提前退出，真正的成功条件仍是本次私有目录中的连接记录和握手。
+        #[cfg(target_os = "macos")]
+        let exited = !platform::process_exists(desktop_pid);
+        #[cfg(not(target_os = "macos"))]
+        let exited = desktop.try_wait()?.is_some();
+        if exited {
             return Err(AppError::internal(
                 "Codex App 在共享连接就绪前退出，请检查桌面安装。",
             ));
@@ -789,7 +806,7 @@ async fn start_desktop(
 mod tests {
     use super::*;
 
-    fn fixture_installation(root: &Path) -> DesktopInstallation {
+    pub(super) fn fixture_installation(root: &Path) -> DesktopInstallation {
         #[cfg(target_os = "macos")]
         let executable = root.join("Codex.app/Contents/MacOS/Codex");
         #[cfg(not(target_os = "macos"))]
@@ -800,7 +817,7 @@ mod tests {
         }
     }
 
-    async fn native_fixture(path: &Path) {
+    pub(super) async fn native_fixture(path: &Path) {
         tokio::fs::create_dir_all(path.parent().unwrap())
             .await
             .unwrap();

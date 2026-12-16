@@ -772,6 +772,21 @@ pub async fn run_with_ready(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ready: impl FnOnce(Vec<String>) + Send,
 ) -> Result<()> {
+    run_with_rpc_ready(config, attached, listener, shutdown, |links, _| {
+        ready(links)
+    })
+    .await
+}
+
+/// 主机可在就绪后通过现有 RPC 客户端检查桌面状态，不创建第二条业务连接。
+/// 原有调用方仍只接收连接链接，网关不会为这些调用方额外发出任何请求。
+pub async fn run_with_rpc_ready(
+    config: Config,
+    attached: AttachedConnection,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    ready: impl FnOnce(Vec<String>, Arc<Rpc>) + Send,
+) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = if let Some((certificate, key)) = &config.tls {
         Some(
@@ -850,7 +865,7 @@ pub async fn run_with_ready(
         }
     });
     // 将带口令的链接直接移交给主机窗口，不在网关长期运行的任务中保留副本。
-    ready(addresses);
+    ready(addresses, rpc.clone());
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let result = if let Some(tls) = tls {
         axum_server::from_tcp_rustls(listener, tls)

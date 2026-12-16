@@ -282,7 +282,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     NSStatusItem *_item;
     NSMenuItem *_menuStatus, *_menuToggle;
     CRSurface *_poster, *_sidebar, *_join, *_empty, *_prefs, *_form, *_dot;
-    CRButton *_service, *_settings, *_qr, *_zoom, *_copyLink, *_addresses, *_update;
+    CRButton *_service, *_settings, *_qr, *_zoom, *_copyLink, *_addresses, *_update, *_notice;
     CRButton *_action, *_details, *_preferencesNav, *_configNav, *_save, *_reveal;
     NSSwitch *_login;
     NSSegmentedControl *_theme;
@@ -368,6 +368,10 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
          action:@selector(hide:) frame:NSMakeRect(36, 199, 142, 37)];
     _service = [self add:_poster title:@"停止服务" icon:@"stop" style:CRGlass
         action:@selector(service:) frame:NSMakeRect(188, 199, 116, 37)];
+    // 提示独占左栏一行，不挤占右栏的二维码或桥接更新入口。
+    _notice = [self add:_poster title:@"查看登录提示" icon:@"exclamationmark.triangle"
+        style:CRGlass action:@selector(loginNotice:) frame:NSMakeRect(36, 248, 268, 37)];
+    _notice.hidden = YES;
     _settings = [self add:root title:@"设置" icon:@"gearshape" style:CRText
         action:@selector(settings:) frame:NSZeroRect];
     _settings.accessibilityLabel = @"偏好设置";
@@ -658,6 +662,15 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     [dialog(@"问题详情", _state[@"message"], @"好", nil) runModal];
 }
 
+- (void)loginNotice:(id)sender {
+    // 用户主动查看才展示详情，登录自启或收起到菜单栏时不抢占桌面焦点。
+    // 提示不包含重启授权，也不会阻塞主线程继续接收主机状态。
+    NSString *message = _state[@"notice"];
+    if (!message.length || _window.attachedSheet) return;
+    [dialog(@"桌面登录提示", message, @"好", nil)
+        beginSheetModalForWindow:_window completionHandler:nil];
+}
+
 - (void)repair:(id)sender {
     BOOL update = sender == _update;
     NSString *reason = update ? _state[@"update"] : _state[@"message"];
@@ -689,6 +702,9 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
         @"stopping":@"正在停止服务", @"stopped":@"服务已停止", @"repairing":@"正在修复连接",
         @"error":binding ? @"连接需要修复" : @"需要手动处理", @"confirm":@"连接需要修复"}[phase] ?: @"";
     _menuStatus.title = [@"Codex Remote · " stringByAppendingString:_status.stringValue];
+    _notice.hidden = !ready || ![state[@"notice"] length];
+    if (!_notice.hidden)
+        _menuStatus.title = [_menuStatus.title stringByAppendingString:@" · 有登录提示"];
     _item.button.toolTip = _menuStatus.title;
     _menuToggle.title = ready ? @"停止服务" : initialError ? @"检查连接配置" :
         confirm ? @"查看连接问题" : @"启动服务";
