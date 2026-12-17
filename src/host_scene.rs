@@ -7,9 +7,7 @@ use icons::Icon;
 unsafe fn landscape(w: &Window, dc: HDC, g: &Grid, night: bool) {
     let width = w.px(g.split);
     let height = w.px(g.height);
-    let live = !g.side
-        && !w.addresses.is_empty()
-        && matches!(w.connection.phase, Phase::Ready | Phase::UpdateAvailable);
+    let live = !g.side && w.connection_ready();
     let index = 2 * night as usize + live as usize;
     let pixels = &w.visual.scenery[index];
     let info = BITMAPINFO {
@@ -106,8 +104,6 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
         span,
         gap,
         port,
-        qr,
-        qr_y,
         side,
         ..
     } = g;
@@ -281,18 +277,8 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
             span,
             w.address.error,
         ),
-        Page::Connection
-            if !w.addresses.is_empty()
-                && matches!(w.connection.phase, Phase::Ready | Phase::UpdateAvailable) =>
-        {
-            symbol(
-                Icon::Expand,
-                center + qr / 2 + 11,
-                qr_y + qr - 24,
-                16,
-                p.muted,
-            );
-        }
+        // 已就绪时放大与显隐都交给真实按钮，避免闭眼后背景还留着放大图标。
+        Page::Connection if w.connection_ready() => {}
         Page::Connection | Page::Confirm(_) => {
             let top = height / 2
                 - if w.visual.page == Page::Connection {

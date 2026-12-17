@@ -1,7 +1,13 @@
 // 在进程主线程上离屏绘制真实窗口。仅替代 Rust 边界，不启动服务、不读取用户的连接信息。
 #import "../src/host_macos.m"
 
+static NSDictionary *pollReply;
+
 char *cr_request(const char *json) {
+    if (strstr(json, "\"poll\"")) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:pollReply ?: @{} options:0 error:nil];
+        return strdup([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
+    }
     if (strstr(json, "\"validate\""))
         return strdup("{\"error\":\"端口无效\",\"field\":\"port\"}");
     return strdup("{\"host\":\"0.0.0.0\",\"port\":\"3210\",\"password\":\"example-only\"}");
@@ -23,6 +29,7 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
 - (void)checkSettings {
     self.version = @"test";
     [self buildWindow];
+    [self checkQrVisibility];
     NSView *root = _window.contentView;
     NSArray *sizes = @[[NSValue valueWithSize:root.bounds.size],
                        [NSValue valueWithSize:_window.contentMinSize],
@@ -46,6 +53,60 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
                  @"%@ 被纵向拉伸，文字会偏离中心", input.accessibilityLabel);
     }
     [self checkDraft];
+}
+
+// 对同一块画面取样，验证地址改变时遮罩下确实没有绘出码点。避开中央锁、文字和四角线。
+- (NSColor *)qrSample {
+    NSBitmapImageRep *rep = [_qr bitmapImageRepForCachingDisplayInRect:_qr.bounds];
+    [_qr cacheDisplayInRect:_qr.bounds toBitmapImageRep:rep];
+    return [rep colorAtX:rep.pixelsWide / 4 y:rep.pixelsHigh / 4];
+}
+
+- (void)checkQrVisibility {
+    // 两张不同的本地图片代替二维码，便于区分切址前后的内容，不需要真实服务或访问口令。
+    NSData *first = [NSData dataWithContentsOfFile:@"assets/brand/host-logo.png"];
+    NSData *second = [NSData dataWithContentsOfFile:@"assets/brand/host-night.png"];
+    NSMutableDictionary *ready = [@{@"phase":@"ready", @"index":@0,
+        @"addresses":@[@"http://127.0.0.1:3210/", @"http://192.0.2.1:3210/"],
+        @"link":@"demo-one", @"qr":[first base64EncodedStringWithOptions:0]} mutableCopy];
+    pollReply = ready;
+    [self poll:nil];
+    NSAssert(!_join.hidden && !_qr.hidden && _qr.enabled && _qr.image && !_zoom.hidden &&
+             !_qrEye.hidden && [_qrEye.accessibilityLabel isEqual:@"隐藏二维码"], @"首次应能扫码和放大");
+    NSColor *shown = [self qrSample];
+    [_qrEye performClick:nil];
+    NSColor *covered = [self qrSample];
+    NSAssert(![shown isEqual:covered] && !_qr.hidden && !_qr.image && !_qr.enabled &&
+             _zoom.hidden && !_zoom.enabled && [_qrEye.accessibilityLabel isEqual:@"显示二维码"],
+             @"闭眼后应清空可放大的图片并显示遮罩");
+    ready[@"index"] = @1;
+    ready[@"link"] = @"demo-two";
+    ready[@"qr"] = [second base64EncodedStringWithOptions:0];
+    ready[@"update"] = @"演示更新";
+    [self showPage:CRPreferences];
+    [self poll:nil];
+    [self showPage:CRConnection];
+    NSAssert([covered isEqual:[self qrSample]] && !_qr.image && !_qr.enabled && _zoom.hidden,
+             @"切换地址、页面或出现更新提示不应自动揭开遮罩");
+    NSAssert(!NSIntersectsRect(_qr.frame, _qrEye.frame) && NSContainsRect(_join.bounds, _qrEye.frame) &&
+             NSMinY(_qrEye.frame) == NSMinY(_qr.frame) && NSMinX(_qrEye.frame) == NSMinX(_zoom.frame),
+             @"眼睛应跟随扫码框右上角，不应遮挡二维码");
+    NSAssert([_link isEqual:@"demo-two"] && _copyLink.enabled && _addresses.enabled,
+             @"闭眼不应影响地址选择和复制目标");
+    pollReply = @{@"phase":@"stopped"};
+    [self poll:nil];
+    NSAssert(_join.hidden && !_qr.image && _qrEye.hidden, @"停止服务时没有撤下扫码入口");
+    pollReply = ready;
+    [self poll:nil];
+    NSAssert(!_qr.image && !_qrEye.hidden && _zoom.hidden, @"重启服务不应自动显示新码");
+    [_qrEye performClick:nil];
+    NSAssert(_qr.enabled && !_zoom.hidden && _zoom.enabled &&
+             NSEqualSizes(_qr.image.size, [[NSImage alloc] initWithData:second].size),
+             @"睁眼后应恢复当前地址的二维码和放大入口");
+    ready[@"qr"] = @"";
+    [self poll:nil];
+    NSAssert(_qr.hidden && _qrEye.hidden && _zoom.hidden && _copyLink.enabled, @"无码时只保留链接入口");
+    pollReply = nil;
 }
 
 - (void)checkDraft {

@@ -7,6 +7,7 @@ pub(super) use layout::layout;
 use layout::Grid;
 
 use super::*;
+use codex_remote::connection_qr::ConnectionQr;
 use std::result::Result::Ok;
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -42,7 +43,9 @@ pub(super) struct VisualState {
     pub section_font: HFONT,
     pub button_font: HFONT,
     pub field_brush: HBRUSH,
-    pub qr: Option<codex_remote::connection_qr::ConnectionQr>,
+    pub qr: Option<ConnectionQr>,
+    // 显隐属于当前窗口，切换地址、主题、页面或重启服务都保留选择，新窗口默认睁眼。
+    pub qr_hidden: bool,
     pub qr_message: String,
     token: usize,
     started: Instant,
@@ -65,6 +68,7 @@ impl Default for VisualState {
             button_font: null_mut(),
             field_brush: null_mut(),
             qr: None,
+            qr_hidden: false,
             qr_message: "服务就绪后显示连接二维码".into(),
             token: 0,
             started: Instant::now(),
@@ -73,6 +77,11 @@ impl Default for VisualState {
 }
 
 impl VisualState {
+    /// 绘制和放大只取允许展示的码。闭眼期间仍可更新缓存，睁眼后直接显示最新选择。
+    pub fn visible_qr(&self) -> Option<&ConnectionQr> {
+        self.qr.as_ref().filter(|_| !self.qr_hidden)
+    }
+
     /// 切页不触发服务启停，退出配置前由控制器处理草稿。
     pub fn navigate(&mut self, page: Page) {
         self.page = page;
@@ -220,7 +229,9 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     button(w, HIDE, "收起到托盘");
     w.copy = button(w, COPY, "复制连接链接");
     button(w, QR, "点击放大连接二维码");
-    EnableWindow(GetDlgItem(w.hwnd, QR as i32), 0);
+    button(w, QR_TOGGLE, "隐藏二维码");
+    button(w, QR_ZOOM, "放大连接二维码");
+    w.sync_qr_controls();
     button(w, HOME, "返回连接");
     button(w, SETTINGS, "偏好设置");
     button(w, BACK, "返回偏好设置");
@@ -729,7 +740,14 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
                 Icon::Copy
             }
         }
-        QR => Icon::Expand,
+        QR | QR_ZOOM => Icon::Expand,
+        QR_TOGGLE => {
+            if GetPropW(handle, wide("remote-selected").as_ptr()).is_null() {
+                Icon::Eye
+            } else {
+                Icon::EyeClosed
+            }
+        }
         HIDE => Icon::Tray,
         CONFIG => Icon::Network,
         QUIT => Icon::Quit,
@@ -757,18 +775,56 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
     })
 }
 
-/// 使用整数物理像素绘制二维码，四周保留四个模块的纯白留白。
-/// 不经过渐变、圆角裁切或平滑缩放，避免高 DPI 下模块边界变模糊而难以识别。
-unsafe fn draw_connection_qr(item: &DRAWITEMSTRUCT) {
+/// 闭眼时直接覆盖整个控件，不在底层绘制任何码点。锁和文字使用逻辑像素居中排列，
+/// 既能适配紧凑窗口，又不会在高 DPI 显示器上挤进取景角。
+unsafe fn draw_qr_mask(item: &DRAWITEMSTRUCT, dpi: f32, font: HFONT) {
     let dc = item.hDC;
     let rect = item.rcItem;
-    fill(dc, &rect, 0xFFFFFF);
+    let p = current(GetParent(item.hwndItem));
+    fill(dc, &rect, if p.dark { 0x27253a } else { 0xf5f4fd });
+    let center = rect.right as f32 / (2. * dpi);
+    let canvas = Canvas::new(dc, dpi);
+    icons::draw(
+        canvas.graphics,
+        dpi,
+        icons::Icon::Lock,
+        center - 16.,
+        center - 32.,
+        32.,
+        p.accent,
+    );
+    drop(canvas);
+    let mut label = RECT {
+        top: ((center + 12.) * dpi).round() as i32,
+        bottom: ((center + 32.) * dpi).round() as i32,
+        ..rect
+    };
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, colorref(p.muted));
+    let previous = SelectObject(dc, font);
+    DrawTextW(
+        dc,
+        wide("二维码已隐藏").as_ptr(),
+        -1,
+        &mut label,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    SelectObject(dc, previous);
+}
+
+/// 使用整数物理像素绘制二维码，四周保留四个模块的纯白留白。
+/// 不经过渐变、圆角裁切或平滑缩放，避免高 DPI 下模块边界变模糊而难以识别。
+unsafe fn draw_connection_qr(item: &DRAWITEMSTRUCT, scale: f32) {
+    let dc = item.hDC;
+    let rect = item.rcItem;
     let pointer = GetWindowLongPtrW(GetParent(item.hwndItem), GWLP_USERDATA) as *const Window;
     if pointer.is_null() {
+        fill(dc, &rect, 0xFFFFFF);
         return;
     }
     let visual = &(*pointer).visual;
-    if let Some(qr) = &visual.qr {
+    if let Some(qr) = visual.visible_qr() {
+        fill(dc, &rect, 0xFFFFFF);
         let modules = qr.size() + 8;
         let pixel = ((rect.right - rect.left).min(rect.bottom - rect.top) / modules).max(1);
         let left = rect.left + (rect.right - rect.left - modules * pixel) / 2 + 4 * pixel;
@@ -791,30 +847,10 @@ unsafe fn draw_connection_qr(item: &DRAWITEMSTRUCT) {
             }
         }
         DeleteObject(black);
-        // 角标紧贴外围，不侵入四模块静区。码点仍然严格使用整数物理像素。
-        let scale = GetDpiForWindow(item.hwndItem).max(96) as f32 / 96.;
-        let canvas = Canvas::new(dc, scale);
-        let edge = (rect.right as f32 / scale) - 1.;
-        for (x, y, dx, dy) in [
-            (1., 1., 1., 1.),
-            (edge, 1., -1., 1.),
-            (edge, edge, -1., -1.),
-            (1., edge, 1., -1.),
-        ] {
-            canvas.line(x, y, x + 24. * dx, y, 0x7863ff, 2.5);
-            canvas.line(x, y, x, y + 24. * dy, 0x7863ff, 2.5);
-        }
-        drop(canvas);
-        if item.itemState & ODS_FOCUS != 0 {
-            let focus = RECT {
-                left: rect.left + 1,
-                top: rect.top + 1,
-                right: rect.right - 1,
-                bottom: rect.bottom - 1,
-            };
-            DrawFocusRect(dc, &focus);
-        }
+    } else if visual.qr.is_some() {
+        draw_qr_mask(item, scale, (*pointer).font);
     } else {
+        fill(dc, &rect, 0xFFFFFF);
         let mut inset = RECT {
             left: rect.left + 14,
             top: rect.top + 28,
@@ -832,6 +868,29 @@ unsafe fn draw_connection_qr(item: &DRAWITEMSTRUCT) {
             DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
         );
         SelectObject(dc, previous);
+        return;
+    }
+    // 两种状态共用原有四角，角标紧贴外围，不侵入四模块静区。
+    let canvas = Canvas::new(dc, scale);
+    let edge = (rect.right as f32 / scale) - 1.;
+    for (x, y, dx, dy) in [
+        (1., 1., 1., 1.),
+        (edge, 1., -1., 1.),
+        (edge, edge, -1., -1.),
+        (1., edge, 1., -1.),
+    ] {
+        canvas.line(x, y, x + 24. * dx, y, 0x7863ff, 2.5);
+        canvas.line(x, y, x, y + 24. * dy, 0x7863ff, 2.5);
+    }
+    drop(canvas);
+    if item.itemState & ODS_FOCUS != 0 && !visual.qr_hidden {
+        let focus = RECT {
+            left: rect.left + 1,
+            top: rect.top + 1,
+            right: rect.right - 1,
+            bottom: rect.bottom - 1,
+        };
+        DrawFocusRect(dc, &focus);
     }
 }
 
@@ -841,7 +900,7 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
     let dc = item.hDC;
     let dpi = GetDpiForWindow(item.hwndItem).max(96) as f32 / 96.0;
     if id == QR && item.CtlType == ODT_BUTTON {
-        draw_connection_qr(item);
+        draw_connection_qr(item, dpi);
         return true;
     }
     let p = current(GetParent(item.hwndItem));
@@ -1131,6 +1190,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         if id == STOP && hover > 0. {
             color = p.red;
         }
+    } else if id == QR_TOGGLE {
+        fill = Some(mix(p.soft, p.accent, hover * 0.1));
+        color = p.accent;
     } else if id == REPAIR {
         fill = Some(p.soft);
         color = p.accent;
@@ -1218,15 +1280,20 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         }
         return;
     }
-    if id == form::REVEAL {
+    if matches!(id, form::REVEAL | QR_TOGGLE | QR_ZOOM) {
+        let size = match id {
+            QR_TOGGLE => 20.,
+            QR_ZOOM => 16.,
+            _ => 18.,
+        };
         if let Some(icon) = button_icon(id, hwnd) {
             icons::draw(
                 c.graphics,
                 dpi,
                 icon,
-                (width - 18.) / 2.,
-                (height - 18.) / 2.,
-                18.,
+                (width - size) / 2.,
+                (height - size) / 2.,
+                size,
                 color,
             );
         }

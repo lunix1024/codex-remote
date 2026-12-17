@@ -114,6 +114,8 @@ Available controls depend on the host and the experimental Codex App server. Kee
 
 The left pane shows the computer name, service status, and service controls. The right pane shows the QR code, address selector, and **复制连接链接** (Copy link). Stopping the service hides the QR code. Select **启动服务** (Start service) to reconnect.
 
+Before sharing your screen, click the eye at the top right of the QR code to hide the code and disable zoom. Click it again to reveal the code. Changing the address or restarting the service keeps the code hidden. Quitting and reopening the host app shows it by default. You can still copy the link while the code is hidden. Keep the link private because it contains the access token.
+
 Select **设置** (Settings) in the upper right. In [偏好设置 (Preferences)](docs/assets/screenshots/host-preferences.png), choose light, [dark](docs/assets/screenshots/host-connection-dark.png), or system appearance, manage login startup, or quit. Use **连接配置** (Connection settings) to change the listen address, port, and password.
 
 On **macOS**, closing the window or selecting **收起到菜单栏** (Hide to menu bar) leaves the service running. Click the Codex Remote menu bar icon and select **显示连接窗口** (Show connection window) to restore it. Select **退出 Codex Remote** (Quit Codex Remote) or press `⌘Q` to quit.

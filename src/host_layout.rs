@@ -114,8 +114,7 @@ pub(in super::super) unsafe fn layout(w: &Window) {
         );
     };
     let margin = grid.margin();
-    let ready = matches!(w.connection.phase, Phase::Ready | Phase::UpdateAvailable)
-        && !w.addresses.is_empty();
+    let ready = w.connection_ready();
     let update = w.connection.phase == Phase::UpdateAvailable;
     let head_y = (height * 15 / 100).clamp(72, 112);
     let brand_x = if side { 26 } else { 30 };
@@ -159,7 +158,37 @@ pub(in super::super) unsafe fn layout(w: &Window) {
             } else {
                 place(207, x, qr_y - 54, span, 24);
             }
-            place(QR, center - qr / 2, qr_y, qr, qr);
+            let qr_x = center - qr / 2;
+            place(QR, qr_x, qr_y, qr, qr);
+            if w.visual.qr.is_some() {
+                // 两个按钮都在取景框外，沿同一列对齐。眼睛独立于二维码控件，
+                // 所以禁用二维码放大后，仍可通过鼠标或键盘恢复显示。
+                let right = qr_x + qr + 8;
+                let hidden = w.visual.qr_hidden;
+                caption(
+                    QR,
+                    if hidden {
+                        "二维码已隐藏"
+                    } else {
+                        "点击放大连接二维码"
+                    },
+                );
+                caption(
+                    QR_TOGGLE,
+                    if hidden {
+                        "显示二维码"
+                    } else {
+                        "隐藏二维码"
+                    },
+                );
+                select(QR_TOGGLE, hidden);
+                place(QR_TOGGLE, right, qr_y, 32, 32);
+                if !hidden {
+                    place(QR_ZOOM, right, qr_y + qr - 32, 32, 32);
+                }
+            } else {
+                caption(QR, &w.visual.qr_message);
+            }
             let top = grid.qr_top();
             place(LINKS, center - 172, top, 344, 240);
             place(COPY, center - 172, top + 59, 344, 47);
@@ -297,6 +326,7 @@ pub(in super::super) unsafe fn layout(w: &Window) {
         }
         Page::QrCode => {
             caption(BACK, "返回连接首页");
+            caption(QR, "点击二维码返回连接首页");
             place(BACK, split + 15, 12, 164, 40);
             let n = (height - 136).min(width - split - 52).min(560);
             place(QR, center - n / 2, (height - n) / 2, n, n);

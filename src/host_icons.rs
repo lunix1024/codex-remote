@@ -19,6 +19,7 @@ pub(super) enum Icon {
     Back,
     Eye,
     EyeOff,
+    EyeClosed,
     Restart,
     Reload,
     Power,

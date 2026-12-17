@@ -23,7 +23,7 @@ ICONS = {
     "Settings": "settings", "Start": "play",
     "Stop": "square", "Copy": "copy", "Check": "check",
     "Tray": "panel-bottom-close", "Config": "sliders-horizontal", "Quit": "log-out",
-    "Back": "arrow-left", "Eye": "eye", "EyeOff": "eye-off",
+    "Back": "arrow-left", "Eye": "eye", "EyeOff": "eye-off", "EyeClosed": "eye-closed",
     "Restart": "refresh-cw", "Reload": "rotate-ccw", "Power": "power",
     "Globe": "globe", "Network": "network",
     "Loading": "loader-circle", "Monitor": "monitor", "Sun": "sun", "Moon": "moon",

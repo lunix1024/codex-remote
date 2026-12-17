@@ -86,6 +86,26 @@ static NSTextField *label(NSView *parent, NSRect frame, NSString *text,
 }
 
 static NSImage *symbol(NSString *name, NSColor *color) {
+    // 系统的 eye.slash 表示划掉的眼睛。扫码区沿用原型的闭眼轮廓，避免依赖特定系统版本的符号。
+    if ([name isEqual:@"closed-eye"]) {
+        return [NSImage imageWithSize:NSMakeSize(20, 20) flipped:YES drawingHandler:^BOOL(NSRect __unused rect) {
+            NSBezierPath *eye = [NSBezierPath bezierPath];
+            [eye moveToPoint:NSMakePoint(1.5, 7)];
+            [eye curveToPoint:NSMakePoint(18.5, 7) controlPoint1:NSMakePoint(5.5, 13)
+                       controlPoint2:NSMakePoint(14.5, 13)];
+            for (CGFloat sign = -1; sign <= 1; sign += 2) {
+                [eye moveToPoint:NSMakePoint(10 + sign * 6.4, 9.3)];
+                [eye lineToPoint:NSMakePoint(10 + sign * 8.2, 11.6)];
+                [eye moveToPoint:NSMakePoint(10 + sign * 2.3, 11.3)];
+                [eye lineToPoint:NSMakePoint(10 + sign * 3, 14.2)];
+            }
+            eye.lineWidth = 1.6;
+            eye.lineCapStyle = NSLineCapStyleRound;
+            [color setStroke];
+            [eye stroke];
+            return YES;
+        }];
+    }
     NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
     return [image imageWithSymbolConfiguration:
         [NSImageSymbolConfiguration configurationWithHierarchicalColor:color]];
@@ -196,13 +216,17 @@ typedef NS_ENUM(NSInteger, CRStyle) {
         case CRLink: fg = accent(); break;
         case CRDanger: fg = danger(); break;
         case CRText: fg = muted(); break;
-        case CRCode: bg = NSColor.whiteColor; border = rgb(0xe5e5f0); break;
+        case CRCode:
+            bg = self.enabled ? NSColor.whiteColor : pair(0xf5f4fd, 0x27253a);
+            border = self.enabled ? rgb(0xe5e5f0) : pair(0xe5e5f0, 0x434356);
+            break;
     }
     CGFloat radius = _style == CRCode ? 16 : 11;
     NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
                                                          xRadius:radius yRadius:radius];
     if (bg) {
-        [(self.enabled || _style == CRPrimary ? bg : [bg colorWithAlphaComponent:0.5]) setFill];
+        // 隐藏时二维码按钮会禁用，但遮罩必须保持完全不透明。
+        [(self.enabled || _style == CRPrimary || _style == CRCode ? bg : [bg colorWithAlphaComponent:0.5]) setFill];
         [shape fill];
     }
     // 左边的短线让当前页在弱色差和灰度显示下仍然易于辨认。
@@ -213,9 +237,18 @@ typedef NS_ENUM(NSInteger, CRStyle) {
     }
     if (border) { [border setStroke]; [shape stroke]; }
     if (_style == CRCode) {
-        [self.image drawInRect:NSInsetRect(b, 4, 4) fromRect:NSZeroRect
-            operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES
-            hints:@{NSImageHintInterpolation:@(NSImageInterpolationNone)}];
+        if (self.enabled) {
+            [self.image drawInRect:NSInsetRect(b, 4, 4) fromRect:NSZeroRect
+                operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES
+                hints:@{NSImageHintInterpolation:@(NSImageInterpolationNone)}];
+        } else {
+            // 遮罩直接替代码点，复用外框和四角。按钮自身不再持有可被放大的图片。
+            drawSymbol(symbol(@"lock", accent()), w / 2, h / 2 - 16, 28);
+            NSDictionary *attrs = @{NSFontAttributeName:self.font, NSForegroundColorAttributeName:muted()};
+            NSString *message = @"二维码已隐藏";
+            CGFloat width = [message sizeWithAttributes:attrs].width;
+            [message drawAtPoint:NSMakePoint(round((w - width) / 2), h / 2 + 10) withAttributes:attrs];
+        }
         [NSGraphicsContext saveGraphicsState];
         NSBezierPath *clip = [NSBezierPath bezierPath];
         for (int i = 0; i < 4; i++) {
@@ -282,7 +315,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     NSStatusItem *_item;
     NSMenuItem *_menuStatus, *_menuToggle;
     CRSurface *_poster, *_sidebar, *_join, *_empty, *_prefs, *_form, *_dot;
-    CRButton *_service, *_settings, *_qr, *_zoom, *_copyLink, *_addresses, *_update, *_notice;
+    CRButton *_service, *_settings, *_qr, *_qrEye, *_zoom, *_copyLink, *_addresses, *_update, *_notice;
     CRButton *_action, *_details, *_preferencesNav, *_configNav, *_save, *_reveal;
     NSSwitch *_login;
     NSSegmentedControl *_theme;
@@ -293,7 +326,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     NSDictionary *_state, *_configuration;
     NSString *_link;
     CRPage _page;
-    BOOL _quitting;
+    BOOL _quitting, _qrMasked;
 }
 @property BOOL tray;
 @property (copy) NSString *version;
@@ -386,9 +419,10 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _instruction.alignment = NSTextAlignmentCenter;
     _qr = [self add:_join title:@"" icon:nil style:CRCode action:@selector(enlarge:) frame:NSZeroRect];
     _qr.imagePosition = NSImageOnly;
-    _qr.accessibilityLabel = @"放大连接二维码";
+    _qrEye = [self add:_join title:@"" icon:@"eye" style:CRSelected
+        action:@selector(toggleQr:) frame:NSZeroRect];
     _zoom = [self add:_join title:@"" icon:@"arrow.up.right.and.arrow.down.left" style:CRText
-        action:@selector(enlarge:) frame:NSMakeRect(298, 322, 32, 32)];
+        action:@selector(enlarge:) frame:NSZeroRect];
     _zoom.accessibilityLabel = @"放大连接二维码";
     _addresses = [self add:_join title:@"" icon:@"wifi" style:CRAddress
         action:@selector(pickAddress:) frame:NSMakeRect(8, 382, 344, 46)];
@@ -682,6 +716,32 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     [self send:update ? @{@"action":@"update"} : @{@"action":@"confirm", @"allow":@YES}];
 }
 
+// 仅在本次窗口生命周期内记住遮罩。状态推送可能来自换地址、服务重启或登录提示，
+// 都要按当前选择重新显示，不能把后台到达的新码短暂赋给已隐藏的按钮。
+- (void)refreshQr {
+    NSString *encoded = [_state[@"phase"] isEqual:@"ready"] ? _state[@"qr"] : nil;
+    NSData *data = encoded.length ? [[NSData alloc] initWithBase64EncodedString:encoded options:0] : nil;
+    NSImage *image = data.length ? [[NSImage alloc] initWithData:data] : nil;
+    BOOL visible = image && !_qrMasked;
+    _qr.image = visible ? image : nil;
+    _qr.hidden = _qrEye.hidden = !image;
+    _qr.enabled = _zoom.enabled = visible;
+    _zoom.hidden = !visible;
+    _qr.accessibilityLabel = _qrMasked ? @"二维码已隐藏" : @"放大连接二维码";
+    _qrEye.glyph = _qrMasked ? @"closed-eye" : @"eye";
+    _qrEye.toolTip = _qrEye.accessibilityLabel = _qrMasked ? @"显示二维码" : @"隐藏二维码";
+    _qrEye.needsDisplay = _qr.needsDisplay = YES;
+    _instruction.stringValue = image ? @"打开手机 App，点击「扫码连接」" :
+                                       @"二维码暂不可用，请复制连接链接。";
+}
+
+- (void)toggleQr:(id)sender {
+    if (_qrEye.hidden || _join.hidden) return;
+    _qrMasked = !_qrMasked;
+    [self refreshQr];
+    [_window recalculateKeyViewLoop];
+}
+
 - (void)poll:(NSTimer *)timer {
     NSDictionary *state = request(@{@"action":@"poll"});
     NSString *phase = state[@"phase"];
@@ -720,18 +780,17 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _copyLink.enabled = ready && _link.length;
     _copyLink.title = @"复制连接链接";
     [NSObject cancelPreviousPerformRequestsWithTarget:_copyLink];
-    _qr.image = nil;
+    [self refreshQr];
     if (ready) {
         BOOL update = [state[@"update"] length] > 0;
         _update.hidden = !update;
         _heading.frame = NSMakeRect(0, update ? 75 : 32, 360, 39);
         _instruction.frame = NSMakeRect(0, update ? 114 : 79, 360, 27);
         _qr.frame = update ? NSMakeRect(80, 150, 200, 200) : NSMakeRect(69, 127, 222, 222);
-        NSData *image = [[NSData alloc] initWithBase64EncodedString:state[@"qr"] options:0];
-        _qr.image = image.length ? [[NSImage alloc] initWithData:image] : nil;
-        _qr.hidden = _zoom.hidden = !_qr.image;
-        _instruction.stringValue = _qr.image ? @"打开手机 App，点击「扫码连接」" :
-                                                @"二维码暂不可用，请复制连接链接。";
+        // 有更新提示时扫码框会缩小并下移，两枚按钮始终贴着框外缘，避开白色静区。
+        CGFloat toolsX = NSMaxX(_qr.frame) + 8;
+        _qrEye.frame = NSMakeRect(toolsX, NSMinY(_qr.frame), 32, 32);
+        _zoom.frame = NSMakeRect(toolsX, NSMaxY(_qr.frame) - 32, 32, 32);
         _addresses.title = state[@"addresses"][[state[@"index"] unsignedIntegerValue]];
         _addresses.toolTip = _addresses.title;
         NSString *host = [NSURL URLWithString:_addresses.title].host.lowercaseString;
@@ -813,7 +872,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
 }
 
 - (void)enlarge:(id)sender {
-    if (!_qr.image) return;
+    if (_qrMasked || _join.hidden || !_qr.image) return;
     NSAlert *alert = dialog(@"扫码连接", _addresses.title, @"完成", nil);
     NSImageView *view = [NSImageView imageViewWithImage:_qr.image];
     CGFloat side = MIN(480, _window.screen.visibleFrame.size.height * 0.60);
