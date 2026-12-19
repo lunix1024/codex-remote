@@ -284,8 +284,7 @@ class _NewThreadSheetState extends State<NewThreadSheet> {
         : '项目不可用，请重新选择';
     final path = _new
         ? _path
-        : project?['path']?.toString() ??
-              (_project.isEmpty ? '使用主机默认工作目录' : '');
+        : project?['path']?.toString() ?? (_project.isEmpty ? '工作目录由主机分配' : '');
 
     Widget heading(String text) => Padding(
       padding: const EdgeInsets.fromLTRB(3, 24, 0, 8),
@@ -529,7 +528,9 @@ class _NewThreadSheetState extends State<NewThreadSheet> {
             ),
             const SizedBox(height: 16),
             Text(
-              _new ? '使用电脑上已存在的文件夹，不会新建或移动文件夹。' : '任务将在主机上执行。无项目会话使用后端默认工作目录。',
+              _new
+                  ? '使用电脑上已存在的文件夹，不会新建或移动文件夹。'
+                  : '任务将在主机上执行。选择「无项目」时，工作目录由主机分配。',
             ),
           ],
         ),

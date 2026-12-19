@@ -217,6 +217,10 @@ If the host cannot verify the process path or permissions, select **查看问题
 
 ## FAQ
 
+**Why does the desktop ask me to select a project when I chose “No project” on my phone?**
+
+Older hosts could start a conversation in the filesystem root (`/`), which blocks follow-up messages on the desktop. Update Codex Remote on the computer. Each new conversation without a project gets its own folder under `Documents/Codex/YYYY-MM-DD/`. The update leaves existing conversations in place. You can continue them on your phone and tap the conversation title to check the working directory.
+
 **Double-clicking shows no new window, but the phone still connects.**
 
 The host may still be running in the background. Click the Windows tray icon or open the same EXE again. On a Mac, click the Codex Remote menu bar icon and select **显示连接窗口** (Show connection window). Quit the host before replacing it.

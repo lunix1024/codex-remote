@@ -1113,12 +1113,10 @@ impl Bridge {
         settings: Value,
     ) -> Result<Value> {
         self.require_connected()?;
-        let settings = session_settings::validate(&settings, true)?;
-        // thread/start 的 projectId 与 cwd 都是可选字段。无项目时省略项目与目录，
-        // 由桌面 app-server 自己选择默认工作目录；不能替用户绑定本应用工程目录、
-        // 第一个项目或某个任意目录，也不要求该主机必须先存在项目。
-        // 指定项目时仍使用真实 project/list 结果，保留原来的项目与本机目录校验。
-        let mut params = if let Some(project_id) = project_id.filter(|id| !id.is_empty()) {
+        let mut params = session_settings::validate(&settings, true)?;
+        let epoch = self.rpc.epoch();
+        let mut workspace = None;
+        if let Some(project_id) = project_id.filter(|id| !id.is_empty()) {
             let projects = self.projects().await?;
             let project = projects["data"]
                 .as_array()
@@ -1127,24 +1125,39 @@ impl Bridge {
                 .find(|p| p["id"] == project_id)
                 .filter(|p| p["path"].as_str().is_some_and(|s| !s.is_empty()))
                 .ok_or_else(|| AppError::new(400, "请选择有本机目录的项目"))?;
-            json!({"cwd":project["path"],"projectId":project_id})
+            params["cwd"] = project["path"].clone();
+            params["projectId"] = json!(project_id);
         } else {
-            json!({})
-        };
-        params
-            .as_object_mut()
-            .unwrap()
-            .extend(settings.as_object().unwrap().clone());
+            // 不传 cwd 时，macOS 桌面后端可能继承 /，电脑续聊就会要求选择项目。
+            // 独立目录在操作台账去重后分配；只传 cwd，保持原生 projectId 为空。
+            let cwd =
+                crate::project_directories::projectless_workspace(self.rpc.codex_home()).await?;
+            params["cwd"] = json!(cwd);
+            workspace = Some(cwd);
+        }
         // thread/start 没有 effort 字段；创建阶段按协议通过 config 覆盖初始强度。
         // 已有会话的 thread/settings/update 则使用 effort，两个调用不能共用字段名。
         if let Some(effort) = params.as_object_mut().unwrap().remove("effort") {
             params["config"] = json!({"model_reasoning_effort":effort});
         }
-        let epoch = self.rpc.epoch();
-        let result = self
-            .rpc
-            .call_timeout("thread/start", params, Duration::from_secs(60))
-            .await?;
+        let start = if self.rpc.epoch() == epoch {
+            self.rpc
+                .call_timeout("thread/start", params, Duration::from_secs(60))
+                .await
+        } else {
+            Err(AppError::new(503, "桌面连接已变化，请重新创建会话"))
+        };
+        let result = match start {
+            Ok(result) => result,
+            Err(error) => {
+                // 只有明确未创建时才回收本次的空目录。超时或断线可能已创建会话，
+                // 也不能递归删除用户文件、共用日期目录或用户选择的项目。
+                if let Some(path) = workspace.filter(|_| !error.uncertain) {
+                    let _ = tokio::fs::remove_dir(path).await;
+                }
+                return Err(error);
+            }
+        };
         if self.rpc.epoch() != epoch || !self.rpc.connected() {
             return Err(AppError::unknown(503, "会话创建结果待确认，请刷新列表"));
         }
@@ -2102,13 +2115,12 @@ mod tests {
         assert!(approval("arbitrary/tool", json!({}), json!({})).is_err());
     }
     #[tokio::test]
-    async fn creation_without_project_omits_identity_and_directory() {
+    async fn creation_without_project_allocates_a_distinct_workspace_per_thread() {
         let (rpc, _, calls, task) = test_support::mock(|method, params| {
             let result = match method {
                 "thread/start" => {
-                    // 这是模拟上游默认目录，不是测试或客户端注入的工作目录。
-                    assert_eq!(params, &json!({"approvalsReviewer":"auto_review","approvalPolicy":"on-request"}));
-                    json!({"thread":{"id":"unassigned","projectId":null,"cwd":"D:/app-server-default","status":{"type":"idle"}}})
+                    assert!(params.get("projectId").is_none());
+                    json!({"thread":{"id":"unassigned","projectId":null,"cwd":params["cwd"],"status":{"type":"idle"}}})
                 }
                 "thread/loaded/list" => json!({"data":[],"nextCursor":null}),
                 _ => panic!("无项目创建不应依赖项目列表：{method}"),
@@ -2117,10 +2129,13 @@ mod tests {
         })
         .await;
         let bridge = Bridge::new(rpc.clone());
-        for project_id in [None, Some("")] {
-            let result = bridge.create(project_id).await.unwrap();
+        let (first, second) = tokio::join!(bridge.create(None), bridge.create(Some("")));
+        let mut paths = HashSet::new();
+        for result in [first.unwrap(), second.unwrap()] {
             assert_eq!(result["thread"]["projectId"], Value::Null);
-            assert_eq!(result["thread"]["cwd"], "D:/app-server-default");
+            let cwd = result["thread"]["cwd"].as_str().unwrap();
+            assert!(std::path::Path::new(cwd).is_dir());
+            assert!(paths.insert(cwd.to_owned()), "并发会话不能共享工作目录");
             assert_eq!(result["thread"]["managed"], true);
             assert_eq!(result["thread"]["capabilities"]["send"], true);
         }
@@ -2133,6 +2148,50 @@ mod tests {
                 .count(),
             2
         );
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn blocked_workspace_never_falls_back_to_the_backend_directory() {
+        let (rpc, _, calls, task) = test_support::mock(|method, _| match method {
+            "thread/loaded/list" => json!({"result":{"data":[]}}),
+            _ => panic!("无法创建目录时不应调用：{method}"),
+        })
+        .await;
+        let home = rpc.codex_home().unwrap();
+        let blocked = home.parent().unwrap().join("Documents");
+        std::fs::write(&blocked, "已有文件").unwrap();
+        let bridge = Bridge::new(rpc.clone());
+        let error = bridge.create(None).await.unwrap_err();
+        assert!(error.message.contains("Documents/Codex"));
+        assert!(!error.uncertain);
+        assert_eq!(std::fs::read_to_string(blocked).unwrap(), "已有文件");
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call["method"] == "thread/start"));
+        rpc.close();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn rejected_projectless_start_only_removes_its_own_empty_directory() {
+        let (rpc, _, calls, task) = test_support::mock(|method, _| match method {
+            "thread/start" => json!({"error":{"code":-32602,"message":"启动被拒绝"}}),
+            "thread/loaded/list" => json!({"result":{"data":[]}}),
+            _ => panic!("意外调用：{method}"),
+        })
+        .await;
+        let bridge = Bridge::new(rpc.clone());
+        assert_eq!(bridge.create(None).await.unwrap_err().status, 400);
+        let calls = calls.lock().unwrap();
+        let start = calls
+            .iter()
+            .find(|call| call["method"] == "thread/start")
+            .unwrap();
+        let cwd = std::path::Path::new(start["params"]["cwd"].as_str().unwrap());
+        assert!(!cwd.exists());
+        assert!(cwd.parent().unwrap().is_dir());
         rpc.close();
         task.abort();
     }

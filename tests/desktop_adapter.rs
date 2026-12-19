@@ -98,6 +98,51 @@ async fn stop_adapter(child: &mut Child) {
     }
 }
 
+/// 手机侧新建空会话后，从第二条连接模拟桌面读取。两端只共用隔离的后端，
+/// 不带登录态，也不调用 turn/start。若回退到进程目录，桌面将无法识别无项目会话。
+#[tokio::test]
+#[ignore = "需要已安装的 Codex App；仅在临时目录创建空白会话"]
+async fn desktop_reads_mobile_projectless_workspace() {
+    let installation = desktop::check().await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join(".codex");
+    let runtime = root.path().join("runtime");
+    tokio::fs::create_dir(&home).await.unwrap();
+    tokio::fs::create_dir(&runtime).await.unwrap();
+    let mut local = start_adapter(&installation, &runtime, &home, &["app-server"]).await;
+    initialize(&mut local, "adapter_projectless_regression")
+        .await
+        .unwrap();
+    let record = desktop::load_attached(&runtime.join("connection.json"))
+        .await
+        .unwrap();
+    let mobile = Rpc::new(record.url.clone(), record.token.clone());
+    let desktop = Rpc::new(record.url, record.token);
+    mobile.connect().await.unwrap();
+    desktop.connect().await.unwrap();
+    let bridge = Bridge::new(mobile.clone());
+    let created = bridge.create(None).await.unwrap();
+    let thread = &created["thread"];
+    let detail = desktop
+        .call(
+            "thread/read",
+            json!({"threadId":thread["id"],"includeTurns":false}),
+        )
+        .await;
+    desktop.close();
+    mobile.close();
+    stop_adapter(&mut local).await;
+    let detail = detail.unwrap();
+    assert!(detail["thread"]["projectId"].is_null());
+    assert_eq!(detail["thread"]["cwd"], thread["cwd"]);
+    let cwd = Path::new(thread["cwd"].as_str().unwrap());
+    assert!(cwd.is_dir());
+    assert_eq!(
+        cwd.ancestors().nth(2).unwrap().canonicalize().unwrap(),
+        root.path().join("Documents/Codex").canonicalize().unwrap()
+    );
+}
+
 /// 在隔离目录预置一段已结束的本地历史，模拟桌面重启后首次从手机打开。
 /// 测试只读取详情、核对订阅和加载快照，不调用 turn/start，也不复制登录态。
 #[tokio::test]

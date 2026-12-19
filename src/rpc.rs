@@ -7,6 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -45,6 +46,8 @@ struct Inner {
     epoch: AtomicU64,
     serial: AtomicU64,
     version: Mutex<Option<String>>,
+    // 以桌面实际启动的后端为准，避免隔离实例的会话文件误写入当前登录用户的文稿。
+    codex_home: Mutex<Option<PathBuf>>,
     writer: Mutex<Option<(u64, mpsc::Sender<Outbound>)>>,
     pending: Mutex<HashMap<String, Pending>>,
     events: broadcast::Sender<RpcEvent>,
@@ -81,6 +84,7 @@ impl Rpc {
                 epoch: AtomicU64::new(0),
                 serial: AtomicU64::new(0),
                 version: Mutex::new(None),
+                codex_home: Mutex::new(None),
                 writer: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 events,
@@ -98,6 +102,9 @@ impl Rpc {
     }
     pub fn version(&self) -> Option<String> {
         self.inner.version.lock().unwrap().clone()
+    }
+    pub(crate) fn codex_home(&self) -> Option<PathBuf> {
+        self.inner.codex_home.lock().unwrap().clone()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<RpcEvent> {
         self.inner.events.subscribe()
@@ -222,6 +229,8 @@ impl Rpc {
             .get("userAgent")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // 每次握手都覆盖旧值，缺失时不能沿用另一个实例的目录。
+        *self.inner.codex_home.lock().unwrap() = result["codexHome"].as_str().map(Into::into);
         *self.inner.writer.lock().unwrap() = Some((epoch, sender));
         self.inner.connected.store(true, Ordering::SeqCst);
         let _ = self.inner.events.send(RpcEvent::Connected(epoch));
@@ -380,11 +389,13 @@ pub(crate) mod test_support {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let saved = calls.clone();
         let handler = Arc::new(handler);
+        let home = tempfile::tempdir().unwrap();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let mut events = event_source.subscribe();
                 let handler = handler.clone();
                 let calls = saved.clone();
+                let codex_home = home.path().join(".codex");
                 tokio::spawn(async move {
                     let mut ws = accept_async(socket).await.unwrap();
                     loop {
@@ -398,7 +409,7 @@ pub(crate) mod test_support {
                                 calls.lock().unwrap().push(message.clone());
                                 if let Some(method)=message["method"].as_str() {
                                     if message.get("id").is_none(){continue;}
-                                    let mut response=if method=="initialize"{json!({"result":{"userAgent":"mock-runtime"}})}else{handler(method,&message["params"])};
+                                    let mut response=if method=="initialize"{json!({"result":{"userAgent":"mock-runtime","codexHome":codex_home}})}else{handler(method,&message["params"])};
                                     if response.is_null(){continue;}
                                     response["id"]=message["id"].clone();
                                     if ws.send(Message::Text(response.to_string().into())).await.is_err(){break;}

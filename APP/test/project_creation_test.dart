@@ -154,7 +154,7 @@ void main() {
     expect(find.text(r'D:\代码\已有'), findsOneWidget);
     await tap(tester, '已有工程');
     await tap(tester, '无项目');
-    expect(find.text('使用主机默认工作目录'), findsOneWidget);
+    expect(find.text('工作目录由主机分配'), findsOneWidget);
     await tap(tester, 'fixture · 高');
     expect(find.text('Plan'), findsNothing);
     await tap(tester, '帮我批准');

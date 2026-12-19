@@ -1133,6 +1133,8 @@ async fn attachments_reject_paths_missing_files_and_size_before_rpc_and_map_upst
 #[derive(Default)]
 struct BackendState {
     calls: Vec<Value>,
+    // 模拟桌面握手返回的用户目录，真实的工作目录创建也只能发生在测试临时目录中。
+    codex_home: std::path::PathBuf,
     // 额度 fixture 与真实登录态隔离，支持验证旧协议、缺失字段及上游拒绝查询。
     rate_limits: Option<Value>,
     rate_limits_error: bool,
@@ -1270,7 +1272,9 @@ fn handle_rpc(
     let method = message["method"].as_str()?;
     let params = &message["params"];
     let result = match method {
-        "initialize" => json!({"userAgent":"http-contract-app-server"}),
+        "initialize" => {
+            json!({"userAgent":"http-contract-app-server","codexHome":state.codex_home})
+        }
         "account/rateLimits/read" => {
             if state.rate_limits_error {
                 return Some(
@@ -1474,12 +1478,9 @@ fn handle_rpc(
             let thread_id = format!("created-{}", state.creates);
             state.loaded.insert(thread_id.clone());
             let mut thread = thread(&thread_id, 200);
-            // 测试上游明确区分项目身份与默认 cwd：空请求不从目录自动分配项目。
+            // macOS 从系统启动桌面时，未指定目录的会话可能继承 /，桌面续聊会拦截它。
             thread["projectId"] = params["projectId"].clone();
-            thread["cwd"] = params
-                .get("cwd")
-                .cloned()
-                .unwrap_or_else(|| json!("D:/app-server-default"));
+            thread["cwd"] = params.get("cwd").cloned().unwrap_or_else(|| json!("/"));
             state
                 .created_threads
                 .insert(thread_id.clone(), thread.clone());
@@ -1627,6 +1628,7 @@ impl Harness {
         // 直接传入测试口令，隔离用户环境变量与真实运行目录中的凭据。
         let password = PASSWORD.to_owned();
         let backend = Backend::start().await;
+        backend.state.lock().unwrap().codex_home = directory.path().join(".codex");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2130,7 +2132,7 @@ async fn mobile_project_directory_and_creation_contract() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_project_creation_normalizes_http_retries_and_preserves_default_cwd() {
+async fn no_project_creation_normalizes_http_retries_and_supports_desktop_follow_up() {
     let mut app = Harness::start().await;
     let cookie = app.login().await;
     // 同一操作的三种合法无项目写法必须合并为一次上游写入；不创建真实会话或模型任务。
@@ -2155,7 +2157,33 @@ async fn no_project_creation_normalizes_http_retries_and_preserves_default_cwd()
     assert_eq!(omitted, ok_json(null).await);
     assert_eq!(omitted, ok_json(empty).await);
     assert_eq!(omitted["thread"]["projectId"], Value::Null);
-    assert_eq!(omitted["thread"]["cwd"], "D:/app-server-default");
+    let cwd = std::path::Path::new(omitted["thread"]["cwd"].as_str().unwrap());
+    assert_ne!(
+        cwd,
+        std::path::Path::new("/"),
+        "桌面续聊会报「选择一个项目以继续」"
+    );
+    assert!(cwd.is_dir());
+    let day = cwd.parent().unwrap();
+    let root = app._directory.path().join("Documents/Codex");
+    assert_eq!(
+        day.parent().unwrap().canonicalize().unwrap(),
+        root.canonicalize().unwrap()
+    );
+    // 桌面按 Documents/Codex/YYYY-MM-DD/英文短名 识别独立会话，不能只检查 cwd 非空。
+    let date = day.file_name().unwrap().to_str().unwrap();
+    assert_eq!(date.len(), 10);
+    assert!(date.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 {
+        c == b'-'
+    } else {
+        c.is_ascii_digit()
+    }));
+    let name = cwd.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("remote-"));
+    assert!(name
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'));
+    assert_eq!(std::fs::read_dir(day).unwrap().count(), 1);
     assert_eq!(omitted["thread"]["managed"], true);
     assert_eq!(app.backend.count("thread/start"), 1);
     assert_eq!(app.backend.count("project/list"), 0);
@@ -2169,13 +2197,13 @@ async fn no_project_creation_normalizes_http_retries_and_preserves_default_cwd()
             .unwrap();
         assert_eq!(
             start["params"],
-            json!({"approvalsReviewer":"auto_review","approvalPolicy":"on-request"})
+            json!({"cwd":cwd,"approvalsReviewer":"auto_review","approvalPolicy":"on-request"})
         );
     }
     let id = omitted["thread"]["id"].as_str().unwrap();
     let detail = ok_json(app.get(&format!("/api/threads/{id}"), &cookie).await).await;
     assert_eq!(detail["thread"]["projectId"], Value::Null);
-    assert_eq!(detail["thread"]["cwd"], "D:/app-server-default");
+    assert_eq!(detail["thread"]["cwd"], omitted["thread"]["cwd"]);
 
     // 真实更换项目仍然是不同意图，不能用同一个去重编号悄悄创建第二个会话。
     let conflict = app

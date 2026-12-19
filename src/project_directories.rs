@@ -1,11 +1,14 @@
-//! 主机目录选择器只列出本机文件夹，不读取文件内容，也不创建、移动或修改目录。
-//! 浏览和登记使用同一套路径检查，不能通过手输路径绕过列表中的限制。
+//! 项目浏览和登记只访问已有的本机目录。无项目会话单独分配工作目录，
+//! 只从桌面握手信息生成路径，不允许手机指定任意新建位置。
 use crate::{
     attachments::{canonical_local, validate_path},
     error::{AppError, Result},
 };
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn directory_error(error: std::io::Error) -> AppError {
     match error.kind() {
@@ -189,9 +192,91 @@ pub async fn project_path(path: String) -> Result<String> {
     .map_err(|_| AppError::internal("检查目录失败"))?
 }
 
+/// 与桌面一样，按主机本地日期归档。跨午夜时也只取一次时钟，避免拼出错误日期。
+fn local_date() -> Result<String> {
+    #[cfg(unix)]
+    let (year, month, day) = {
+        // localtime_r 写入调用者自己的缓冲区，避免多台手机并发创建时共享静态 tm。
+        let mut date = std::mem::MaybeUninit::<libc::tm>::uninit();
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        if now == -1 || unsafe { libc::localtime_r(&now, date.as_mut_ptr()) }.is_null() {
+            return Err(AppError::internal("无法读取主机日期，未创建会话。"));
+        }
+        // 只有 localtime_r 成功后才读取已初始化的日期字段。
+        let date = unsafe { date.assume_init() };
+        (date.tm_year + 1900, date.tm_mon + 1, date.tm_mday)
+    };
+    #[cfg(windows)]
+    let (year, month, day) = {
+        let mut date = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+        // GetLocalTime 同步写入完整结构，不保留传入的指针。
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut date) };
+        (date.wYear, date.wMonth, date.wDay)
+    };
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// 桌面能从 Documents/Codex/YYYY-MM-DD/小写短名 识别本地无项目会话。
+/// 这里不登记项目、不写桌面私有状态，也不以进程启动目录或已有项目作为兜底。
+pub async fn projectless_workspace(codex_home: Option<PathBuf>) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        let failure = || {
+            AppError::internal(
+                "无法为无项目会话创建工作目录，请检查 Documents/Codex 的访问权限，或选择已有项目。",
+            )
+        };
+        // Windows 握手路径可能带有本机长路径前缀，先统一成可供目录校验的盘符路径。
+        let codex_home =
+            PathBuf::from(canonical_local(codex_home.ok_or_else(failure)?).map_err(|_| failure())?);
+        // 标准位置为 <用户目录>/.codex，独立配置的 CODEX_HOME 则以该目录自身为基准。
+        let home = if codex_home.ends_with(".codex") {
+            codex_home.parent().ok_or_else(failure)?
+        } else {
+            &codex_home
+        };
+        let mut path =
+            PathBuf::from(resolve(home.to_str().ok_or_else(failure)?).map_err(|_| failure())?);
+        if path.parent().is_none() {
+            return Err(failure());
+        }
+        // 逐层创建、核对共享父目录，拒绝借已有文件、符号链接或联接点改写落盘位置。
+        for component in ["Documents", "Codex", &local_date()?] {
+            path.push(component);
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&path)
+                            .is_ok_and(|meta| regular_directory(&meta)) => {}
+                Err(_) => return Err(failure()),
+            }
+        }
+        // 手机在首条消息前就创建会话，使用随机短名避免泄露正文。独占创建，禁止复用旧目录。
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        path.push(format!("remote-{}", &suffix[..12]));
+        fs::create_dir(&path).map_err(|_| failure())?;
+        Ok(path)
+    })
+    .await
+    .map_err(|_| AppError::internal("创建无项目会话目录失败。"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projectless_workspace_rejects_redirected_codex_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("Documents")).unwrap();
+        std::os::unix::fs::symlink(other.path(), home.path().join("Documents/Codex")).unwrap();
+        assert!(projectless_workspace(Some(home.path().join(".codex")))
+            .await
+            .is_err());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
