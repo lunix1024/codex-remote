@@ -222,6 +222,58 @@ mod tests {
     use serde_json::json;
     const PASSWORD: &str = "only-for-local-unit-tests-2026";
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn long_windows_runtime_keeps_password_file_private() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, MAX_PATH};
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        };
+
+        // 普通临时目录下，将含中文和空格的目录补到恰好 MAX_PATH 个 UTF-16 单元；
+        // 若临时根本身已很长，仍创建独立子目录。口令临时文件会进一步超过这一边界。
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("测试用户 甲");
+        let base_len = base.as_os_str().encode_wide().count() + 1; // 包含下一层的分隔符。
+        let runtime = base.join("文".repeat((MAX_PATH as usize).saturating_sub(base_len).max(1)));
+        fs::create_dir_all(&runtime).await.unwrap();
+        crate::platform::private_directory(&runtime).unwrap();
+        save_password(&runtime, PASSWORD).await.unwrap();
+        let file = runtime.join("access.txt");
+        assert_eq!(fs::read_to_string(&file).await.unwrap().trim(), PASSWORD);
+
+        // 通过独立的扩展路径读取最终 DACL。即使跳过设置权限也能写入文件，故需同时
+        // 断言目录和原子替换后的文件均关闭权限继承，并且只含两条显式授权。
+        for path in [runtime, file] {
+            let path = crate::platform::wide(std::fs::canonicalize(path).unwrap());
+            let (mut acl, mut descriptor) = (null_mut(), null_mut());
+            let (mut control, mut revision) = (0, 0);
+            unsafe {
+                let status = GetNamedSecurityInfoW(
+                    path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut acl,
+                    null_mut(),
+                    &mut descriptor,
+                );
+                assert_eq!(status, ERROR_SUCCESS);
+                // acl 指向系统分配的 descriptor 内部，读取后只释放描述符本身。
+                let count = acl.as_ref().map(|list| list.AceCount);
+                let ok = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision);
+                LocalFree(descriptor);
+                assert_ne!(ok, 0);
+                assert_ne!(control & SE_DACL_PROTECTED, 0);
+                assert_eq!(count, Some(2));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn login_cookie_flags_and_logout_are_enforced() {
         let directory = tempfile::tempdir().unwrap();

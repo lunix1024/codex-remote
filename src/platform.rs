@@ -135,8 +135,9 @@ impl Drop for StartupLock {
 /// 目录必须在写 token 前调用此函数；不修改项目根目录、系统配置或已有用户文件权限。
 #[cfg(windows)]
 pub fn private_directory(directory: &Path) -> Result<()> {
+    use std::path::{Component, Prefix};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, MAX_PATH};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     };
@@ -145,6 +146,20 @@ pub fn private_directory(directory: &Path) -> Result<()> {
         PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // Rust 可以创建超过 MAX_PATH 的文件，但直接传普通长路径给 SetFileSecurityW
+    // 会在写入口令之前失败。先展开相对路径和点段，避免扩展前缀改变它们的含义。
+    // 只对普通盘符长路径加前缀，保留已有的扩展路径和 UNC 路径，不解析联接点。
+    let absolute = std::path::absolute(directory)?;
+    let ordinary_drive = matches!(
+        absolute.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    let mut path = wide(&absolute);
+    // wide 包含末尾 NUL，故 260 个 UTF-16 代码单元的路径在此长度为 261。
+    if ordinary_drive && path.len() > MAX_PATH as usize {
+        path.splice(..0, r"\\?\".encode_utf16());
+    }
     unsafe {
         let mut token = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -190,7 +205,7 @@ pub fn private_directory(directory: &Path) -> Result<()> {
             return Err(AppError::internal("无法创建私有目录权限。"));
         }
         let result = SetFileSecurityW(
-            wide(directory).as_ptr(),
+            path.as_ptr(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             descriptor,
         );

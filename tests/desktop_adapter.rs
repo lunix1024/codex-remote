@@ -3,7 +3,11 @@
 
 use codex_remote::{bridge::Bridge, desktop, rpc::Rpc, storage};
 use serde_json::{json, Value};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -38,6 +42,9 @@ async fn start_adapter(
     command
         .args(args)
         .env("CODEX_HOME", home)
+        // 调用者可能在桌面会话内运行测试，不能让独立后端复用个人 SQLite 目录或会话标识。
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("CODEX_SESSION_ID")
         .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
         .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
@@ -103,11 +110,33 @@ async fn stop_adapter(child: &mut Child) {
 #[tokio::test]
 #[ignore = "需要已安装的 Codex App；仅在临时目录创建空白会话"]
 async fn desktop_reads_mobile_projectless_workspace() {
-    let installation = desktop::check().await.unwrap();
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join(".codex");
-    let runtime = root.path().join("runtime");
-    tokio::fs::create_dir(&home).await.unwrap();
+    check_projectless_workspace(root.path(), root.path()).await;
+}
+
+/// 只拉长模拟用户目录，桥接、监听锁和令牌留在短路径下。这样能单独验证真实
+/// app-server 是否接受长 cwd，避免将主机启动失败误判成会话目录不兼容。
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "需要已安装的 Codex App；使用独立临时用户目录，不发送消息"]
+async fn desktop_reads_mobile_projectless_workspace_windows_long_path() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = root.path().join("测试用户 甲").join("OneDrive - 示例组织");
+    // 日期和随机短名合计再增加 47 个字符；每一段都必须短于单个目录名限制。
+    while profile.as_os_str().encode_wide().count() < 218 {
+        profile.push("工作目录");
+    }
+    let cwd = check_projectless_workspace(root.path(), &profile).await;
+    assert!(cwd.as_os_str().encode_wide().count() > 260);
+}
+
+async fn check_projectless_workspace(root: &Path, profile: &Path) -> PathBuf {
+    let installation = desktop::check().await.unwrap();
+    let home = profile.join(".codex");
+    let runtime = root.join("runtime");
+    tokio::fs::create_dir_all(&home).await.unwrap();
     tokio::fs::create_dir(&runtime).await.unwrap();
     let mut local = start_adapter(&installation, &runtime, &home, &["app-server"]).await;
     initialize(&mut local, "adapter_projectless_regression")
@@ -137,10 +166,20 @@ async fn desktop_reads_mobile_projectless_workspace() {
     assert_eq!(detail["thread"]["cwd"], thread["cwd"]);
     let cwd = Path::new(thread["cwd"].as_str().unwrap());
     assert!(cwd.is_dir());
+    let workspace_root = cwd.ancestors().nth(2).unwrap();
     assert_eq!(
-        cwd.ancestors().nth(2).unwrap().canonicalize().unwrap(),
-        root.path().join("Documents/Codex").canonicalize().unwrap()
+        workspace_root.canonicalize().unwrap(),
+        profile.join("Documents/Codex").canonicalize().unwrap()
     );
+    // 桌面靠大小写敏感的路径规则识别未写入私有标记的会话，Windows 路径相等并不足够。
+    assert!(workspace_root.ends_with("Documents/Codex"));
+    let slug = cwd.file_name().unwrap().to_str().unwrap();
+    let suffix = slug.strip_prefix("remote-").unwrap();
+    assert_eq!(suffix.len(), 12);
+    assert!(suffix
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    cwd.to_owned()
 }
 
 /// 在隔离目录预置一段已结束的本地历史，模拟桌面重启后首次从手机打开。
@@ -271,6 +310,9 @@ async fn replacing_host_executable_keeps_shared_backend_alive() {
     command
         .args(["app-server"])
         .env("CODEX_HOME", &home)
+        // 更换临时主机的验收也要隔离调用者的数据库和会话，避免读取个人状态。
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("CODEX_SESSION_ID")
         .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
         .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())

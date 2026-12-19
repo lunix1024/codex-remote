@@ -137,7 +137,9 @@ When the Mac or Windows host service is ready, open **设置 → 附件管理** 
 - **Automatic cleanup** removes files 7, 30, or 90 days after upload. The host checks for expired files as soon as you confirm, each time the service starts, and every 24 hours while it runs. Select **永久保留** to turn off automatic cleanup without restarting.
 - **清理附件** (Manual cleanup) asks for confirmation before removing all eligible files in the displayed totals, including recent uploads. This leaves the retention setting unchanged.
 
-Both modes skip invalid records and conversations with active tasks or uncertain status. Cleanup removes only uploaded copies on the host. Chat history, project files, and originals on the client remain intact. **Deletion is permanent and attachments in past messages may stop opening.** Save any files you need outside the uploads directory first.
+Both modes skip invalid records and conversations with active tasks or uncertain status. Before deleting a file, the host reads it in chunks and compares its SHA-256 digest with the one saved at upload. If the file is unreadable or the digest is missing or mismatched, cleanup keeps both the file and its upload record. Refreshing the totals does not read file contents.
+
+Cleanup removes only uploaded copies on the host. Chat history, project files, and originals on the client remain intact. **Deletion is permanent and attachments in past messages may stop opening.** Save any files you need outside the uploads directory first.
 
 ### Start at login
 
@@ -229,7 +231,11 @@ If the host cannot verify the process path or permissions, select **查看问题
 
 **Why does the desktop ask me to select a project when I chose “No project” on my phone?**
 
-Older hosts could start a conversation in the filesystem root (`/`), which blocks follow-up messages on the desktop. Update Codex Remote on the computer. Each new conversation without a project gets its own folder under `Documents/Codex/YYYY-MM-DD/`. The update leaves existing conversations in place. You can continue them on your phone and tap the conversation title to check the working directory.
+Older hosts could inherit `/` on macOS or the app's installation folder under `WindowsApps` on Windows. The former can trigger the project prompt, and the latter can disappear after a desktop update. Update Codex Remote on the computer. Each new conversation without a project gets its own folder under `Documents/Codex/YYYY-MM-DD/remote-<random ID>`. Existing conversations keep their working directories. Tap the conversation title to check the path.
+
+**What if OneDrive redirects Documents or the desktop uses a custom folder on Windows?**
+
+With a standard installation, the host uses `%USERPROFILE%\Documents\Codex`. The desktop recognizes this path pattern. The host does not automatically follow Documents redirection or use a custom folder that depends on private desktop metadata. If the path contains a junction, symbolic link, or cloud storage reparse point, the host stops before creating the conversation. You can select an existing local project without changing permissions or moving your documents.
 
 **Double-clicking shows no new window, but the phone still connects.**
 

@@ -239,15 +239,23 @@ pub async fn projectless_workspace(codex_home: Option<PathBuf>) -> Result<PathBu
         if path.parent().is_none() {
             return Err(failure());
         }
-        // 逐层创建、核对共享父目录，拒绝借已有文件、符号链接或联接点改写落盘位置。
+        // Windows 桌面仅从大小写匹配的 Documents/Codex 路径推断未登记的无项目会话。
+        // 桌面自选目录依赖它另存的会话标记。保持握手指定的本地基准，既不把隔离
+        // CODEX_HOME 下的数据写进个人文档，也不因系统文档重定向而自动写入云盘。
         for component in ["Documents", "Codex", &local_date()?] {
             path.push(component);
             match fs::create_dir(&path) {
                 Ok(()) => {}
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::AlreadyExists
-                        && fs::symlink_metadata(&path)
-                            .is_ok_and(|meta| regular_directory(&meta)) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 多个请求可以共享父目录，但不能跟随链接。单独提示这类冲突，
+                    // 避免误导用户调整目录权限，也不向手机泄露用户路径或联接目标。
+                    let meta = fs::symlink_metadata(&path).map_err(|_| failure())?;
+                    if !regular_directory(&meta) {
+                        return Err(AppError::internal(
+                            "无法创建无项目会话。Documents/Codex 路径中存在文件、链接或重解析点，请选择已有的本机项目。",
+                        ));
+                    }
+                }
                 Err(_) => return Err(failure()),
             }
         }
@@ -264,6 +272,67 @@ pub async fn projectless_workspace(codex_home: Option<PathBuf>) -> Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_projectless_workspace_supports_unicode_and_long_paths() {
+        use std::os::windows::ffi::OsStrExt;
+
+        // 只模拟本地目录名，不依赖真实 OneDrive 或用户的文档重定向设置。
+        // 将长度分摊到多个目录，确保测试的是完整路径超长，而非单个组件超限。
+        let base = tempfile::tempdir().unwrap();
+        let short = base.path().join("张三").join("OneDrive - 示例组织");
+        let long = short.join("a".repeat(100)).join("b".repeat(100));
+        for home in [&short, &long] {
+            let codex_home = home.join(".codex");
+            fs::create_dir_all(&codex_home).unwrap();
+            // 模拟桌面握手返回的 Windows 扩展路径，检查实际创建位置而非只看字符串。
+            let cwd = projectless_workspace(Some(codex_home.canonicalize().unwrap()))
+                .await
+                .unwrap();
+            assert!(cwd.is_dir());
+            assert_eq!(
+                cwd.ancestors().nth(2).unwrap().canonicalize().unwrap(),
+                home.join("Documents/Codex").canonicalize().unwrap()
+            );
+            if home == &long {
+                assert!(cwd.as_os_str().encode_wide().count() > 260);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_projectless_workspace_rejects_directory_junction() {
+        // 使用真实 NTFS 联接点，区别于需要开发者模式或额外权限的目录符号链接。
+        // 两端均位于同一个临时目录，命令仅接收固定相对名，不把用户路径拼进脚本。
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("target");
+        let junction = home.path().join("Documents/Codex");
+        fs::create_dir(home.path().join("Documents")).unwrap();
+        fs::create_dir(&target).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(home.path())
+            .args(["/d", "/c", "mklink", "/J", r"Documents\Codex", "target"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "创建测试联接点失败：{output:?}");
+        assert_eq!(
+            junction.canonicalize().unwrap(),
+            target.canonicalize().unwrap()
+        );
+
+        // 无论联接出现在共享父目录，还是作为握手路径的祖先，都不能沿链接落盘。
+        let error = projectless_workspace(Some(home.path().join(".codex")))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("重解析点"));
+        assert!(projectless_workspace(Some(junction.join(".codex")))
+            .await
+            .is_err());
+        fs::remove_dir(junction).unwrap();
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

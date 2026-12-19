@@ -35,6 +35,30 @@ struct StoredUpload {
     sha256: String,
 }
 
+/// 上传重试和附件清理都要核对磁盘上的实际正文。文件大小没有业务上限，
+/// 固定缓冲区逐块读取，提前遇到 EOF 或文件增长都视为不匹配。
+/// 调用者保留句柄，便于清理时在最终复查前保护已经验证过的文件。
+async fn matches_upload(
+    file: &mut fs::File,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> std::io::Result<bool> {
+    let mut hash = Sha256::new();
+    let mut remaining = expected_size;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(remaining == 0 && format!("{:x}", hash.finalize()) == expected_sha256);
+        }
+        if n as u64 > remaining {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+        hash.update(&buffer[..n]);
+    }
+}
+
 pub struct UploadStore {
     directory: PathBuf,
     resolved_directory: PathBuf,
@@ -174,17 +198,8 @@ impl UploadStore {
         attachments::validate_path(&format!("{public_path}/{name}"))?;
         let path = folder.join(name);
         if let Ok(mut existing) = fs::File::open(&path).await {
-            // 只有上一次未写完记录时才检查孤立正文，使用流式摘要，不整文件载入内存。
-            let mut existing_hash = Sha256::new();
-            let mut buffer = vec![0; 64 * 1024];
-            loop {
-                let n = existing.read(&mut buffer).await?;
-                if n == 0 {
-                    break;
-                }
-                existing_hash.update(&buffer[..n]);
-            }
-            if format!("{:x}", existing_hash.finalize()) != hash {
+            // 上次未写完记录时，只有大小和摘要均一致的孤立正文才能继续使用。
+            if !matches_upload(&mut existing, size, &hash).await? {
                 return Err(AppError::new(409, "上传内容冲突，请重新选择文件"));
             }
         } else {

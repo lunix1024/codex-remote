@@ -1,6 +1,6 @@
 //! 两端原生设置共享的附件管理。窗口仅投递命令和读取快照，磁盘扫描、RPC 和删除
 //! 均在主机工作线程执行。只有当前服务持有上传仓库和共享连接，停止服务即停止清理。
-use super::{validate_id, validate_name, StoredUpload, UploadStore};
+use super::{matches_upload, validate_id, validate_name, StoredUpload, UploadStore};
 use crate::{attachments::canonical_local, bridge::Bridge, storage::write_json};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -267,8 +267,18 @@ struct FileEntry {
     thread: String,
     name: String,
     size: u64,
+    sha256: String,
     uploaded: SystemTime,
     modified: SystemTime,
+    // Unix 打开的文件仍能被替换或改写，设备、inode 和状态变化时间用于删除前复查。
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+#[cfg(unix)]
+fn identity(info: &fs::Metadata) -> (u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (info.dev(), info.ino(), info.ctime(), info.ctime_nsec())
 }
 
 #[derive(Default)]
@@ -304,9 +314,19 @@ fn inspect(root: &Path, id: &str) -> Option<FileEntry> {
     if !info.is_file() || info.len() > 64 * 1024 {
         return None;
     }
-    let saved = serde_json::from_slice::<StoredUpload>(&fs::read(record).ok()?)
-        .ok()?
-        .attachment;
+    let StoredUpload {
+        attachment: saved,
+        sha256,
+    } = serde_json::from_slice(&fs::read(record).ok()?).ok()?;
+    // 统计只检查上传时保存的摘要格式。将摘要纳入预览快照，防止确认后换掉记录，
+    // 也避免用户每次打开或刷新管理页都要读完所有附件正文。
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
     let folder = root.join(id);
     if saved.id != id
         || saved.thread_id.is_empty()
@@ -328,9 +348,50 @@ fn inspect(root: &Path, id: &str) -> Option<FileEntry> {
         thread: saved.thread_id,
         name: saved.name,
         size: saved.size,
+        sha256,
         uploaded: info.modified().ok()?,
         modified: body.modified().ok()?,
+        #[cfg(unix)]
+        identity: identity(&body),
     })
+}
+
+/// 只读取已经核对过的仓库内路径，不以记录中的绝对路径打开文件。无法打开、
+/// 读到一半失败、文件被替换或摘要不符时，一律保留正文和上传记录。
+async fn verified_body(root: &Path, file: &FileEntry) -> Option<tokio::fs::File> {
+    if !metadata(root).ok()?.is_dir() || inspect(root, &file.id).as_ref() != Some(file) {
+        return None;
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // 允许其他读取，拒绝并发写入或换名，直到最终检查完成、即将删除时才释放句柄。
+        options
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut body = options
+        .open(root.join(&file.id).join(&file.name))
+        .await
+        .ok()?;
+    let info = body.metadata().await.ok()?;
+    if !info.is_file() || info.len() != file.size || info.modified().ok()? != file.modified {
+        return None;
+    }
+    #[cfg(unix)]
+    if identity(&info) != file.identity {
+        return None;
+    }
+    matches_upload(&mut body, file.size, &file.sha256)
+        .await
+        .ok()?
+        .then_some(body)
 }
 
 /// 一次阻塞任务完成一批小文件的元数据读取，避免在 UI 线程遍历数千条记录。
@@ -413,24 +474,39 @@ async fn cleanup(
     }
     for (thread, files) in groups {
         for batch in files.chunks(32) {
+            // 大文件校验可能耗时，先在发送锁和上传发布锁之外逐个读取。每批最多
+            // 保留 32 个读句柄，校验结束后再向桌面查询当前状态，避免沿用旧的空闲结果。
+            let root = &store.directory;
+            let mut verified = Vec::new();
+            for file in batch {
+                if let Some(body) = verified_body(root, file).await {
+                    verified.push((file, body));
+                } else {
+                    report.skipped += 1;
+                }
+            }
+            if verified.is_empty() {
+                continue;
+            }
             let Some(_idle) = bridge.idle_for_cleanup(&thread).await else {
-                report.skipped += batch.len();
+                report.skipped += verified.len();
                 continue;
             };
             // 与最终发布和上传重试互斥。批次内再次核对记录及正文，绝不递归删除目录，
             // 即使目录里多了用户自己的资料，也只移除实际上传的那个文件和对应记录。
             // 不等待正在写入的上传，避免持有会话锁期间阻塞用户发送或沿用过时的空闲状态。
             let Ok(_publishing) = store.writing.try_lock() else {
-                report.skipped += batch.len();
+                report.skipped += verified.len();
                 continue;
             };
-            let root = &store.directory;
-            for file in batch {
+            for (file, body) in verified {
                 if metadata(root).is_err() || inspect(root, &file.id).as_ref() != Some(file) {
                     report.skipped += 1;
                     continue;
                 }
                 let folder = root.join(&file.id);
+                // Windows 需要先释放拒绝删除共享的句柄。复查和删除之间不再等待异步操作。
+                drop(body);
                 if fs::remove_file(folder.join(&file.name)).is_err() {
                     report.failed += 1;
                     continue;
@@ -557,6 +633,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_keeps_replaced_content_with_original_size_and_time() {
+        let (_temp, store, bridge, server) = fixture().await;
+        // 模拟复制工具保留旧修改时间。手动清理使用替换前的预览，自动清理则在
+        // 替换后扫描；两条路径都不能仅凭长度和时间戳把新正文当成上传原件。
+        for (number, days) in [(1, 0), (2, 30)] {
+            let file = add(&store, number, "idle", 31).await;
+            let id = format!("{number:032x}");
+            let record = store.directory.join(format!("{id}.json"));
+            let original = fs::read(&record).unwrap();
+            let before = inspect(&store.directory, &id).unwrap();
+            fs::write(&file, b"xyz").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(before.modified)
+                .unwrap();
+            let after = inspect(&store.directory, &id).unwrap();
+            assert_eq!((before.size, before.modified), (after.size, after.modified));
+            let candidate = if days == 0 { before } else { after };
+            let report = cleanup(&store, &bridge, vec![candidate], days, SystemTime::now()).await;
+            assert_eq!((report.removed, report.bytes, report.skipped), (0, 0, 1));
+            assert_eq!(fs::read(&file).unwrap(), b"xyz");
+            assert_eq!(fs::read(&record).unwrap(), original);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cleanup_requires_valid_and_unchanged_upload_digest() {
+        let (_temp, store, bridge, server) = fixture().await;
+        let file = add(&store, 1, "idle", 31).await;
+        let id = format!("{:032x}", 1);
+        let record = store.directory.join(format!("{id}.json"));
+        let mut saved: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        // 旧记录缺少摘要、长度错误或包含非十六进制字符时，不能进入可清理集合。
+        let original = saved.as_object_mut().unwrap().remove("sha256").unwrap();
+        fs::write(&record, saved.to_string()).unwrap();
+        assert_eq!(scan(&store.directory).await.unwrap().invalid, 1);
+        for invalid in [String::new(), "0".repeat(63), "g".repeat(64)] {
+            saved["sha256"] = json!(invalid);
+            fs::write(&record, saved.to_string()).unwrap();
+            assert!(inspect(&store.directory, &id).is_none());
+        }
+
+        // 预览时记录里是格式正确的错误摘要。随后即使恢复正确摘要和原时间，
+        // 也必须要求重新统计，旧确认不能删除与其快照不一致的记录。
+        saved["sha256"] = json!("0".repeat(64));
+        fs::write(&record, saved.to_string()).unwrap();
+        let preview = inspect(&store.directory, &id).unwrap();
+        saved["sha256"] = original;
+        fs::write(&record, saved.to_string()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_modified(preview.uploaded)
+            .unwrap();
+        let report = cleanup(&store, &bridge, vec![preview], 0, SystemTime::now()).await;
+        assert_eq!((report.removed, report.skipped), (0, 1));
+        assert!(file.exists() && record.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cleanup_checks_last_chunk_and_only_counts_verified_bytes() {
+        let (_temp, store, bridge, server) = fixture().await;
+        let intact = add(&store, 1, "idle", 31).await;
+        let id = format!("{:032x}", 2);
+        let mut data = vec![0u8; 64 * 1024 + 1];
+        let upload = store
+            .put("idle", &id, "文档.bin", false, &data)
+            .await
+            .unwrap();
+        let file = Path::new(&upload.path);
+        let time = fs::metadata(file).unwrap().modified().unwrap();
+        // 第一块内容完全相同，只有最后一个字节不同。同批另一项必须照常清理。
+        *data.last_mut().unwrap() = 1;
+        fs::write(file, &data).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let index = scan(&store.directory).await.unwrap();
+        let report = cleanup(&store, &bridge, index.files, 0, SystemTime::now()).await;
+        assert_eq!((report.removed, report.bytes, report.skipped), (1, 3, 1));
+        assert!(!intact.exists() && store.directory.join(format!("{id}.json")).exists());
+        assert_eq!(fs::read(file).unwrap(), data);
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cleanup_keeps_upload_when_body_cannot_be_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, store, bridge, server) = fixture().await;
+        let file = add(&store, 1, "idle", 31).await;
+        let index = scan(&store.directory).await.unwrap();
+        // 允许其他进程删除，但禁止读取。仅依赖 remove_file 失败不能保护这份附件。
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE)
+            .open(&file)
+            .unwrap();
+        let report = cleanup(&store, &bridge, index.files, 30, SystemTime::now()).await;
+        drop(lock);
+        assert_eq!((report.removed, report.skipped, report.failed), (0, 1, 0));
+        assert_eq!(fs::read(file).unwrap(), b"abc");
+        assert!(store.directory.join(format!("{:032x}.json", 1)).exists());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn automatic_expiry_respects_boundaries_and_protects_changed_files() {
         let (_temp, store, bridge, server) = fixture().await;
         let exact = add(&store, 1, "idle", 7).await;
@@ -636,6 +827,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn month_retention_skips_recent_and_active_uploads_and_survives_manual_clear() {
+        let (temp, store, bridge, server) = fixture().await;
+        let expired = add(&store, 1, "idle", 30).await;
+        let recent = add(&store, 2, "idle", 29).await;
+        let active = add(&store, 3, "running", 31).await;
+        // 延后首次定时检查，保证这里观察到的是用户确认设置后立即执行的清理。
+        let timer = tokio::time::interval_at(tokio::time::Instant::now() + DAY, DAY);
+        let (mut manager, task) = UploadManager::with_timer(store, bridge, timer);
+        manager.request(UploadCommand::Retain { days: 30 });
+        let view = completed(&mut manager).await;
+        assert_eq!(view.days, 30);
+        assert_eq!(view.summary, "2 个附件 · 6 B");
+        assert!(!expired.exists() && recent.exists() && active.exists());
+
+        // 手动确认应允许移除尚未到期的空闲附件，但不能修改策略或清理运行中的任务。
+        manager.request(UploadCommand::Clear {
+            revision: view.revision,
+        });
+        let cleared = completed(&mut manager).await;
+        assert_eq!(cleared.summary, "1 个附件 · 3 B");
+        assert!(!recent.exists() && active.exists());
+        let policy = temp.path().join("upload-retention.json");
+        assert_eq!(retention(&policy).await, Some(30));
+        task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn publishing_uploads_and_unsaved_policies_cannot_trigger_deletion() {
         let (temp, store, bridge, server) = fixture().await;
         let file = add(&store, 1, "idle", 45).await;
@@ -682,6 +901,43 @@ mod tests {
         let report = cleanup(&store, &bridge, index.files, 0, SystemTime::now()).await;
         assert_eq!(report.removed, 0);
         assert!(first.exists() && second.exists() && external.exists());
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_junction_after_preview_protects_upload_and_record() {
+        let (temp, store, bridge, server) = fixture().await;
+        let file = add(&store, 1, "idle", 31).await;
+        let index = scan(&store.directory).await.unwrap();
+        assert_eq!(index.files.len(), 1);
+
+        // 两端都在同一个临时目录内。模拟预览完成后，用户把附件子目录迁走，
+        // 用目录联接保留旧路径。即使联接目标中的文件与原记录完全一致也要保护。
+        let id = format!("{:032x}", 1);
+        let folder = store.directory.join(&id);
+        let moved = temp.path().join("outside");
+        fs::rename(&folder, &moved).unwrap();
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(temp.path())
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                &format!(r"uploads\{id}"),
+                "outside",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "创建测试联接点失败：{result:?}");
+        assert!(file.is_file());
+        assert_eq!(scan(&store.directory).await.unwrap().invalid, 1);
+        let report = cleanup(&store, &bridge, index.files, 0, SystemTime::now()).await;
+        assert_eq!((report.removed, report.skipped), (0, 1));
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(fs::read(moved.join("说明.txt")).unwrap(), b"abc");
+        assert!(store.directory.join(format!("{id}.json")).is_file());
         server.abort();
     }
 
