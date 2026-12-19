@@ -638,14 +638,14 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
                     state
                         .operations
                         .execute(&operation, payload, async move {
-                            let attachments = uploads.resolve(&id, &attachment_ids).await?;
                             bridge
-                                .send_with_attachments(
+                                .send_uploads(
                                     &id,
                                     &text,
                                     expected_turn.as_deref(),
                                     &target,
-                                    &attachments,
+                                    &uploads,
+                                    &attachment_ids,
                                 )
                                 .await
                         })
@@ -787,6 +787,20 @@ pub async fn run_with_rpc_ready(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ready: impl FnOnce(Vec<String>, Arc<Rpc>) + Send,
 ) -> Result<()> {
+    run_with_host_ready(config, attached, listener, shutdown, |links, rpc, _| {
+        ready(links, rpc)
+    })
+    .await
+}
+
+/// 清理入口只交给同进程的原生窗口，不增加手机可调用的管理接口。
+pub async fn run_with_host_ready(
+    config: Config,
+    attached: AttachedConnection,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    ready: impl FnOnce(Vec<String>, Arc<Rpc>, crate::uploads::UploadManager) + Send,
+) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = if let Some((certificate, key)) = &config.tls {
         Some(
@@ -830,6 +844,8 @@ pub async fn run_with_rpc_ready(
         return Err(error);
     }
     let (stopping_tx, stopping_rx) = watch::channel(false);
+    let (manager, maintenance) =
+        crate::uploads::UploadManager::start(uploads.clone(), bridge.clone());
     let state = ApiState {
         auth,
         bridge: bridge.clone(),
@@ -865,7 +881,7 @@ pub async fn run_with_rpc_ready(
         }
     });
     // 将带口令的链接直接移交给主机窗口，不在网关长期运行的任务中保留副本。
-    ready(addresses, rpc.clone());
+    ready(addresses, rpc.clone(), manager);
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let result = if let Some(tls) = tls {
         axum_server::from_tcp_rustls(listener, tls)
@@ -879,6 +895,7 @@ pub async fn run_with_rpc_ready(
             .await
     };
     rpc.close();
+    maintenance.abort();
     polling.abort();
     shutdown_task.abort();
     result.map_err(|_| AppError::internal("主机服务已停止：监听或连接处理失败。"))

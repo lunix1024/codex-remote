@@ -20,7 +20,10 @@ pub(super) struct Grid {
 impl Grid {
     pub unsafe fn new(w: &Window) -> Self {
         let (width, height) = dimensions(w);
-        let side = matches!(w.visual.page, Page::Preferences | Page::Configuration);
+        let side = matches!(
+            w.visual.page,
+            Page::Preferences | Page::Configuration | Page::Attachments
+        );
         let split = if side {
             (width * 26 / 100).clamp(196, 260)
         } else {
@@ -121,12 +124,14 @@ pub(in super::super) unsafe fn layout(w: &Window) {
     place(202, brand_x + 38, 23, split - brand_x - 44, 30);
     select(SETTINGS, w.visual.page == Page::Preferences);
     select(CONFIG, w.visual.page == Page::Configuration);
+    select(attachments::NAV, w.visual.page == Page::Attachments);
     if side {
         caption(HOME, "返回连接");
         caption(SETTINGS, "偏好设置");
         place(HOME, 20, 84, split - 40, 37);
         place(SETTINGS, 20, 143, split - 40, 45);
         place(CONFIG, 20, 194, split - 40, 45);
+        place(attachments::NAV, 20, 245, split - 40, 45);
     } else {
         // 避免长主机名和服务状态在小屏幕上互相挤压。完整名称保留在静态控件里。
         place(204, margin + 30, head_y, split - margin - 38, 46);
@@ -285,6 +290,42 @@ pub(in super::super) unsafe fn layout(w: &Window) {
             place(229, a, about + 64, span - 56, 22);
             place(228, x, height - 66, span - 140, 28);
             place(QUIT, x + span - 117, height - 72, 117, 40);
+        }
+        Page::Attachments => {
+            let view = &w.upload_status;
+            let online = !view.directory.is_empty() && !w.stopping;
+            let ready = online && !view.busy;
+            let enable = |id: usize, enabled: bool| {
+                EnableWindow(GetDlgItem(w.hwnd, id as i32), enabled as i32);
+            };
+            place(280, x, y, span, 36);
+            place(281, x, y + 44, span, 24);
+            place(282, x + 16, y + 97, span - 232, 22);
+            caption(283, &view.summary);
+            place(283, x + 16, y + 122, span - 232, 27);
+            place(attachments::REFRESH, x + span - 213, y + 104, 78, 38);
+            enable(attachments::REFRESH, ready);
+            place(attachments::OPEN, x + span - 130, y + 104, 118, 38);
+            enable(attachments::OPEN, online);
+            place(284, x, y + 200, 120, 30);
+            for (n, (id, days, _)) in attachments::OPTIONS.into_iter().enumerate() {
+                select(id, view.days == days);
+                enable(id, ready);
+                place(
+                    id,
+                    x + span - 294 + [0, 86, 154, 222][n],
+                    y + 199,
+                    if n == 0 { 86 } else { 68 },
+                    32,
+                );
+            }
+            place(285, x, y + 251, span, 58);
+            place(286, x, y + 337, 180, 30);
+            place(attachments::CLEAR, x + span - 118, y + 331, 118, 40);
+            enable(attachments::CLEAR, ready && view.can_clear);
+            place(287, x, y + 383, span, 58);
+            caption(288, &view.message);
+            place(288, x, y + 443, span, 54);
         }
         Page::Configuration => {
             place(239, x, y, span, 36);

@@ -308,7 +308,7 @@ static void addBrand(NSView *parent, CGFloat x, CGFloat y) {
     label(parent, NSMakeRect(x + 37, y + 2, 159, 26), @"Codex Remote", 17, NSFontWeightSemibold, ink());
 }
 
-typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguration };
+typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguration, CRAttachments };
 
 @interface RemoteController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate> {
     NSWindow *_window;
@@ -317,6 +317,11 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     CRSurface *_poster, *_sidebar, *_join, *_empty, *_prefs, *_form, *_dot;
     CRButton *_service, *_settings, *_qr, *_qrEye, *_zoom, *_copyLink, *_addresses, *_update, *_notice;
     CRButton *_action, *_details, *_preferencesNav, *_configNav, *_save, *_reveal;
+    CRSurface *_attachments;
+    CRButton *_attachmentsNav, *_refreshUploads, *_openUploads, *_clearUploads;
+    NSTextField *_uploadSummary, *_uploadMessage;
+    NSSegmentedControl *_retention;
+    NSDictionary *_uploadState;
     NSSwitch *_login;
     NSSegmentedControl *_theme;
     NSProgressIndicator *_spinner;
@@ -457,6 +462,8 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
         action:@selector(settings:) frame:NSMakeRect(16, 168, 214, 44)];
     _configNav = [self add:_sidebar title:@"连接配置" icon:@"network" style:CRNavigation
         action:@selector(config:) frame:NSMakeRect(16, 218, 214, 44)];
+    _attachmentsNav = [self add:_sidebar title:@"附件管理" icon:@"paperclip" style:CRNavigation
+        action:@selector(attachments:) frame:NSMakeRect(16, 268, 214, 44)];
     _prefs = surface(root, NSZeroRect, nil, 0);
     label(_prefs, NSMakeRect(0, 30, 588, 40), @"偏好设置", 26, NSFontWeightBold, ink());
     label(_prefs, NSMakeRect(0, 84, 260, 22), @"通用", 14, NSFontWeightMedium, muted());
@@ -495,6 +502,38 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
           13, NSFontWeightRegular, muted());
     [self add:_prefs title:@"退出程序" icon:@"power" style:CRDanger action:@selector(exit:)
          frame:NSMakeRect(466, 510, 122, 42)];
+}
+
+- (void)buildAttachments:(NSView *)root {
+    _attachments = surface(root, NSZeroRect, nil, 0);
+    label(_attachments, NSMakeRect(0, 30, 588, 40), @"附件管理", 26, NSFontWeightBold, ink());
+    label(_attachments, NSMakeRect(0, 84, 588, 24), @"手机等客户端上传到本机的图片和文件",
+          14, NSFontWeightRegular, muted());
+    CRSurface *usage = surface(_attachments, NSMakeRect(0, 124, 588, 88), pair(0xf5f4fe, 0x29283e), 14);
+    label(usage, NSMakeRect(20, 14, 250, 22), @"本机占用", 13, NSFontWeightMedium, muted());
+    _uploadSummary = label(usage, NSMakeRect(20, 40, 306, 32), @"正在统计…", 19, NSFontWeightSemibold, ink());
+    _refreshUploads = [self add:usage title:@"刷新" icon:@"arrow.clockwise" style:CRLink
+        action:@selector(refreshUploads:) frame:NSMakeRect(338, 24, 86, 40)];
+    _openUploads = [self add:usage title:@"打开文件夹" icon:@"folder" style:CRSecondary
+        action:@selector(openUploads:) frame:NSMakeRect(432, 24, 138, 40)];
+
+    label(_attachments, NSMakeRect(0, 248, 190, 26), @"保留期限", 16, NSFontWeightSemibold, ink());
+    _retention = [NSSegmentedControl segmentedControlWithLabels:@[@"永久保留", @"7 天", @"30 天", @"90 天"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(retentionChanged:)];
+    _retention.frame = NSMakeRect(254, 242, 334, 36);
+    _retention.accessibilityLabel = @"附件保留期限";
+    [_attachments addSubview:_retention];
+    label(_attachments, NSMakeRect(0, 292, 588, 50),
+          @"默认永久保留，期限从上传时算起。确认后立即清理到期附件，之后每次启动服务时和运行期间每 24 小时检查一次。",
+          14, NSFontWeightRegular, muted());
+    surface(_attachments, NSMakeRect(0, 355, 588, 1), line(), 0);
+    label(_attachments, NSMakeRect(0, 384, 280, 26), @"手动清理", 16, NSFontWeightSemibold, ink());
+    _clearUploads = [self add:_attachments title:@"清理附件" icon:@"trash" style:CRDanger
+        action:@selector(clearUploads:) frame:NSMakeRect(462, 375, 126, 42)];
+    label(_attachments, NSMakeRect(0, 425, 588, 54),
+          @"手动清理也会删除未到期的附件。清理时会跳过使用中或状态不明的会话。历史消息会保留，已删除的附件无法恢复。",
+          14, NSFontWeightRegular, muted());
+    _uploadMessage = label(_attachments, NSMakeRect(0, 492, 588, 66), @"", 14, NSFontWeightMedium, accent());
 }
 
 // 所有输入都只写入当前草稿。隐藏口令时只保留安全控件，不在普通文本框留下副本。
@@ -564,6 +603,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _window.contentView = root;
     [self buildConnection:root];
     [self buildPreferences:root];
+    [self buildAttachments:root];
     [self buildForm:root];
     _window.delegate = self;
     [_window center];
@@ -584,7 +624,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _empty.frame = NSMakeRect(center - 180, floor((h - 420) / 2), 360, 420);
     _settings.frame = NSMakeRect(w - 104, 22, 88, 34);
     _sidebar.frame = NSMakeRect(0, 0, 246, h);
-    _prefs.frame = _form.frame = NSMakeRect(floor((w + 246 - 588) / 2), floor((h - 560) / 2), 588, 560);
+    _attachments.frame = _prefs.frame = _form.frame = NSMakeRect(floor((w + 246 - 588) / 2), floor((h - 560) / 2), 588, 560);
 }
 
 - (void)themeChanged:(NSSegmentedControl *)sender {
@@ -653,13 +693,16 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _sidebar.hidden = home;
     _prefs.hidden = page != CRPreferences;
     _form.hidden = page != CRConfiguration;
+    _attachments.hidden = page != CRAttachments;
     // NSButton 的 state 会随重复点击翻转。导航高亮只跟随真正打开的页面，
     // 包括再次点击当前页、取消放弃草稿和加载设置失败的情况。
     _configNav.style = page == CRConfiguration ? CRCurrentPage : CRNavigation;
     _preferencesNav.style = page == CRPreferences ? CRCurrentPage : CRNavigation;
     _configNav.accessibilitySelected = page == CRConfiguration;
     _preferencesNav.accessibilitySelected = page == CRPreferences;
-    _configNav.needsDisplay = _preferencesNav.needsDisplay = YES;
+    _attachmentsNav.style = page == CRAttachments ? CRCurrentPage : CRNavigation;
+    _attachmentsNav.accessibilitySelected = page == CRAttachments;
+    _attachmentsNav.needsDisplay = _configNav.needsDisplay = _preferencesNav.needsDisplay = YES;
     [_window recalculateKeyViewLoop];
 }
 
@@ -744,6 +787,8 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
 
 - (void)poll:(NSTimer *)timer {
     NSDictionary *state = request(@{@"action":@"poll"});
+    // 后台清理结果可单独抵达，此时保留连接页原有的链接和扫码状态。
+    if (state[@"uploads"]) [self renderUploads:state[@"uploads"]];
     NSString *phase = state[@"phase"];
     if (!phase) return;
     if ([phase isEqual:@"quit"]) {
@@ -775,7 +820,8 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _service.hidden = busy || (failure && !binding);
     _service.title = ready ? @"停止服务" : stopped ? @"连接配置" : @"重试连接";
     _service.glyph = ready ? @"stop" : stopped ? @"slider.horizontal.3" : @"arrow.clockwise";
-    _preferencesNav.enabled = _configNav.enabled = _settings.enabled = !busy;
+    _attachmentsNav.enabled = _preferencesNav.enabled = _configNav.enabled = _settings.enabled = !busy;
+    if (_page == CRAttachments && (!ready || ![_uploadState[@"directory"] length])) [self refreshUploads:nil];
     _link = state[@"link"];
     _copyLink.enabled = ready && _link.length;
     _copyLink.title = @"复制连接链接";
@@ -917,6 +963,54 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
 
 - (void)config:(id)sender {
     if (_page != CRConfiguration && _configNav.enabled) [self reload:sender];
+}
+
+- (void)attachments:(id)sender {
+    if (!_attachmentsNav.enabled || NSApp.modalWindow || ![self canLeave]) return;
+    [self showPage:CRAttachments];
+    [self refreshUploads:nil];
+}
+
+- (void)renderUploads:(NSDictionary *)state {
+    _uploadState = state;
+    _uploadSummary.stringValue = state[@"summary"] ?: @"无法统计附件";
+    _uploadMessage.stringValue = state[@"message"] ?: state[@"error"] ?: @"";
+    _openUploads.enabled = [state[@"directory"] length] > 0;
+    _retention.enabled = _refreshUploads.enabled = _openUploads.enabled && ![state[@"busy"] boolValue];
+    _clearUploads.enabled = _retention.enabled && [state[@"canClear"] boolValue];
+    _retention.selectedSegment = [@[@0, @7, @30, @90] indexOfObject:state[@"days"] ?: @0];
+}
+
+- (void)refreshUploads:(id)sender {
+    [self renderUploads:request(@{@"action":@"uploads", @"command":@"refresh"})];
+}
+
+- (void)openUploads:(id)sender {
+    NSString *directory = _uploadState[@"directory"];
+    if (directory.length && ![NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:directory isDirectory:YES]])
+        _uploadMessage.stringValue = @"无法打开附件文件夹，请检查目录权限。";
+}
+
+- (void)retentionChanged:(NSSegmentedControl *)sender {
+    if (sender.selectedSegment < 0) return;
+    NSNumber *days = @[@0, @7, @30, @90][sender.selectedSegment];
+    // 控件先切回已经落盘的值。取消、写入失败或确认期间服务停止都不能误显示新期限。
+    [self renderUploads:_uploadState];
+    if (!_retention.enabled || [days isEqual:_uploadState[@"days"]]) return;
+    NSString *message = [NSString stringWithFormat:
+        @"将立即并定期删除上传已满 %@ 天的附件。历史消息中的附件可能无法再打开，删除后无法恢复。", days];
+    if (days.integerValue && !approve(@"启用自动清理？", message, @"确认启用")) return;
+    [self renderUploads:request(@{@"action":@"uploads", @"command":@"retain", @"days":days})];
+}
+
+- (void)clearUploads:(id)sender {
+    if (!_clearUploads.enabled) return;
+    NSNumber *revision = _uploadState[@"revision"];
+    if (!revision) return;
+    NSString *message = [NSString stringWithFormat:
+        @"本次统计为 %@。将清理其中所有可清理的附件，包括未到期的文件。历史消息仍会保留，已删除的附件无法恢复。", _uploadSummary.stringValue];
+    if (approve(@"清理本机附件？", message, @"确认清理"))
+        [self renderUploads:request(@{@"action":@"uploads", @"command":@"clear", @"revision":revision})];
 }
 
 - (void)back:(id)sender {

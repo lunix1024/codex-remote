@@ -234,6 +234,28 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
                 None,
             );
         }
+        Page::Attachments => {
+            // 占用统计和期限分段的底色与控件共用同一逻辑坐标，跟随窗口缩放。
+            c.rounded(
+                x as f32,
+                (y + 83) as f32,
+                span as f32,
+                80.,
+                14.,
+                p.soft,
+                None,
+            );
+            c.rounded(
+                (x + span - 298) as f32,
+                (y + 195) as f32,
+                298.,
+                40.,
+                10.,
+                p.chip,
+                None,
+            );
+            rule(y + 313);
+        }
         Page::Configuration => {
             use crate::host_settings::Field;
             let pos = y + 91;
@@ -288,7 +310,12 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
                 };
             let warning = w.connection.fault()
                 || w.connection.warning()
-                || matches!(w.visual.page, Page::Confirm(QUIT | STOP));
+                || matches!(
+                    w.visual.page,
+                    Page::Confirm(
+                        QUIT | STOP | attachments::CLEAR | attachments::WEEK..=attachments::QUARTER
+                    )
+                );
             let color = if warning { p.amber } else { p.accent };
             let ico = if w.visual.page != Page::Connection {
                 Icon::Alert

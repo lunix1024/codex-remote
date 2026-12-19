@@ -1317,6 +1317,68 @@ impl Bridge {
         self.require_managed(id).await
     }
 
+    /// 从解析上传记录到 turn/start 或 turn/steer 返回，始终持有同一会话的写锁。
+    /// 这样清理不会在路径校验通过后、任务正式进入执行状态前删除刚选中的文件。
+    pub(crate) async fn send_uploads(
+        &self,
+        id: &str,
+        text: &str,
+        expected_turn: Option<&str>,
+        target: &str,
+        store: &crate::uploads::UploadStore,
+        ids: &[String],
+    ) -> Result<Value> {
+        let gate = self.write_gate(id).await;
+        let _gate = gate.lock().await;
+        let attachments = store.resolve(id, ids).await?;
+        self.send_locked(id, text, expected_turn, target, &attachments)
+            .await
+    }
+
+    /// 清理不取得控制权、不恢复会话。仅靠手机订阅缓存会漏掉从桌面启动的任务，
+    /// 所以还要只读核对当前状态。正在发送、待审批、断线、未知状态都留到下次。
+    pub(crate) async fn idle_for_cleanup(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.write_gate(id).await.try_lock_owned().ok()?;
+        let epoch = self.rpc.epoch();
+        let generation = self.state.lock().await.generation;
+        let result = self
+            .rpc
+            .call_timeout(
+                "thread/read",
+                json!({"threadId":id, "includeTurns":false}),
+                Duration::from_secs(3),
+            )
+            .await
+            .ok()?;
+        let thread = &result["thread"];
+        if thread["id"] != id
+            || !matches!(
+                thread["status"]["type"].as_str(),
+                Some("idle" | "notLoaded")
+            )
+        {
+            return None;
+        }
+        let state = self.state.lock().await;
+        if !self.rpc.connected()
+            || self.rpc.epoch() != epoch
+            || state.epoch != epoch
+            || state.generation != generation
+            || state.active.contains_key(id)
+            || state.reasons.contains_key(id)
+            || state
+                .requests
+                .values()
+                .any(|request| request.thread_id == id)
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
     pub async fn send_with_attachments(
         &self,
         id: &str,
@@ -1328,6 +1390,18 @@ impl Bridge {
         // 与模式修改、执行计划串行，保证手机之间不会用同一个空闲快照并发启动。
         let gate = self.write_gate(id).await;
         let _gate = gate.lock().await;
+        self.send_locked(id, text, expected_turn, target, attachments)
+            .await
+    }
+
+    async fn send_locked(
+        &self,
+        id: &str,
+        text: &str,
+        expected_turn: Option<&str>,
+        target: &str,
+        attachments: &[crate::uploads::UploadedAttachment],
+    ) -> Result<Value> {
         if target == "desktop" {
             return Err(AppError::new(
                 409,
@@ -1802,6 +1876,35 @@ mod tests {
     use super::*;
     use crate::rpc::test_support;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn upload_cleanup_respects_send_gate_live_turn_and_disconnect() {
+        let (rpc, _, _, server) = test_support::mock(|method, params| {
+            assert_eq!(method, "thread/read");
+            json!({"result":{"thread":{"id":params["threadId"],"status":{"type":"idle"}}}})
+        })
+        .await;
+        let bridge = Bridge::new(rpc.clone());
+        // 即使桌面只读快照仍然空闲，发送中的写锁和已到达的实时状态都必须优先。
+        let gate = bridge.write_gate("thread").await;
+        let sending = gate.lock().await;
+        assert!(bridge.idle_for_cleanup("thread").await.is_none());
+        drop(sending);
+        let cleanup = bridge.idle_for_cleanup("thread").await.unwrap();
+        assert!(gate.try_lock().is_err());
+        drop(cleanup);
+        bridge
+            .state
+            .lock()
+            .await
+            .active
+            .insert("thread".into(), "turn".into());
+        assert!(bridge.idle_for_cleanup("thread").await.is_none());
+        bridge.state.lock().await.active.clear();
+        rpc.close();
+        assert!(bridge.idle_for_cleanup("thread").await.is_none());
+        server.abort();
+    }
 
     /// 在途读取跨过账户通知后必须失效；由测试主动释放响应，不依赖时间差碰运气。
     #[tokio::test]

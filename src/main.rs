@@ -130,7 +130,7 @@ fn open_window(tray: bool) -> Result<()> {
 /// 两端原生窗口都通过回调展示连接信息、请求确认及停止服务。
 #[cfg(any(windows, target_os = "macos"))]
 struct HostUi {
-    ready: Box<dyn FnOnce(Vec<String>) + Send>,
+    ready: Box<dyn FnOnce(Vec<String>, codex_remote::uploads::UploadManager) + Send>,
     confirm: Box<dyn Fn(desktop::RestartPrompt<'_>) -> bool + Send>,
     /// 只有 Windows 托盘驻留需要此进度通知。取消仍使用当前服务的停止信号。
     #[cfg(windows)]
@@ -214,7 +214,7 @@ async fn launch(
         _ = wait_for_stop(&mut shutdown) => return Ok(()),
         connection = preparation => connection?,
     };
-    server::run_with_rpc_ready(
+    server::run_with_host_ready(
         server::Config {
             runtime,
             tls,
@@ -223,8 +223,8 @@ async fn launch(
         attached,
         listener,
         async move { wait_for_stop(&mut shutdown).await },
-        move |links, rpc| {
-            ready(links);
+        move |links, rpc, uploads| {
+            ready(links, uploads);
             tokio::spawn(async move {
                 // 桌面完成共享握手后仍可能在等待工作区路由。此检查不占用二维码的启动路径，
                 // 也不建立额外的后端连接；服务结束后不再向下一轮窗口发送提示。

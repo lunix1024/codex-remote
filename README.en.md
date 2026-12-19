@@ -116,7 +116,7 @@ The left pane shows the computer name, service status, and service controls. The
 
 Before sharing your screen, click the eye at the top right of the QR code to hide the code and disable zoom. Click it again to reveal the code. Changing the address or restarting the service keeps the code hidden. Quitting and reopening the host app shows it by default. You can still copy the link while the code is hidden. Keep the link private because it contains the access token.
 
-Select **设置** (Settings) in the upper right. In [偏好设置 (Preferences)](docs/assets/screenshots/host-preferences.png), choose light, [dark](docs/assets/screenshots/host-connection-dark.png), or system appearance, manage login startup, or quit. Use **连接配置** (Connection settings) to change the listen address, port, and password.
+Select **设置** (Settings) in the upper right. In [偏好设置 (Preferences)](docs/assets/screenshots/host-preferences.png), choose light, [dark](docs/assets/screenshots/host-connection-dark.png), or system appearance, manage login startup, or quit. Use **连接配置** (Connection settings) to change the listen address, port, and password. Use [附件管理 (Attachment management)](#attachment-management) to review uploads and free disk space.
 
 On **macOS**, closing the window or selecting **收起到菜单栏** (Hide to menu bar) leaves the service running. Click the Codex Remote menu bar icon and select **显示连接窗口** (Show connection window) to restore it. Select **退出 Codex Remote** (Quit Codex Remote) or press `⌘Q` to quit.
 
@@ -128,6 +128,16 @@ On **macOS**, closing the window or selecting **收起到菜单栏** (Hide to me
 | **退出程序** (Exit) or **退出 Codex Remote** (Quit Codex Remote) | Quits the host program and removes the tray or menu bar icon | Codex App and tasks continue |
 | **保存并重启服务** (Save and restart service) | Saves settings and restarts the host service; the phone disconnects briefly | Codex App and tasks continue |
 | **确认重启** (Confirm restart) during repair or update | Closes and reopens Codex App | **May interrupt tasks; confirm when idle** |
+
+### Attachment management
+
+When the Mac or Windows host service is ready, open **设置 → 附件管理** (Settings → Attachment management) to see the number and total size of files uploaded by clients to this computer. Select **刷新** to update the totals or **打开文件夹** to open the host’s `.runtime/uploads` directory.
+
+- **永久保留** (Keep forever) is the default for both new and existing uploads.
+- **Automatic cleanup** removes files 7, 30, or 90 days after upload. The host checks for expired files as soon as you confirm, each time the service starts, and every 24 hours while it runs. Select **永久保留** to turn off automatic cleanup without restarting.
+- **清理附件** (Manual cleanup) asks for confirmation before removing all eligible files in the displayed totals, including recent uploads. This leaves the retention setting unchanged.
+
+Both modes skip invalid records and conversations with active tasks or uncertain status. Cleanup removes only uploaded copies on the host. Chat history, project files, and originals on the client remain intact. **Deletion is permanent and attachments in past messages may stop opening.** Save any files you need outside the uploads directory first.
 
 ### Start at login
 
@@ -309,7 +319,7 @@ Host settings and runtime data can contain passwords, connection tokens, and log
 
 - Opening a conversation in the Android app automatically tries to resume it. You can send messages once the shared instance confirms it has loaded the conversation. Browsing the list does not resume unloaded conversations. If another Codex instance holds the conversation, you can still read it. Refresh after the other instance releases it. If recovery fails, open the conversation in the shared Codex desktop and refresh.
 - Unsupported tools and MCP forms must be handled in the Codex desktop.
-- The Android and Windows clients support attaching images and files, sending attachment-only messages, previews, and downloads. On Windows, you can paste files copied from File Explorer into the message box. Open a received attachment and select **下载** (Download) to choose where to save the original. Each message supports up to 8 attachments, with no hard per-file upload or download size limit. Files over 20 MiB trigger a notice, and downloading them requires additional confirmation. Automatic image previews have a 20 MiB budget. UTF-8 text previews are limited to 1 MiB. Download other formats and open them with an appropriate application. Host uploads are cached in `.runtime/uploads`. Keep that directory with the runtime data because conversation history depends on it.
+- The Android and Windows clients support attaching images and files, sending attachment-only messages, previews, and downloads. On Windows, you can paste files copied from File Explorer into the message box. Open a received attachment and select **下载** (Download) to choose where to save the original. Each message supports up to 8 attachments, with no hard per-file upload or download size limit. Files over 20 MiB trigger a notice, and downloading them requires additional confirmation. Automatic image previews have a 20 MiB budget. UTF-8 text previews are limited to 1 MiB. Download other formats and open them with an appropriate application. Host uploads are cached in `.runtime/uploads`. The host keeps them indefinitely by default. See [Attachment management](#attachment-management).
 - File previews read the host's current files. Deleted temporary files, expired links, and attachments containing only a cloud file ID cannot be recovered.
 - The project targets personal use, with no multi-user isolation or automation management. Available models and reasoning efforts come from the host. Anyone with login access can use the task and file capabilities exposed by the shared connection.
 - Windows native windows and Flutter layouts have automated verification. On macOS, tests on Apple silicon cover an [isolated desktop connection](verification/macos-desktop-readonly.json) and the [shared backend, login, and attachment reads](verification/macos-shared-readonly.json). Intel hardware remains untested. Both architectures require a compatible Codex App.

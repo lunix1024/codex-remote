@@ -23,6 +23,7 @@ pub(super) enum Page {
     Connection,
     Preferences,
     Configuration,
+    Attachments,
     CustomAddress,
     QrCode,
     Details,
@@ -236,6 +237,22 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     button(w, SETTINGS, "偏好设置");
     button(w, BACK, "返回偏好设置");
     button(w, CONFIG, "连接配置");
+    button(w, attachments::NAV, "附件管理");
+    label(w, 280, "附件管理", w.title_font);
+    label(w, 281, "手机等客户端上传到本机的图片和文件", w.font);
+    label(w, 282, "本机占用", w.visual.small_font);
+    label(w, 283, "", w.visual.section_font);
+    label(w, 284, "保留期限", w.visual.button_font);
+    label(w, 285, "默认永久保留，期限从上传时算起。确认后立即清理到期附件，之后每次启动服务时和运行期间每 24 小时检查一次。", w.font);
+    label(w, 286, "手动清理", w.visual.button_font);
+    label(w, 287, "手动清理也会删除未到期的附件。清理时会跳过使用中或状态不明的会话。历史消息会保留，已删除的附件无法恢复。", w.font);
+    label(w, 288, "", w.font);
+    button(w, attachments::REFRESH, "刷新");
+    button(w, attachments::OPEN, "打开文件夹");
+    button(w, attachments::CLEAR, "清理附件");
+    for (id, _, title) in attachments::OPTIONS {
+        button(w, id, title);
+    }
     button(w, QUIT, "退出程序");
     button(w, REPAIR, "一键修复");
     button(w, CONFIRM_REPAIR, "确认重启");
@@ -550,11 +567,11 @@ pub(super) unsafe fn resize_resources(w: &mut Window) {
     let mut child = GetWindow(w.hwnd, GW_CHILD);
     while !child.is_null() {
         let font = match GetDlgCtrlID(child) {
-            219 | 206 | 230 | 232 | 239 | 260 | 270 => w.title_font,
+            219 | 206 | 230 | 232 | 239 | 260 | 270 | 280 => w.title_font,
             204 => w.heading_font,
-            202 => w.visual.section_font,
-            213 | 221 | 223 | 226 => w.visual.button_font,
-            209 | 228 | 245 | 246 | 251 | 263 | 264 | 265 => w.visual.small_font,
+            202 | 283 => w.visual.section_font,
+            213 | 221 | 223 | 226 | 284 | 286 => w.visual.button_font,
+            209 | 228 | 245 | 246 | 251 | 263 | 264 | 265 | 282 => w.visual.small_font,
             value if value == LINKS as i32 => w.visual.mono_font,
             value
                 if value == COPY as i32
@@ -750,6 +767,11 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
         }
         HIDE => Icon::Tray,
         CONFIG => Icon::Network,
+        attachments::NAV => Icon::Attachment,
+        attachments::OPEN => Icon::Folder,
+        attachments::REFRESH => Icon::Restart,
+        attachments::CLEAR => Icon::Trash,
+        attachments::FOREVER..=attachments::QUARTER => Icon::Check,
         QUIT => Icon::Quit,
         BACK => Icon::Back,
         address::OPEN => Icon::Globe,
@@ -923,7 +945,10 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
                     }
                 }
                 205 | 207 | 209 | 215 | 218 | 220 | 222 | 224 | 225 | 228 | 229 | 231 | 238
-                | 244 | 245 | 246 | 251 | 261 | 263 | 264 | 265 | 271 => p.muted,
+                | 244 | 245 | 246 | 251 | 261 | 263 | 264 | 265 | 271 | 281 | 282 | 285 | 287 => {
+                    p.muted
+                }
+                288 => p.accent,
                 _ => p.text,
             }
         };
@@ -934,7 +959,10 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
         let caption = wide(text(item.hwndItem));
         let centered = matches!(id, 206 | 207 | 209 | 210 | 218 | 230 | 231 | 270 | 271)
             || (id == 205 && IsWindowVisible(GetDlgItem(GetParent(item.hwndItem), 232)) == 0);
-        let multiline = matches!(id, 205 | 231 | 251 | 261 | 263 | 265 | 271);
+        let multiline = matches!(
+            id,
+            205 | 231 | 251 | 261 | 263 | 265 | 271 | 285 | 287 | 288
+        );
         let flags = DT_NOPREFIX
             | if multiline {
                 DT_WORDBREAK | DT_END_ELLIPSIS
@@ -1119,9 +1147,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let mut color = p.text;
     let mut fill = None;
     let mut border = None;
-    let segment = matches!(id, FOLLOW | LIGHT | DARK);
+    let segment = matches!(
+        id,
+        FOLLOW | LIGHT | DARK | attachments::FOREVER..=attachments::QUARTER
+    );
     let title_bar = matches!(id, CLOSE | MAXIMIZE | MINIMIZE);
-    let nav = matches!(id, SETTINGS | CONFIG | HOME) && name != "设置";
+    let nav = matches!(id, SETTINGS | CONFIG | HOME | attachments::NAV) && name != "设置";
     let primary = matches!(
         id,
         COPY | START | form::SAVE | address::SAVE | CONFIRM_REPAIR | ACCEPT
@@ -1158,8 +1189,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         );
     } else if primary {
         let action = if id == ACCEPT
-            && matches!(name.as_str(), "退出程序" | "停止服务" | "放弃更改")
-        {
+            && matches!(
+                name.as_str(),
+                "退出程序" | "停止服务" | "放弃更改" | "确认清理" | "确认启用"
+            ) {
             0xc23850
         } else {
             p.purple
@@ -1193,7 +1226,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     } else if id == QR_TOGGLE {
         fill = Some(mix(p.soft, p.accent, hover * 0.1));
         color = p.accent;
-    } else if id == REPAIR {
+    } else if matches!(id, REPAIR | attachments::OPEN) {
         fill = Some(p.soft);
         color = p.accent;
     } else if matches!(id, DISMISS | CANCEL_REPAIR | address::CANCEL)
@@ -1202,7 +1235,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         fill = Some(mix(p.bg, p.chip, hover));
         border = Some(p.line);
     } else {
-        color = if id == QUIT {
+        color = if matches!(id, QUIT | attachments::CLEAR) {
             p.red
         } else if title_bar {
             p.text

@@ -5,6 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use codex_remote::{
     connection_qr::{custom_connection_link, normalize_access_address, ConnectionQr},
     desktop::RestartPrompt,
+    uploads::{UploadCommand, UploadManager},
 };
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use serde::Deserialize;
@@ -23,19 +24,30 @@ enum Action {
     Start,
     Stop,
     Quit,
-    Confirm { allow: bool },
+    Confirm {
+        allow: bool,
+    },
     Update,
     Retry,
     Poll,
-    Select { index: usize },
-    Custom { address: String },
+    Select {
+        index: usize,
+    },
+    Custom {
+        address: String,
+    },
     Settings,
+    Uploads {
+        #[serde(flatten)]
+        command: UploadCommand,
+    },
     Validate(host_settings::Draft),
     Save(host_settings::Draft),
 }
 
 enum Event {
     Endpoint(String, u16),
+    Uploads(UploadManager),
     Ready(Vec<String>),
     // 登录检查只传预设文案。原始 RPC 响应、账号或错误详情不能进入窗口状态。
     Notice(&'static str),
@@ -54,6 +66,7 @@ enum AfterStop {
 
 struct Controller {
     directory: PathBuf,
+    uploads: Option<UploadManager>,
     document: Option<host_settings::Document>,
     endpoint: Option<(String, u16)>,
     events: mpsc::Receiver<Event>,
@@ -75,6 +88,7 @@ impl Controller {
         let custom = host_links::load(&directory).unwrap_or_default();
         Self {
             directory,
+            uploads: None,
             sender,
             events,
             custom: custom.clone(),
@@ -129,7 +143,8 @@ impl Controller {
                 notice: Box::new(move |message| {
                     let _ = notice.send(Event::Notice(message));
                 }),
-                ready: Box::new(move |links| {
+                ready: Box::new(move |links, manager| {
+                    let _ = ready.send(Event::Uploads(manager));
                     let _ = ready.send(Event::Ready(links));
                 }),
                 confirm: Box::new(move |prompt| answer_prompt(&confirm, prompt, update_approved)),
@@ -142,6 +157,7 @@ impl Controller {
     }
 
     fn stop(&mut self, next: AfterStop) {
+        self.uploads = None;
         self.after_stop = next;
         self.links.clear();
         self.update_reason = None;
@@ -157,6 +173,7 @@ impl Controller {
     }
 
     fn finished(&mut self, result: codex_remote::error::Result<()>) {
+        self.uploads = None;
         self.stop = None;
         self.endpoint = None;
         self.links.clear();
@@ -185,6 +202,7 @@ impl Controller {
                 Event::Finished(result) => self.finished(if stopping { Ok(()) } else { result }),
                 _ if stopping => continue,
                 Event::Endpoint(host, port) => self.endpoint = Some((host, port)),
+                Event::Uploads(manager) => self.uploads = Some(manager),
                 Event::UpdateAvailable(reason) => self.update_reason = Some(reason),
                 Event::Notice(message) => {
                     // 登录状态与手机连接相互独立。链接尚未生成时仅暂存提示；
@@ -202,7 +220,12 @@ impl Controller {
                 }
             }
         }
-        self.update.take().unwrap_or_else(|| json!({}))
+        // 附件统计可独立返回，不重建二维码，也不覆盖尚未交给 AppKit 的连接通知。
+        let mut update = self.update.take().unwrap_or_else(|| json!({}));
+        if let Some(status) = self.uploads.as_mut().and_then(UploadManager::changed) {
+            update["uploads"] = json!(status);
+        }
+        update
     }
 
     fn show_links(&mut self) {
@@ -237,6 +260,14 @@ impl Controller {
         let preview_only = matches!(&action, Action::Validate(_));
         match action {
             Action::Poll => return Ok(self.poll()),
+            Action::Uploads { command } => {
+                let status = self
+                    .uploads
+                    .as_mut()
+                    .map(|manager| manager.request(command))
+                    .unwrap_or_default();
+                return Ok(json!(status));
+            }
             Action::Start => self.start(false),
             Action::Stop => self.stop(AfterStop::Idle),
             Action::Quit => self.stop(AfterStop::Quit),
@@ -422,6 +453,29 @@ unsafe extern "C" fn cr_free(response: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appkit_upload_commands_are_local_and_disabled_until_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Controller::new(root.path().into());
+        for command in [
+            json!({"action":"uploads", "command":"refresh"}),
+            json!({"action":"uploads", "command":"retain", "days":30}),
+            json!({"action":"uploads", "command":"clear", "revision":1}),
+        ] {
+            let view = host
+                .handle(serde_json::from_value(command).unwrap())
+                .unwrap();
+            assert_eq!(view["canClear"], false);
+            assert_eq!(view["directory"], "");
+            assert_eq!(view["days"], 0);
+        }
+        assert!(
+            serde_json::from_value::<Action>(json!({"action":"uploads", "command":"clear"}))
+                .is_err()
+        );
+        assert!(!root.path().join(".runtime").exists());
+    }
 
     #[test]
     fn appkit_qr_visibility_and_settings_layout() {

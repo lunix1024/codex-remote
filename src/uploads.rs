@@ -13,6 +13,9 @@ use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
 };
 
+mod management;
+pub use management::{UploadCommand, UploadManager, UploadStatus};
+
 pub const MAX_ATTACHMENTS: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,6 +37,7 @@ struct StoredUpload {
 
 pub struct UploadStore {
     directory: PathBuf,
+    resolved_directory: PathBuf,
     writing: Mutex<()>,
     inflight: Arc<Semaphore>,
 }
@@ -42,8 +46,12 @@ impl UploadStore {
     pub async fn open(runtime: PathBuf) -> Result<Arc<Self>> {
         let directory = runtime.join("uploads");
         fs::create_dir_all(&directory).await?;
+        // 保留 uploads 这一层的目录名，清理时才能识别它是否被替换为链接或联接点。
+        let directory = fs::canonicalize(runtime).await?.join("uploads");
         Ok(Arc::new(Self {
-            directory: fs::canonicalize(directory).await?,
+            // 原有的发送权限仍以解析后的仓库根目录为准，已有的外置仓库可继续读取。
+            resolved_directory: fs::canonicalize(&directory).await?,
+            directory,
             writing: Mutex::new(()),
             inflight: Arc::new(Semaphore::new(2)),
         }))
@@ -89,16 +97,7 @@ impl UploadStore {
     ) -> Result<UploadedAttachment> {
         use futures_util::StreamExt;
         validate_id(id)?;
-        if name.is_empty()
-            || name.len() > 200
-            || name == "."
-            || name == ".."
-            || name
-                .chars()
-                .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
-        {
-            return Err(AppError::new(400, "附件文件名无效"));
-        }
+        validate_name(name)?;
         let temporary = TemporaryUpload(
             self.directory
                 .join(format!(".upload-{}.part", uuid::Uuid::new_v4())),
@@ -156,7 +155,7 @@ impl UploadStore {
             }
             return Err(AppError::new(409, "上传编号已用于其他附件，请重新选择文件"));
         }
-        // 限制条目数量，不再以缓存总字节数间接限制单文件；历史附件不会自动删除。
+        // 写入路径只限制条目数量。达到上限也不擅自淘汰历史附件，清理由主机设置控制。
         let mut entries = fs::read_dir(&self.directory).await?;
         let mut count = 0usize;
         while let Some(entry) = entries.next_entry().await? {
@@ -165,7 +164,10 @@ impl UploadStore {
             }
         }
         if count >= 4096 {
-            return Err(AppError::new(413, "主机上传条目已满，请清理上传目录后重试"));
+            return Err(AppError::new(
+                413,
+                "主机上传条目已满，请在主机设置的附件管理中清理后重试",
+            ));
         }
         fs::create_dir_all(&folder).await?;
         let public_path = attachments::canonical_local(folder.clone())?;
@@ -230,7 +232,7 @@ impl UploadStore {
             let actual = fs::canonicalize(&saved.attachment.path)
                 .await
                 .map_err(|_| AppError::new(404, "上传附件不存在，请重新选择文件"))?;
-            if !actual.starts_with(&self.directory)
+            if !actual.starts_with(&self.resolved_directory)
                 || fs::metadata(&actual).await?.len() != saved.attachment.size
             {
                 return Err(AppError::new(409, "上传附件已变化，请重新选择文件"));
@@ -247,6 +249,21 @@ impl Drop for TemporaryUpload {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// 发布和清理共用文件名约束，避免旧记录或被改写的元数据绕过上传时的路径检查。
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 200
+        || name == "."
+        || name == ".."
+        || name
+            .chars()
+            .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+    {
+        return Err(AppError::new(400, "附件文件名无效"));
+    }
+    Ok(())
 }
 
 fn validate_id(id: &str) -> Result<()> {

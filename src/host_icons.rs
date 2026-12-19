@@ -36,6 +36,9 @@ pub(super) enum Icon {
     Alert,
     Radio,
     Unplug,
+    Attachment,
+    Folder,
+    Trash,
 }
 
 /// 数据已在导出时展开圆弧；绘制不解析 SVG，也不加载字体或访问磁盘。

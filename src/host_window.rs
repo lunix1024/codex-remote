@@ -3,6 +3,8 @@
 
 #[path = "host_address.rs"]
 mod address;
+#[path = "host_attachments.rs"]
+mod attachments;
 #[path = "host_connection.rs"]
 mod connection;
 #[path = "host_form.rs"]
@@ -19,6 +21,7 @@ use codex_remote::{
     desktop::RestartPrompt,
     error::{AppError, Result},
     platform::wide,
+    uploads::{UploadManager, UploadStatus},
 };
 use std::{
     cell::Cell,
@@ -94,6 +97,7 @@ impl Drop for CallbackGuard {
 /// 消息不携带窗口指针。所有 UI 状态都由消息循环线程持有，后台仅发送业务数据。
 enum Event {
     Endpoint(String, u16),
+    Uploads(UploadManager),
     SettingsSaved(
         std::result::Result<super::host_settings::Document, super::host_settings::Failure>,
     ),
@@ -140,6 +144,8 @@ struct Window {
     notice: HWND,
     visual: visual::VisualState,
     form: form::Editor,
+    uploads: Option<UploadManager>,
+    upload_status: UploadStatus,
 }
 
 /// 主入口已确定设置目录和首次启动状态。创建窗口时必须使用同一目录，
@@ -259,6 +265,8 @@ fn run_initialized(
             notice: null_mut(),
             visual: visual::VisualState::default(),
             form: form::Editor::new(directory),
+            uploads: None,
+            upload_status: UploadStatus::default(),
         });
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -447,7 +455,8 @@ impl Window {
                 &directory,
                 HostUi {
                     shutdown,
-                    ready: Box::new(move |links| {
+                    ready: Box::new(move |links, manager| {
+                        let _ = ready_sender.send(Event::Uploads(manager));
                         let _ = ready_sender.send(Event::Ready(links));
                     }),
                     notice: Box::new(move |message| {
@@ -506,6 +515,14 @@ impl Window {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Endpoint(host, port) => self.form.current_endpoint = Some((host, port)),
+                Event::Uploads(manager) => {
+                    if !self.stopping && !self.closing {
+                        self.uploads = Some(manager);
+                        if self.visual.page == visual::Page::Attachments {
+                            attachments::refresh(self);
+                        }
+                    }
+                }
                 Event::SettingsSaved(result) => form::saved(self, result),
                 Event::UpdateAvailable => connection::offer_update(self),
                 Event::Ready(addresses) if !self.stopping && !self.closing => {
@@ -543,6 +560,11 @@ impl Window {
                     }
                 }
                 Event::Finished(result) => {
+                    self.uploads = None;
+                    self.upload_status = UploadStatus::default();
+                    if self.visual.page == visual::Page::Attachments {
+                        self.layout();
+                    }
                     let deliberately_stopped = self.stopping;
                     self.stop = None;
                     self.form.current_endpoint = None;
@@ -597,6 +619,15 @@ impl Window {
                         continue;
                     }
                     connection::require_restart(self, reason, reply);
+                }
+            }
+        }
+        // 确认期间保留弹窗所依据的版本号，定时清理完成后旧确认应由仓库拒绝。
+        if self.visual.page != visual::Page::Confirm(attachments::CLEAR) {
+            if let Some(update) = self.uploads.as_mut().and_then(UploadManager::changed) {
+                self.upload_status = update;
+                if self.visual.page == visual::Page::Attachments {
+                    self.layout();
                 }
             }
         }
@@ -787,6 +818,9 @@ impl Window {
                 if command == ACCEPT {
                     match action {
                         form::SAVE => form::save(self, true),
+                        attachments::CLEAR | attachments::WEEK..=attachments::QUARTER => {
+                            attachments::apply(self, action)
+                        }
                         STOP | QUIT => self.execute(action),
                         _ => {
                             // 只在用户明确放弃后重读磁盘，防止在配置冲突时覆盖外部新值。
@@ -819,7 +853,7 @@ impl Window {
                     "停止服务",
                 )
             }
-            BACK | HOME | SETTINGS | form::RELOAD
+            BACK | HOME | SETTINGS | attachments::NAV | form::RELOAD
                 if self.visual.page == Page::Configuration
                     && form::changed(self)
                     && !self.form.busy() =>
@@ -845,6 +879,16 @@ impl Window {
                 form::load(self, false)
             }
             FOLLOW | LIGHT | DARK => theme::select(self, command),
+            attachments::NAV if !self.form.busy() && !self.connection.busy() => {
+                form::conceal(self);
+                self.visual.navigate(visual::Page::Attachments);
+                attachments::refresh(self);
+            }
+            attachments::REFRESH..=attachments::QUARTER
+                if self.visual.page == visual::Page::Attachments =>
+            {
+                attachments::command(self, command)
+            }
             DETAILS if self.connection.fault() => {
                 self.visual.navigate(visual::Page::Details);
                 self.layout();
@@ -933,6 +977,12 @@ impl Window {
                     self.visual.navigate(visual::Page::Connection);
                     self.layout();
                     SetFocus(GetDlgItem(self.hwnd, QR as i32));
+                    return;
+                }
+                if self.visual.page == visual::Page::Attachments {
+                    self.visual.navigate(visual::Page::Preferences);
+                    self.layout();
+                    SetFocus(GetDlgItem(self.hwnd, attachments::NAV as i32));
                     return;
                 }
                 if self.visual.page != visual::Page::Configuration {
@@ -2201,6 +2251,58 @@ mod tests {
             0,
             "退出必须销毁窗口"
         );
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；使用模拟附件统计，不访问真实上传目录"]
+    fn attachments_require_confirmation_and_preserve_configuration_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        seed_settings(root.path(), "127.0.0.1");
+        run_initialized(root.path().to_owned(), false, |window| unsafe {
+            window.command(SETTINGS);
+            window.command(attachments::NAV);
+            assert!(window.visual.page == visual::Page::Attachments);
+            let clear = GetDlgItem(window.hwnd, attachments::CLEAR as i32);
+            assert_ne!(IsWindowVisible(clear), 0);
+            assert_eq!(IsWindowEnabled(clear), 0);
+            // 注入展示用快照，取消按钮和返回键都不能发起清理或改变选中的保留期。
+            window.upload_status = UploadStatus {
+                directory: root.path().to_string_lossy().into_owned(),
+                summary: "2 个附件 · 4.50 MiB".into(),
+                can_clear: true,
+                ..UploadStatus::default()
+            };
+            window.layout();
+            assert_ne!(IsWindowEnabled(clear), 0);
+            for id in [
+                attachments::CLEAR,
+                attachments::WEEK,
+                attachments::MONTH,
+                attachments::QUARTER,
+            ] {
+                window.command(id);
+                assert!(window.visual.page == visual::Page::Confirm(id));
+                window.command(DISMISS);
+                assert!(window.visual.page == visual::Page::Attachments);
+                assert_eq!(window.upload_status.days, 0);
+                assert!(window.upload_status.can_clear);
+            }
+            window.command(BACK);
+            assert!(window.visual.page == visual::Page::Preferences);
+            window.command(CONFIG);
+            let port = GetDlgItem(window.hwnd, form::PORT as i32);
+            SetWindowTextW(port, wide("4321").as_ptr());
+            window.command(attachments::NAV);
+            assert!(window.visual.page == visual::Page::Confirm(attachments::NAV));
+            window.command(DISMISS);
+            assert_eq!(text(port), "4321");
+            window.command(attachments::NAV);
+            window.command(ACCEPT);
+            assert!(window.visual.page == visual::Page::Attachments);
+            window.command(QUIT);
+            window.command(ACCEPT);
+        })
+        .unwrap();
     }
 
     #[test]

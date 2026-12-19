@@ -10,6 +10,8 @@ char *cr_request(const char *json) {
     }
     if (strstr(json, "\"validate\""))
         return strdup("{\"error\":\"端口无效\",\"field\":\"port\"}");
+    if (strstr(json, "\"uploads\""))
+        return strdup("{\"summary\":\"4 个附件 · 450.00 KiB\",\"days\":30,\"canClear\":true,\"directory\":\"/tmp/fixture\"}");
     return strdup("{\"host\":\"0.0.0.0\",\"port\":\"3210\",\"password\":\"example-only\"}");
 }
 void cr_free(char *response) { free(response); }
@@ -40,6 +42,22 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
             [_window setContentSize:size.sizeValue];
             [self showPage:CRPreferences];
             [self checkPaper:_prefs];
+            [_attachmentsNav performClick:nil];
+            [self checkPaper:_attachments];
+            NSAssert(_attachmentsNav.isAccessibilitySelected && !_preferencesNav.isAccessibilitySelected &&
+                     _retention.selectedSegment == 2 && _openUploads.enabled && _clearUploads.enabled &&
+                     [_uploadSummary.stringValue containsString:@"450.00 KiB"], @"附件页未显示仓库统计和保留期");
+            // 模拟异步清理，只更新附件区。扫码、连接导航和主窗口使用的连接状态应保持原样。
+            NSDictionary *previous = _state;
+            pollReply = @{@"uploads":@{@"days":@7, @"directory":@"/tmp/fixture", @"busy":@YES}};
+            [self poll:nil];
+            NSAssert(!_clearUploads.enabled && !_retention.enabled && !_refreshUploads.enabled &&
+                     _state == previous && _page == CRAttachments, @"处理期间应禁用重复清理，保持原页面");
+            pollReply = @{@"uploads":@{@"days":@0, @"summary":@"0 个附件 · 0 B", @"directory":@"/tmp/fixture"}};
+            [self poll:nil];
+            NSAssert(!_clearUploads.enabled && _retention.enabled && _retention.selectedSegment == 0 &&
+                     _refreshUploads.enabled && _openUploads.enabled, @"空仓库仍应允许设置保留期和刷新");
+            pollReply = nil;
             [_configNav performClick:nil];
             // 重复点击当前页不应改变高亮或丢失当前草稿。
             [_configNav performClick:nil];
@@ -138,7 +156,8 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
 - (void)checkPaper:(NSView *)page {
     NSView *root = _window.contentView;
     [root layoutSubtreeIfNeeded];
-    NSAssert(!page.hidden && !_sidebar.hidden && _form.hidden != _prefs.hidden, @"没有显示目标页面");
+    NSAssert(!page.hidden && !_sidebar.hidden && (_form.hidden + _prefs.hidden + _attachments.hidden) == 2,
+             @"设置页应只显示当前页面");
     NSAssert(NSContainsRect(root.bounds, page.frame) && !NSIntersectsRect(_sidebar.frame, page.frame),
              @"设置页越界 %@", NSStringFromRect(page.frame));
     // 从整个窗口取样才看得见侧栏绘制溢出。最右侧留白应始终与顶部同色。

@@ -29,6 +29,7 @@ ICONS = {
     "Loading": "loader-circle", "Monitor": "monitor", "Sun": "sun", "Moon": "moon",
     "Wifi": "wifi", "Lock": "lock-keyhole", "Info": "info", "Expand": "maximize-2",
     "Alert": "circle-exclamation-point", "Radio": "radio", "Unplug": "unplug",
+    "Attachment": "paperclip", "Folder": "folder-open", "Trash": "trash",
 }
 
 
