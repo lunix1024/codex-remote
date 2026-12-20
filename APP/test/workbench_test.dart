@@ -564,6 +564,178 @@ void main() {
     );
   });
 
+  const asyncItem = {
+    'id': 'async-q',
+    'type': 'agentMessage',
+    'delivery': 'async',
+    'phase': 'final_answer',
+    'text': '请补充示例',
+    'questions': [
+      {'title': '输入了什么？', 'options': null},
+    ],
+  };
+
+  test('异步提问和同轮回复实时更新未打开的会话，不在列表保存题干', () async {
+    Future<void> complete(Json item, {String turn = 'turn'}) => event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {'threadId': 'thread-a', 'turnId': turn, 'item': item},
+    });
+    await event({
+      'kind': 'protocol',
+      'method': 'turn/started',
+      'params': {
+        'threadId': 'thread-a',
+        'turn': {'id': 'turn', 'status': 'inProgress'},
+      },
+    });
+    ThreadPhase phase() => w.indicatorFor(w.threads.single).phase;
+    await waitFor(() => phase() == ThreadPhase.running);
+    await complete(asyncItem);
+    await waitFor(() => phase() == ThreadPhase.input);
+    expect(w.threads.toString(), isNot(contains('输入了什么')));
+    expect(w.requests, isEmpty);
+    const answer = {'id': 'a', 'type': 'userMessage'};
+    await complete(answer, turn: 'old');
+    await complete({
+      'type': 'agentMessage',
+      'id': 'progress',
+      'phase': 'commentary',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(phase(), ThreadPhase.input);
+    await complete(answer);
+    await waitFor(() => phase() == ThreadPhase.running);
+  });
+
+  test('打开会话期间收到异步题目，仍用详情确认的执行轮次回复', () async {
+    planTurns = [
+      {'id': 'turn', 'status': 'inProgress', 'items': <Json>[]},
+    ];
+    detailDelay = true;
+    final opening = w.select('thread-a');
+    await event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {'threadId': 'thread-a', 'turnId': 'turn', 'item': asyncItem},
+    });
+    await waitFor(() => w.asyncQuestion != null);
+    await opening;
+    await w.send(message: '示例');
+    expect(writes.single['expectedTurnId'], 'turn');
+  });
+
+  test('恢复连接后先校准待回复问题，避免再次提交断线时桌面已答的题目', () async {
+    planTurns = [
+      {
+        'id': 'turn',
+        'status': 'inProgress',
+        'items': [asyncItem],
+      },
+    ];
+    await w.select('thread-a');
+    Future<void> connection(bool connected) => event({
+      'kind': 'status',
+      'data': {'connected': connected},
+    });
+    await connection(false);
+    await waitFor(() => !w.connected);
+    detailDelay = true;
+    planTurns!.single['items'] = [
+      asyncItem,
+      {'type': 'userMessage', 'id': 'desktop-answer'},
+    ];
+    await connection(true);
+    await waitFor(() => w.connected);
+    expect(w.canCompose, isFalse);
+    await waitFor(() => !w.loadingDetail);
+    expect(w.asyncQuestion, isNull);
+    expect(writes, isEmpty);
+  });
+
+  test('详情恢复异步问题，快捷回复沿用同轮发送且保留同文草稿', () async {
+    planTurns = [
+      {
+        'id': 'turn',
+        'status': 'inProgress',
+        'items': [asyncItem],
+      },
+    ];
+    await w.select('thread-a');
+    expect(w.asyncQuestion?['id'], 'async-q');
+    expect(w.indicatorFor(w.selected!).phase, ThreadPhase.input);
+    w.setDraft('123');
+    await w.send(message: '123');
+    expect(writes.single['expectedTurnId'], 'turn');
+    expect(writes.single['text'], '123');
+    expect(w.draft, '123');
+    expect(w.asyncQuestion, isNull);
+    await w.refreshDetail();
+    expect(w.indicatorFor(w.selected!).phase, ThreadPhase.running);
+    expect(w.asyncQuestion, isNull);
+  });
+
+  test('只写草稿保留待回复，同一会话直接发送普通消息会结束整组待回复', () async {
+    planTurns = [
+      {
+        'id': 'turn',
+        'status': 'inProgress',
+        'items': [
+          {
+            ...asyncItem,
+            'questions': [
+              {'title': '输入了什么？'},
+              {'title': '用的什么设备？'},
+            ],
+          },
+        ],
+      },
+    ];
+    await w.select('thread-a');
+    w.setDraft('先看看其他页面');
+    expect(w.indicatorFor(w.selected!).label, '待回复');
+    // 和表单快捷回复不同，这里使用底部输入框，消息内容也没有回答任何一道题。
+    await w.send();
+    expect(writes.single['text'], '先看看其他页面');
+    expect(w.asyncQuestion, isNull);
+    await w.refreshDetail();
+    expect(w.indicatorFor(w.selected!).phase, ThreadPhase.running);
+  });
+
+  test('普通异步通知不产生待办，原生审批优先，新一轮和最终答复不沿用旧题', () async {
+    await w.select('thread-a');
+    const notification = {
+      'type': 'agentMessage',
+      'id': 'notice',
+      'delivery': 'async',
+      'phase': 'final_answer',
+      'text': '需要说明的情况',
+    };
+    final turn = w.turns.single;
+    turn['status'] = 'inProgress';
+    turn['items'] = [notification];
+    expect(w.asyncQuestion, isNull);
+    turn['items'] = [asyncItem, notification];
+    expect(w.asyncQuestion?['id'], 'async-q');
+    w.requests = [
+      {
+        'threadId': 'thread-a',
+        'method': 'item/commandExecution/requestApproval',
+      },
+    ];
+    expect(w.asyncQuestion, isNull);
+    expect(w.indicatorFor(w.selected!).phase, ThreadPhase.approval);
+    w.requests.clear();
+    turn['items'] = [
+      asyncItem,
+      {'type': 'agentMessage', 'id': 'done', 'phase': 'final_answer'},
+    ];
+    expect(w.asyncQuestion, isNull);
+    turn['items'] = [asyncItem];
+    w.selected = {...w.selected!, 'activeTurnId': 'new'};
+    expect(w.asyncQuestion, isNull);
+  });
+
   test('未打开会话的完成事件更新侧栏和未读，重新打开不自动清除', () async {
     final record = ThreadReadStore(prefs);
     record.observe(w.address, 'thread-a', 'old-completion');

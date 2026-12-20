@@ -119,6 +119,108 @@ async fn timeline_keeps_public_progress_and_loads_only_the_clicked_item() {
     app.shutdown().await;
 }
 
+/// 桌面异步提问属于助手消息。手机在线时从 SSE 收到表单，错过事件也能从最新轮次找回；
+/// 会话列表只暴露待答消息的编号，不能把题干、选项或回答放进列表，也不能伪造审批。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_questions_survive_timeline_refresh_and_clear_after_steer() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let question = json!({
+        "type":"agentMessage","id":"question-1","phase":"final_answer","delivery":"async",
+        "text":"请补充测试信息",
+        "questions":[{"title":"当时输入了什么？","options":null},{"title":"选择环境","options":["甲","乙"]}]
+    });
+    {
+        // 第二个会话只提供已完成轮次的快照，不广播事件，验证手机离线时收到的提问。
+        let mut state = app.backend.state.lock().unwrap();
+        for (id, status) in [("history-00", "inProgress"), ("history-01", "completed")] {
+            state.loaded.insert(id.into());
+            state.turns.insert(
+                id.into(),
+                vec![json!({"id":"turn","status":status,"items":[question]})],
+            );
+        }
+    }
+    let mut stream = app.sse_at(&cookie, "/api/events?view=timeline").await;
+    stream.matching(|event| event["kind"] == "resync").await;
+    app.backend
+        .events
+        .send(json!({"method":"item/completed","params":{
+            "threadId":"history-00","turnId":"turn","item":question
+        }}))
+        .unwrap();
+    let event = stream
+        .matching(|event| event["method"] == "item/completed")
+        .await;
+    assert_eq!(event["params"]["item"], question);
+
+    let list = ok_json(app.get("/api/threads?activity=1", &cookie).await).await;
+    for row in &list["data"].as_array().unwrap()[..2] {
+        assert_eq!(row["managed"], true);
+        assert_eq!(row["activity"]["lastTurn"]["asyncQuestionId"], "question-1");
+        assert_eq!(row["activity"]["pendingRequests"], json!([]));
+    }
+    let summary = list.to_string();
+    for private in ["请补充测试信息", "当时输入了什么？", "选择环境", "甲", "乙"]
+    {
+        assert!(!summary.contains(private));
+    }
+    let path = "/api/threads/history-00?view=timeline";
+    let detail = ok_json(app.get(path, &cookie).await).await;
+    assert_eq!(detail["turns"][0]["items"][0], question);
+    assert_eq!(detail["requests"], json!([]));
+
+    // 仍在执行时回复必须追加到原轮次。模拟桌面随后发来用户消息，不能仅凭 HTTP
+    // 已返回就假设问题已答，也不能在刷新时把历史中的问题重新挂回待处理列表。
+    let sent = ok_json(app.post("/api/threads/history-00/send", &cookie, json!({
+        "operationId":"answer-async-question","text":"123\n乙","expectedControlTarget":"shared",
+        "expectedTurnId":detail["thread"]["activeTurnId"]
+    })).await).await;
+    assert_eq!(sent["turnId"], "turn");
+    assert_eq!(app.backend.count("turn/steer"), 1);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    let reply = {
+        let mut state = app.backend.state.lock().unwrap();
+        let steer = state
+            .calls
+            .iter()
+            .find(|call| call["method"] == "turn/steer")
+            .unwrap();
+        assert_eq!(steer["params"]["expectedTurnId"], "turn");
+        assert_eq!(steer["params"]["input"][0]["text"], "123\n乙");
+        let reply = json!({"id":sent["userMessageId"],"type":"userMessage","content":steer["params"]["input"]});
+        state.turns.get_mut("history-00").unwrap()[0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(reply.clone());
+        reply
+    };
+    app.backend
+        .events
+        .send(json!({"method":"item/completed","params":{
+            "threadId":"history-00","turnId":"turn","item":reply
+        }}))
+        .unwrap();
+    stream
+        .matching(|event| event["params"]["item"]["id"] == sent["userMessageId"])
+        .await;
+    let updated = ok_json(app.get("/api/threads?activity=1", &cookie).await).await;
+    let last = &updated["data"][0]["activity"]["lastTurn"];
+    assert_eq!(last["id"], "turn");
+    assert!(last.get("asyncQuestionId").is_none());
+    assert_eq!(
+        updated["data"][1]["activity"]["lastTurn"]["asyncQuestionId"],
+        "question-1"
+    );
+    let restored = ok_json(app.get(path, &cookie).await).await;
+    assert_eq!(restored["turns"][0]["items"], json!([question, reply]));
+    assert!(restored["thread"]["activity"]["lastTurn"]
+        .get("asyncQuestionId")
+        .is_none());
+    drop(stream);
+    app.shutdown().await;
+}
+
 /// 重放长会话的数据形状：首屏只读五轮摘要，完整工具历史必须通过显式展开分页获取。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_history_summary_is_small_and_items_are_loaded_on_demand() {
@@ -1441,23 +1543,20 @@ fn handle_rpc(
                 .turns
                 .get(params["threadId"].as_str().unwrap())
                 .and_then(|rows| rows.iter().find(|row| row["id"] == params["turnId"]));
-            let items = turn
+            let mut items = turn
                 .and_then(|t| t["items"].as_array())
                 .cloned()
                 .unwrap_or_default();
+            // 降序读取既用于查某条消息的前驱，也用于从末尾找最新提问或回复。
+            // 先按请求方向排好，再计算排他锚点和分页位置，首屏没有锚点时也能返回记录。
+            if params["sortDirection"] == "desc" {
+                items.reverse();
+            }
             let anchor = params["cursor"]["itemId"]
                 .as_str()
                 .and_then(|id| items.iter().position(|item| item["id"] == id));
             if params["cursor"].is_object() && anchor.is_none() {
                 return Some(json!({"id":id,"error":{"code":-32600,"message":"item not found"}}));
-            }
-            if params["sortDirection"] == "desc" {
-                let previous = anchor
-                    .and_then(|position| position.checked_sub(1))
-                    .map(|position| json!({"turnId":params["turnId"],"item":items[position]}));
-                return Some(
-                    json!({"id":id,"result":{"data":previous.into_iter().collect::<Vec<_>>(),"nextCursor":null}}),
-                );
             }
             let offset = anchor
                 .map(|position| position + 1)

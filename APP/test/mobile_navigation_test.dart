@@ -67,12 +67,25 @@ class _MobileWorkbench extends Workbench {
   @override
   Future<void> refreshDetail() async {
     requests = objects(object(selected?['activity'])['pendingRequests']);
+    final questionId = object(
+      object(selected?['activity'])['lastTurn'],
+    )['asyncQuestionId'];
     turns = [
       {
         'id': 't',
         'status': 'completed',
         'items': [
           {'id': 'msg', 'type': 'agentMessage', 'text': '已读取会话内容。'},
+          if (questionId != null)
+            {
+              'id': questionId,
+              'type': 'agentMessage',
+              'delivery': 'async',
+              'text': '请补充信息',
+              'questions': [
+                {'title': '输入了什么？', 'options': null},
+              ],
+            },
         ],
       },
     ];
@@ -144,6 +157,47 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('升级项目依赖'), findsNothing);
     expect(find.textContaining('实时连接断开'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('待处理包含未打开会话的异步问题，打开可填写，桌面回答后返回自动移除', (tester) async {
+    final w = await mount(tester);
+    w.threads.last.addAll({
+      'managed': true,
+      'controlTarget': 'shared',
+      'capabilities': {'send': true},
+      'activity': {
+        'lastTurn': {'id': 't', 'status': 'completed', 'asyncQuestionId': 'q'},
+      },
+    });
+    w.emit();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('待处理'));
+    await tester.pumpAndSettle();
+    expect(find.text('2+'), findsOneWidget);
+    expect(find.text('整理接口文档'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('thread:c')));
+    await tester.pumpAndSettle();
+    expect(w.requests, isEmpty);
+    await tester.tap(find.text('回答问题'));
+    await tester.pumpAndSettle();
+    expect(find.text('输入了什么？'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(w.asyncQuestion?['id'], 'q');
+    // 模拟另一端已回。列表上仍是打开前的快照，应该优先使用当前详情。
+    w.turns.single['items'] = [
+      ...objects(w.turns.single['items']),
+      {'id': 'answer', 'type': 'userMessage', 'content': []},
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    expect(find.text('回答问题'), findsNothing);
+    await tester.tap(find.byTooltip('返回会话列表'));
+    await tester.pumpAndSettle();
+    expect(find.text('1+'), findsOneWidget);
+    expect(find.text('整理接口文档'), findsNothing);
+    expect(find.text('升级项目依赖'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

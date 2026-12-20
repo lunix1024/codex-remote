@@ -46,17 +46,17 @@ class Workbench extends ChangeNotifier {
     final effective = selected?['id'] == thread['id']
         ? {...thread, ...selected!}
         : thread;
+    final useDetail =
+        selected?['id'] == thread['id'] &&
+        !loadingDetail &&
+        detailError.isEmpty;
     return describeThread(
       effective,
       live:
           ready && foreground && streamConnected && status['connected'] == true,
       uncertain: op != null && !isWriting(op),
-      requests:
-          selected?['id'] == thread['id'] &&
-              !loadingDetail &&
-              detailError.isEmpty
-          ? requests
-          : null,
+      requests: useDetail ? requests : null,
+      hasAsyncQuestion: useDetail ? asyncQuestion != null : null,
     );
   }
 
@@ -188,6 +188,7 @@ class Workbench extends ChangeNotifier {
   int _session = 0, _list = 0, _detail = 0, _stream = 0;
   int _projectRevision = 0;
   int _liveRevision = 0;
+  int _turnRevision = 0;
   int _settingsRevision = 0;
   int _sidebarRevision = 0;
   int _olderRequest = 0;
@@ -202,6 +203,22 @@ class Workbench extends ChangeNotifier {
       ready && foreground && streamConnected && status['connected'] == true;
   bool get active => selected?['activeTurnId'] != null;
   bool get planning => object(selected?['settings'])['mode'] == 'plan';
+
+  /// 异步题目按聊天回复发送，不能放进 requests 走审批接口。真实请求优先显示。
+  /// POST 回执可能早于新轮次正文，不能将旧问题的答案追加到另一轮。
+  Json? get asyncQuestion {
+    if (!capable('send') ||
+        requests.any(
+          (r) => r['threadId'] == selected?['id'] && r['status'] != 'resolved',
+        )) {
+      return null;
+    }
+    final latest = turns.lastOrNull;
+    if (latest == null || active && latest['id'] != selected?['activeTurnId']) {
+      return null;
+    }
+    return pendingAsyncQuestion(latest);
+  }
 
   /// 只有最新完成轮次中的最后一个最终计划可以执行，历史计划始终保留阅读能力。
   bool canExecutePlan(Json turn, Json item) =>
@@ -757,6 +774,7 @@ class Workbench extends ChangeNotifier {
     }
     final id = selected!['id'], session = _session, generation = ++_detail;
     final revision = _liveRevision;
+    final turnRevision = _turnRevision;
     final settingsRevision = _settingsRevision;
     loadingDetail = true;
     emit();
@@ -777,8 +795,11 @@ class Workbench extends ChangeNotifier {
         selected = {
           ...selected!,
           ...object(result['thread']),
-          'activeTurnId': selected!['activeTurnId'],
-          'status': selected!['status'],
+          // 提问事件先到时，列表可能还没有执行轮次编号。只有明确的轮次切换
+          // 才能覆盖详情中的编号，否则首次回答会被误送为新任务。
+          if (turnRevision != _turnRevision)
+            'activeTurnId': selected!['activeTurnId'],
+          if (selected!['status'] != null) 'status': selected!['status'],
         };
       }
       requests = objects(result['requests']);
@@ -1237,6 +1258,8 @@ class Workbench extends ChangeNotifier {
   }
 
   void _finishDraft(Json op) {
+    // 独立表单的回答即使和草稿同文也不消耗草稿，查询未知回执时沿用相同规则。
+    if (op['quickReply'] == true) return;
     final key = '${_scope}draft:${op['threadId']}';
     if (prefs.getString(key)?.trim() == op['text']) {
       unawaited(prefs.remove(key));
@@ -1334,6 +1357,7 @@ class Workbench extends ChangeNotifier {
       'threadId': thread['id'],
       'kind': 'send',
       'text': text,
+      if (message != null) 'quickReply': true,
       if (files.isNotEmpty)
         'attachmentIds': files.map((file) => file.id).toList(),
     };
@@ -1656,11 +1680,17 @@ class Workbench extends ChangeNotifier {
       try {
         await for (final event in client.events(timeline: true)) {
           if (generation != _stream || !ready) return;
+          final wasConnected = connected;
           streamConnected = true;
           final kind = event['kind'];
           if (kind == 'status') {
             status = object(event['data']);
             codexInfo.setConnected(status['connected'] == true);
+          }
+          // 断线期间电脑可能已经答题。恢复连接的这一帧即开始读详情，
+          // 让 canCompose 在校准前保持禁用，不给旧面板留下可重复提交的窗口。
+          if (!wasConnected && connected && asyncQuestion != null) {
+            unawaited(refreshDetail());
           }
           if (kind == 'resync') {
             // 这是普通线程的刷新通知，无需重开独立的 Dot 连接。
@@ -1706,11 +1736,47 @@ class Workbench extends ChangeNotifier {
   List<Json> _merge(List<Json> values) =>
       {for (final value in values) value['id']: value}.values.toList();
 
+  /// 同一轮中既可能提问也可能回答，等到轮次结束才刷新会漏掉整段交互。
+  /// 未打开的会话只缓存题目编号；旧轮次迟到的消息不改变当前待办。
+  void _observeQuestion(Object threadId, Json params) {
+    final item = object(params['item']);
+    final asked = isAsyncQuestion(item);
+    if (!asked && !closesAsyncQuestion(item)) return;
+    final index = threads.indexWhere((row) => row['id'] == threadId);
+    if (index < 0) {
+      if (asked) _scheduleList();
+      return;
+    }
+    final row = threads[index];
+    final activity = object(row['activity']);
+    final last = object(activity['lastTurn']);
+    final turnId = params['turnId'] ?? row['activeTurnId'];
+    final current = row['activeTurnId'] ?? last['id'];
+    if (turnId == null || (current != null && current != turnId)) return;
+    if (last['id'] == turnId && last['status'] != 'inProgress') return;
+    if (row['managed'] == false ||
+        (!asked && last['asyncQuestionId'] == null)) {
+      return;
+    }
+    _sidebarRevision++;
+    final stamp = {
+      'id': turnId,
+      'status': 'inProgress',
+      if (asked) 'asyncQuestionId': item['id'],
+    };
+    threads = List.of(threads)
+      ..[index] = {
+        ...row,
+        'activity': {...activity, 'lastTurn': stamp},
+      };
+  }
+
   /// 流式文字直接在本地合并，完整轮次结束再用 HTTP 快照校准，减少主机 RPC 负担。
   void _protocol(String method, Json params) {
     final threadId = params['threadId'] ?? object(params['thread'])['id'];
     // 会话未打开时也更新侧栏和未读；原有正文合并仍仅作用于当前选中会话。
     if (threadId != null) {
+      if (method == 'item/completed') _observeQuestion(threadId, params);
       if (method == 'thread/status/changed' ||
           method == 'turn/started' ||
           method == 'turn/completed') {
@@ -1746,7 +1812,11 @@ class Workbench extends ChangeNotifier {
                 : 'idle',
             'activity': {
               ...object(thread['activity']),
-              'lastTurn': {'id': id, 'status': turn['status'] ?? 'inProgress'},
+              'lastTurn': {
+                'id': id,
+                'status': turn['status'] ?? 'inProgress',
+                'asyncQuestionId': ?pendingAsyncQuestion(turn)?['id'],
+              },
             },
           };
           final summary = update(known ?? {'id': threadId});
@@ -1817,6 +1887,7 @@ class Workbench extends ChangeNotifier {
       ]);
       // 旧轮次的延迟完成事件不能清掉刚开始的新轮次。
       if (method == 'turn/started' || selected!['activeTurnId'] == id) {
+        _turnRevision++;
         selected = {
           ...selected!,
           'activeTurnId': method == 'turn/started' ? id : null,

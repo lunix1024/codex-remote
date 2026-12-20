@@ -508,6 +508,14 @@ class _ConversationState extends State<Conversation> {
                             ),
                           ),
                         ),
+                        // 异步提问后任务仍会继续，提问正文可能已经滚出屏幕或收进执行过程。
+                        // 入口和输入框放在同一操作区，不随消息列表滚走，也不占用审批入口。
+                        if (w.asyncQuestion case final question?)
+                          ChatQuestionReply(
+                            w: w,
+                            item: question,
+                            onSubmitted: _followReply,
+                          ),
                         ExecutionStatusBar(
                           key: ValueKey(('activity', w.address, threadId)),
                           w: w,
@@ -543,6 +551,11 @@ class _ConversationState extends State<Conversation> {
         );
       },
     );
+  }
+
+  void _followReply() {
+    _disclosureAnchor = null;
+    follow = true;
   }
 
   /// 点状态条时才加载具体工具。面板与会话内的记录共享缓存、错误重试与文件预览入口。
@@ -998,10 +1011,7 @@ class _ConversationState extends State<Conversation> {
               key: ValueKey('${threadId}_${item['id']}'),
               item: item,
               w: w,
-              onSendReply: () {
-                _disclosureAnchor = null;
-                follow = true;
-              },
+              onSendReply: _followReply,
             ),
           ),
         );
@@ -1350,7 +1360,9 @@ class Message extends StatelessWidget {
           ),
           const SizedBox(height: 9),
           _markdown(context, text, cwd),
-          ChatQuestionReply(w: w, item: item, onSubmitted: onSendReply),
+          // 异步问题统一从输入区回答，即使正文另含 Markdown 列表，也只提供一个入口。
+          if (item['delivery'] != 'async')
+            ChatQuestionReply(w: w, item: item, onSubmitted: onSendReply),
         ],
       ),
     );

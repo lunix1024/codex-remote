@@ -291,6 +291,22 @@ fn patch_counts(change: &Value) -> Option<(usize, usize)> {
     (added + removed > 0).then_some((added, removed))
 }
 
+/// 同样是异步投递，普通通知没有 questions。题干不完整时保留原消息，
+/// 不把部分题目的回答当成整个表单的回复，也不从文字中的问号推断交互。
+pub(crate) fn async_questions(item: &Value) -> Option<&[Value]> {
+    if item["type"] != "agentMessage" || item["delivery"] != "async" {
+        return None;
+    }
+    let questions = item["questions"].as_array()?;
+    (!questions.is_empty()
+        && questions.iter().all(|q| {
+            q["title"]
+                .as_str()
+                .is_some_and(|title| !title.trim().is_empty())
+        }))
+    .then_some(questions)
+}
+
 /// 文字消息与结构化计划属于用户可见内容；推理和上下文压缩不进入公开过程。
 pub fn item(item: &Value) -> Option<Value> {
     let kind = item["type"].as_str()?;
@@ -302,6 +318,24 @@ pub fn item(item: &Value) -> Option<Value> {
             for key in ["text", "phase", "status", "startedAtMs", "completedAtMs"] {
                 if let Some(value) = item.get(key) {
                     result[key] = value.clone();
+                }
+            }
+            if kind == "agentMessage" && item["delivery"] == "async" {
+                result["delivery"] = json!("async");
+                if let Some(questions) = async_questions(item) {
+                    // 题目只需要标题和字符串选项。无选项为自由输入，不转发上游扩展字段。
+                    result["questions"] = questions
+                        .iter()
+                        .map(|q| {
+                            let options = q["options"].as_array().map(|rows| {
+                                rows.iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .collect::<Vec<_>>()
+                            });
+                            json!({"title":q["title"],"options":options})
+                        })
+                        .collect();
                 }
             }
             Some(result)
@@ -416,6 +450,31 @@ pub fn event(mut event: Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_questions_survive_live_and_history_projection() {
+        // 异步提问与普通助手文字共用 agentMessage。只透传公开题目，不能把原始元数据一并带到手机。
+        let raw = json!({"type":"agentMessage","id":"q","text":"当时输入的是哪段文字？",
+            "phase":"final_answer","delivery":"async","questions":[
+                {"title":"当时输入的是哪段文字？","options":null,"private":"extra"},
+                {"title":"选一个","options":["甲","乙"]}
+            ],"memoryCitation":"extra"});
+        let live =
+            event(json!({"kind":"protocol","method":"item/completed","params":{"item":raw}}))
+                .unwrap();
+        let history = turn(&json!({"id":"t","status":"inProgress","items":[raw]}));
+        let projected = &live["params"]["item"];
+        assert_eq!(projected, &history["items"][0]);
+        assert_eq!(projected["delivery"], "async");
+        assert_eq!(
+            projected["questions"],
+            json!([
+                {"title":"当时输入的是哪段文字？","options":null},
+                {"title":"选一个","options":["甲","乙"]}
+            ])
+        );
+        assert!(!projected.to_string().contains("extra"));
+    }
 
     #[test]
     fn file_summary_counts_lines_without_exposing_patches() {

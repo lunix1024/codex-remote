@@ -91,6 +91,7 @@ Open a conversation on your phone to see what Codex is doing on your computer. Y
 **Inside a conversation**
 
 - **Follow progress.** Expand tool activity and file changes, add instructions while a task runs, or stop it. Completion markers are stored on your phone for each host and conversation.
+- **Answer questions.** In **待处理** (Needs attention), open a conversation marked **待回复** (Awaiting reply). Tap **回答问题** (Answer questions) above the message box to type a reply or choose an option. Update both the host and the mobile app to use this feature.
 - **Review requests.** Check the command, reason, and working directory before deciding. Going back leaves the request pending. The app also handles file and permission approvals and follow-up questions.
 - **Set preferences.** Tap the model summary by the message box to choose a model, reasoning effort, and review permissions. Select Plan to review a proposed plan before starting work in the same conversation.
 - **Send attachments.** Attach up to eight files per message, preview images and text, or download originals. Wide screens show the list and conversation side by side.

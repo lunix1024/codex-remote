@@ -26,6 +26,39 @@ class ThreadIndicator {
   final String label;
 }
 
+/// 异步通知也有 delivery，只有带完整题干的异步消息才需要回复。
+/// 普通问句、工具活动、异步通知及进度说明都不改变待答状态。
+bool isAsyncQuestion(Json item) {
+  if (item['type'] != 'agentMessage' || item['delivery'] != 'async') {
+    return false;
+  }
+  final questions = objects(item['questions']);
+  return item['id'] is String &&
+      (item['id'] as String).isNotEmpty &&
+      questions.isNotEmpty &&
+      questions.every(
+        (q) => q['title'] is String && (q['title'] as String).trim().isNotEmpty,
+      );
+}
+
+bool closesAsyncQuestion(Json item) =>
+    item['type'] == 'userMessage' ||
+    (item['type'] == 'agentMessage' &&
+        item['phase'] == 'final_answer' &&
+        item['delivery'] != 'async');
+
+/// 异步提问不创建原生审批请求。历史回放和实时列表共用相同的失效规则。
+Json? pendingAsyncQuestion(Json turn) {
+  if (!['inProgress', 'completed'].contains(turn['status'])) return null;
+  final items = turn['items'];
+  if (items is! List) return null;
+  for (final item in items.reversed.whereType<Json>()) {
+    if (closesAsyncQuestion(item)) return null;
+    if (isAsyncQuestion(item)) return item;
+  }
+  return null;
+}
+
 /// 所有列表统一使用这一处优先级，避免“等待批准”仍被渲染成持续执行。
 /// 操作结果未知来自本机台账；网络断开时不继续把旧审批或旧执行快照当作实时状态。
 ThreadIndicator describeThread(
@@ -33,6 +66,7 @@ ThreadIndicator describeThread(
   bool live = true,
   bool uncertain = false,
   List<Json>? requests,
+  bool? hasAsyncQuestion,
 }) {
   if (uncertain) return const ThreadIndicator(ThreadPhase.uncertain, '结果待确认');
   if (!live) return const ThreadIndicator(ThreadPhase.unknown, '状态未知');
@@ -61,6 +95,10 @@ ThreadIndicator describeThread(
     return const ThreadIndicator(ThreadPhase.unknown, '状态未知');
   }
   final last = object(object(thread['activity'])['lastTurn']);
+  // 已打开的会话直接看最新正文和本地回显，其他会话只需要主机提供的题目编号。
+  if (hasAsyncQuestion ?? (last['asyncQuestionId'] is String)) {
+    return const ThreadIndicator(ThreadPhase.input, '待回复');
+  }
   if (thread['activeTurnId'] != null ||
       status == 'active' ||
       status == 'inProgress') {
