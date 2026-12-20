@@ -56,7 +56,7 @@ The universal Mac package includes Apple silicon and Intel builds. Testing so fa
 
 1. **Prepare the computer.** Initial sharing may require restarting Codex App. **If Codex is part of ChatGPT on your Mac, confirming a restart closes the entire ChatGPT application.** Finish or stop any running tasks first.
 2. **Start the host.** Double-click `codex-remote.exe` or `Codex Remote.app` and wait for **服务已就绪** (Service ready). The host asks for confirmation before restarting the desktop app. See [Connection states](#connection-states).
-3. **Choose an address.** Select a LAN or VPN address the phone can reach. For tunnels or port forwarding, use **自定义地址** (Custom address) to enter the external URL. The QR code updates with the address. Click it to enlarge.
+3. **Choose an address.** On the same LAN, select the host's LAN address. For access from other networks, [we recommend Tailscale or EasyTier](#phone-and-remote-access). Select the host's virtual IPv4 address once both devices are connected. The QR code updates with the address. Click it to enlarge.
 4. **Connect the client.** On Android, tap **扫码连接** (Scan to connect) and scan the QR code in the host window. On Windows, paste the host link into **主机地址** (Host address) and click **连接主机** (Connect). The client remembers the computer and tries to reconnect on the next launch.
 
 To add another computer, go to **主机 → 扫码添加** (Hosts → Scan to add). If already connected, verify the target and tap **连接并切换** (Connect and switch). To refresh a saved connection, select the host and tap **重新扫码** (Rescan).
@@ -259,19 +259,27 @@ Codex Remote prepares the shared connection. Start or repair it through this pro
 
 ## Phone and remote access
 
-For tunnels, port forwarding, or an HTTPS reverse proxy, select **自定义地址 (Custom address)** from the address dropdown. Enter the complete external address, such as `http://203.0.113.8:18080` or `https://remote.example.com:8443`, then click **保存并使用 (Save and use)** on Windows or **保存 (Save)** on macOS. The QR code and copied link update immediately with the current access token; no service restart is needed. Local addresses remain available in the dropdown.
+**We recommend Tailscale or EasyTier for remote access.** You can connect to the host's virtual IP over mobile data or another Wi-Fi network without exposing the Codex Remote port to the public internet. Consider Nginx + FRP if the client cannot join the virtual network or you need a public domain.
+
+Codex Remote does not configure virtual networks, firewalls, or port forwarding for you. The access password authenticates requests. HTTP itself is unencrypted. Use an encrypted virtual network or HTTPS across public networks. TCP forwarding alone does not enable HTTPS. See [Advanced deployment](#advanced-deployment) for certificates. Do not share QR codes or links containing access passwords.
+
+### Recommended option — Tailscale or EasyTier
+
+1. **Join the same virtual network.** Install the same networking app on the host and on your Android phone or Windows client. With [Tailscale](https://tailscale.com/docs/how-to/connect-to-devices), join both devices to the same tailnet. With [EasyTier](https://easytier.cn/en/guide/network/quick-networking.html), use the same network name and network secret on both devices and keep encryption enabled.
+2. **Select the host's virtual IPv4 address.** Find the virtual IP of the computer running Codex in the networking app, then select it from the address dropdown in Codex Remote. If it is missing, choose **自定义地址** (Custom address) and enter the full URL, such as `http://100.101.102.103:3210`. Use the actual IP, port, and protocol.
+3. **Connect and verify.** Keep both devices connected to the virtual network. Scan the QR code on Android or paste the connection link on Windows. To test remote access on a phone, turn off Wi-Fi and open a conversation over mobile data.
+
+By default, the host listens on `0.0.0.0:3210` across all IPv4 interfaces. If you previously bound the service to `127.0.0.1` for FRP, switch to the host's virtual IPv4 address or restore the default in [Connection settings](#edit-connection-settings). A custom address updates the QR code and link without changing the listener. If the connection still fails, check that the virtual network's access rules and the host firewall allow the client to reach the host's TCP port (default `3210`).
+
+### Alternative — Public port forwarding
+
+For tunnels, port forwarding, or an HTTPS reverse proxy, select **自定义地址 (Custom address)** from the address dropdown. Enter the complete external URL, such as `https://remote.example.com:8443`, then click **保存并使用 (Save and use)** on Windows or **保存 (Save)** on macOS. The external port can differ from the local listening port. The QR code and copied link update immediately without a service restart. Local addresses remain available in the dropdown.
 
 The host saves the root address in the [current user's data directory](#getting-started) and selects it on the next launch. The saved address contains no tokens. Existing query strings and fragments are removed, and each service restart rebuilds the link with the new token. The app uses `/api/` under the service root. Configure reverse proxies to preserve that path. Additional prefixes such as `/codex/` are unsupported.
 
-The default listener is `0.0.0.0:3210`. The address selector under Connect your phone offers local, LAN, VPN, and virtual-adapter candidates; selecting one updates the QR code and copied link. These candidates do not guarantee reachability, which depends on routing, the host firewall, and the VPN.
+#### Public access example: Nginx + FRP
 
-For local-only access, listen on `127.0.0.1`; a direct phone connection needs a reachable interface address. Public addresses must follow your forwarding configuration. The program does not configure firewalls, VPNs, or tunnels. TCP tools such as FRP can forward to `127.0.0.1:3210`; allow the corresponding ports.
-
-The access password authenticates requests; HTTP itself is not encrypted. Use HTTPS or an encrypted VPN across public networks. TCP forwarding alone does not enable HTTPS. See [Advanced deployment](#advanced-deployment) for certificates. Do not share QR codes or links containing access passwords.
-
-### Public access example: Nginx + FRP
-
-To reach your Windows host using mobile data or another external network, use the following setup. You need a public server, a domain pointing to it, and a Codex App host that stays running. Nginx and `frps` run on the same public server; `frpc`, Codex Remote, and Codex App run on the same Windows host.
+This example requires a public server, a domain pointing to it, and a Windows host that stays running. Nginx and `frps` run on the same public server. Run `frpc`, Codex Remote, and Codex App together on the Windows host.
 
 ```text
 Android APP (external network)
