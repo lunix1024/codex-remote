@@ -175,7 +175,8 @@ class Inbox extends StatelessWidget {
                       status: status,
                       project: threadProjectName(thread, w.projects),
                       unread: w.unread(thread),
-                      selected: wide && id == w.selected?['id'],
+                      selected:
+                          wide && w.dot == null && id == w.selected?['id'],
                       onOpen: () => onOpen(id),
                     );
                   },
@@ -339,6 +340,7 @@ class _Banner extends StatelessWidget {
       onPressed: onSearch,
       icon: const Icon(Icons.search_rounded, size: 25),
     );
+    final dot = w.dotAvailable ? _DotEntry(w: w) : null;
     if (compact) {
       return SafeArea(
         bottom: false,
@@ -349,6 +351,7 @@ class _Banner extends StatelessWidget {
               Expanded(child: host),
               const SizedBox(width: 8),
               Flexible(child: project),
+              ?dot,
               search,
             ],
           ),
@@ -373,10 +376,16 @@ class _Banner extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  // 主机名短时用满预留列，确保搜索按钮始终在右侧，不遮挡接收天线。
+                  // Dot 挨着主机而非项目。长名称在按钮前省略，短名称后面的宽度
+                  // 留给空白和插画，搜索始终在最右侧。
                   Expanded(
                     flex: 3,
-                    child: Align(alignment: Alignment.centerLeft, child: host),
+                    child: Row(
+                      children: [
+                        Flexible(child: host),
+                        if (dot != null) ...[const SizedBox(width: 8), dot],
+                      ],
+                    ),
                   ),
                   const Spacer(),
                   search,
@@ -413,6 +422,74 @@ class _Banner extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 48dp 点按区包住视觉上更轻的小胶囊。限制宽度以兼容横屏单行及系统大字号，
+/// 图标与文字一起缩放，读屏仍报出完整操作名称和选中状态。
+class _DotEntry extends StatelessWidget {
+  const _DotEntry({required this.w});
+  final Workbench w;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final selected = w.dot != null;
+    final foreground = selected ? colors.onPrimary : colors.primary;
+    return Tooltip(
+      message: '打开 Dot 对话',
+      child: Semantics(
+        button: true,
+        selected: selected,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () {
+            FocusManager.instance.primaryFocus?.unfocus();
+            w.openDot();
+          },
+          child: SizedBox(
+            height: 48,
+            width: 76,
+            child: Center(
+              child: Material(
+                elevation: 1,
+                shadowColor: const Color(0x33272261),
+                color: selected ? colors.primary : colors.surface,
+                borderRadius: BorderRadius.circular(24),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.chat_bubble_outline_rounded,
+                          size: 16,
+                          color: foreground,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Dot',
+                          style: TextStyle(
+                            color: foreground,
+                            fontSize: 14,
+                            fontWeight: RemoteTheme.emphasis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

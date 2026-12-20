@@ -93,6 +93,9 @@ class RemoteApi {
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15);
   HttpClient? _events;
+  // 普通会话一直监听主机事件，Dot 只在详情可见时占用单独的连接。
+  // 两条流共用当前登录 Cookie，但取消任意一条都不影响另一条。
+  HttpClient? _dotEvents;
   final Map<String, Cookie> _cookies = {};
   void Function()? onUnauthorized;
 
@@ -100,6 +103,7 @@ class RemoteApi {
     HttpClient client,
     String path, {
     Json? body,
+    bool eventStream = false,
   }) async {
     final request = await client.openUrl(
       body == null ? 'GET' : 'POST',
@@ -107,7 +111,10 @@ class RemoteApi {
     );
     // 不跟随重定向，避免网关把登录口令或带 Cookie 的请求转发到其他来源。
     request.followRedirects = false;
-    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    request.headers.set(
+      HttpHeaders.acceptHeader,
+      eventStream ? 'text/event-stream' : 'application/json',
+    );
     request.cookies.addAll(_cookies.values);
     if (body != null) {
       request.headers.contentType = ContentType.json;
@@ -156,18 +163,61 @@ class RemoteApi {
     );
   }
 
-  /// 按 SSE 空行边界组装事件，支持分块、多行 data、注释心跳与 UTF-8 跨块字符。
   Stream<Json> events({bool timeline = false}) async* {
     closeEvents();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
     _events = client;
+    yield* _readEvents(
+      client,
+      timeline ? '/api/events?view=timeline' : '/api/events',
+    );
+  }
+
+  /// 打开前同步登记连接，方便在响应头尚未到达时也能立刻关闭。由 Dot 页面决定何时
+  /// 重开，避免把主事件流的定时重连策略带入可能改变已读状态的 Dot 对话。
+  Stream<Json> dotEvents() {
+    closeDotEvents();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    _dotEvents = client;
+    return _readEvents(client, '/api/dot/events', dot: true);
+  }
+
+  /// 按 SSE 空行边界组装事件，支持分块、多行 data、注释心跳与 UTF-8 跨块字符。
+  Stream<Json> _readEvents(
+    HttpClient client,
+    String path, {
+    bool dot = false,
+  }) async* {
     try {
       final response = await _open(
         client,
-        timeline ? '/api/events?view=timeline' : '/api/events',
+        path,
+        eventStream: true,
       ).timeout(const Duration(seconds: 25));
-      _check(response.statusCode, {}, '/api/events');
+      if (dot && !identical(_dotEvents, client)) return;
+      if (dot && response.statusCode != 200) {
+        // 主机可能在升级为流之前拒绝请求。只展示协议中明确声明的错误消息，
+        // 代理返回的 HTML、未经解析的事件和网络层异常都不展示给用户。
+        Json error = {};
+        try {
+          error = object(
+            jsonDecode(
+              await utf8.decoder
+                  .bind(response)
+                  .join()
+                  .timeout(const Duration(seconds: 15)),
+            ),
+          );
+        } on FormatException {
+          // 使用统一的 HTTP 状态提示。
+        }
+        if (!identical(_dotEvents, client)) return;
+        _check(response.statusCode, error, path);
+        throw ApiException('主机没有返回 Dot 对话。');
+      }
+      _check(response.statusCode, {}, path);
       final data = <String>[];
       await for (final line
           in response
@@ -179,6 +229,7 @@ class RemoteApi {
             try {
               yield object(jsonDecode(data.join('\n')));
             } on FormatException {
+              if (dot) throw ApiException('无法识别 Dot 消息，请刷新重试。');
               /* 单条坏事件不影响后续同步。 */
             }
             data.clear();
@@ -187,9 +238,14 @@ class RemoteApi {
           data.add(line.substring(5).replaceFirst(RegExp(r'^ '), ''));
         }
       }
+    } catch (_) {
+      // 关闭正在等待心跳的 HTTP 流会让 async* 的取消 Future 收到连接中止异常。
+      // 只有本机主动释放的旧连接可以吞掉该异常，当前连接的故障仍须报告给视口。
+      if (!dot || identical(_dotEvents, client)) rethrow;
     } finally {
       client.close(force: true);
       if (identical(_events, client)) _events = null;
+      if (identical(_dotEvents, client)) _dotEvents = null;
     }
   }
 
@@ -395,8 +451,15 @@ class RemoteApi {
     _events = null;
   }
 
+  void closeDotEvents() {
+    final client = _dotEvents;
+    _dotEvents = null;
+    client?.close(force: true);
+  }
+
   void close() {
     closeEvents();
+    closeDotEvents();
     _http.close(force: true);
     _cookies.clear();
   }

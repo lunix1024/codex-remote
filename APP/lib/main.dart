@@ -12,6 +12,7 @@ import 'workbench.dart';
 import 'conversation.dart';
 import 'projects.dart';
 import 'ui/theme/remote_theme.dart';
+import 'ui/dot_conversation.dart';
 import 'ui/components/new_thread_sheet.dart';
 import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
@@ -157,7 +158,12 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   bool _opening = false;
   void _back() {
     FocusManager.instance.primaryFocus?.unfocus();
-    setState(() => _returnedFrom = (w.address, w.selected!['id'].toString()));
+    // Dot 可能是首次打开的详情，此时没有选中过任何普通会话。
+    w.closeDot();
+    final selected = w.selected;
+    if (selected != null) {
+      setState(() => _returnedFrom = (w.address, selected['id'].toString()));
+    }
   }
 
   Future<void> _open(String id) async {
@@ -255,10 +261,12 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     }
     if (!w.ready) return LoginPage(w: w);
     final selected = w.selected;
+    final dot = w.dot;
     final wide = MediaQuery.sizeOf(context).width >= 840;
     final showing =
-        selected != null &&
-        (wide || _returnedFrom != (w.address, selected['id'].toString()));
+        dot != null ||
+        (selected != null &&
+            (wide || _returnedFrom != (w.address, selected['id'].toString())));
     final showHome = wide || !showing;
     final sidebar = ThreadList(
       key: ValueKey((w.address, _homeRevision)),
@@ -274,9 +282,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     );
     // 仅对话层挂载可见的阅读视口。离开对话后，后台完成的轮次不会被自动标为已读。
     return PopScope(
-      canPop: wide || !showing,
+      canPop: dot == null && (wide || !showing),
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && !wide && showing) _back();
+        if (!didPop && (dot != null || (!wide && showing))) _back();
       },
       child: Scaffold(
         body: SafeArea(
@@ -299,7 +307,20 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 ),
               ),
               if (wide) const VerticalDivider(width: 1),
-              if (wide || showing)
+              // Dot 拥有独立视口，隐藏普通详情的审批、编辑器和连接提示。
+              // 窄屏只隐藏首页，避免返回时丢失搜索、筛选和列表滚动位置。
+              if (dot != null)
+                Expanded(
+                  child: DotConversation(
+                    key: ObjectKey(dot),
+                    session: dot,
+                    host: w.hostLabel,
+                    foreground: w.foreground,
+                    wide: wide,
+                    onBack: _back,
+                  ),
+                )
+              else if (wide || showing)
                 Expanded(
                   child: Column(
                     children: [

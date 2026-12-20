@@ -1,5 +1,5 @@
 //! AppKit 在主线程显示窗口，工作线程与 Windows 窗口一样只运行共享的 Rust 主机。
-//! JSON 只用于进程内跨越 C 接口，磁盘读写统一交由主机设置模块处理。
+//! JSON 只用于进程内跨越 C 接口。连接配置由主机设置模块处理，原生偏好留在 AppKit。
 use super::{host_links, host_settings, run_host_worker, HostUi, InitialState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use codex_remote::{
@@ -398,15 +398,32 @@ thread_local! {
 
 pub(super) fn run(directory: PathBuf, tray: bool, initial: InitialState) {
     extern "C" {
+        fn cr_restore_dot_permissions();
         fn cr_run(tray: bool, version: *const c_char);
     }
     const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+    // initialize 可能立即启动服务。先恢复本机权限，确保菜单栏启动、自动重启和首次
+    // 客户端查询均与偏好页一致。原生代码按依赖关系同步设置查看和发送，不传递对象指针。
+    unsafe { cr_restore_dot_permissions() };
     let mut controller = Controller::new(directory);
     controller.initialize(initial);
     CONTROLLER.set(Some(controller));
     // AppKit 主循环只在本线程同步调用下列 C 接口。
     unsafe { cr_run(tray, VERSION.as_ptr().cast()) };
     CONTROLLER.set(None);
+}
+
+/// 仅供本机开关同步调用。权限变更无需修改连接配置或重启工作线程，
+/// 也不通过远程请求暴露写入口。
+#[no_mangle]
+extern "C" fn cr_set_dot_enabled(enabled: bool) {
+    codex_remote::set_dot_enabled(enabled);
+}
+
+/// 发送权限单独授权。服务会令旧的 Dot 页面失效，避免已打开的只读页面自动变为可写。
+#[no_mangle]
+extern "C" fn cr_set_dot_send_enabled(enabled: bool) {
+    codex_remote::set_dot_send_enabled(enabled);
 }
 
 /// 图片随可执行文件分发，菜单栏与主窗口都能在不依赖 .app 资源目录的情况下显示。
@@ -482,7 +499,9 @@ mod tests {
         // AppKit 的窗口只能在主线程上创建。单独运行测试程序，避免在 Rust 测试工作线程
         // 中初始化 NSApplication，也不会影响本机正在运行的主机、用户配置或菜单栏。
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("host-ui");
+        // 未打包的 AppKit 程序按可执行文件名区分 NSUserDefaults 域。仅隔离临时路径
+        // 无法阻止并行测试互相写入权限，每次运行使用新的名字。
+        let exe = dir.path().join(format!("host-ui-{}", uuid::Uuid::new_v4()));
         let built = std::process::Command::new("clang")
             .args([
                 "-fobjc-arc",

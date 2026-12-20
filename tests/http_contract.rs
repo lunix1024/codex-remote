@@ -1623,6 +1623,10 @@ impl Harness {
         .expect("重启后的网关未就绪");
     }
     async fn start() -> Self {
+        Self::start_with_binary(None).await
+    }
+
+    async fn start_with_binary(binary: Option<std::path::PathBuf>) -> Self {
         let _slot = AUTH_SETUP.acquire().await.unwrap();
         let directory = tempfile::tempdir().unwrap();
         // 直接传入测试口令，隔离用户环境变量与真实运行目录中的凭据。
@@ -1640,7 +1644,7 @@ impl Harness {
         let attached = AttachedConnection {
             url: backend.url.clone(),
             token: TOKEN.into(),
-            binary: directory.path().join("unused-codex.exe"),
+            binary: binary.unwrap_or_else(|| directory.path().join("unused-codex.exe")),
             owner_pid: std::process::id(),
             engine_pid: std::process::id(),
             record_path: directory.path().join("fixture-record.json"),
@@ -1748,6 +1752,9 @@ impl Harness {
             .unwrap()
     }
     async fn sse(&self, cookie: &str) -> SseReader {
+        self.sse_at(cookie, "/api/events").await
+    }
+    async fn sse_at(&self, cookie: &str, path: &str) -> SseReader {
         // SSE 使用单独客户端，无整条响应的总超时；每次等待事件和断开都在读取器中限制。
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -1756,7 +1763,8 @@ impl Harness {
         let response = timeout(
             Duration::from_secs(3),
             client
-                .get(format!("{}/api/events", self.base))
+                .get(format!("{}{path}", self.base))
+                .header("Accept", "text/event-stream")
                 .header("Cookie", cookie)
                 .send(),
         )
@@ -2429,4 +2437,181 @@ async fn http_session_pagination_deduplication_turns_and_approval_contract() {
     assert!(detail["thread"]["activeTurnId"].is_null());
     app.shutdown().await;
     stream.closed().await;
+}
+
+/// 使用临时、独立的 Mach-O 测试程序穿过真实的内置程序路径校验、伪终端和网关。
+/// 只编译仓库里的演示终端，运行时没有任何指向个人 ChatGPT 安装的备用路径。
+#[cfg(target_os = "macos")]
+async fn dot_fixture() -> (tempfile::TempDir, Harness) {
+    let root = tempfile::tempdir().unwrap();
+    let binary = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Fixture.app/Contents/Resources/codex");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    assert!(std::process::Command::new("cc")
+        .args(["tests/fixtures/dot.c", "-o"])
+        .arg(&binary)
+        .status()
+        .unwrap()
+        .success());
+    (root, Harness::start_with_binary(Some(binary)).await)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_private_stream_reads_redraws_renews_and_revokes() {
+    let (_root, mut app) = dot_fixture().await;
+    let path = "/api/dot/events";
+    let renew = "/api/dot/keepalive";
+    let cookie = app.login().await;
+    let other = app.login().await;
+    assert_eq!(app.get(path, "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.get(path, &cookie).await.status(), StatusCode::FORBIDDEN);
+    let mut general = app.sse(&cookie).await;
+    general.matching(|e| e["kind"] == "resync").await;
+    codex_remote::set_dot_enabled(true);
+    general
+        .matching(|e| e["kind"] == "status" && e["data"]["dot"]["available"] == true)
+        .await;
+    let mut dot = app.sse_at(&cookie, path).await;
+    let loading = dot.matching(|e| e["kind"] == "loading").await;
+    assert_eq!(loading["canSend"], false);
+    let send_path = "/api/dot/send";
+    let mut payload =
+        json!({"lease":loading["lease"],"requestId":uuid::Uuid::new_v4().to_string(),"text":"123"});
+    assert_eq!(
+        app.post(send_path, "", payload.clone()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.post(send_path, &cookie, payload.clone()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let lease = json!({"lease":loading["lease"]});
+    assert_eq!(
+        app.post(renew, &other, lease.clone()).await.status(),
+        StatusCode::GONE
+    );
+    assert_eq!(
+        app.post(renew, &cookie, lease.clone()).await.status(),
+        StatusCode::OK
+    );
+    let first = dot.matching(|_| true).await;
+    assert_eq!(
+        first,
+        json!({"kind":"snapshot","messages":[{"time":"09:41","speaker":"you","mine":true,"text":"你好"}]})
+    );
+    let second = dot.matching(|_| true).await;
+    assert_eq!(second["messages"][1]["text"], "收到消息");
+    assert_eq!(second["messages"].as_array().unwrap().len(), 2);
+    // 不允许另一个连接抢占现有页面，主机关闭开关必须立即结束原有流。
+    assert_eq!(app.get(path, &other).await.status(), StatusCode::CONFLICT);
+    // 写授权只对重新打开的连接生效。旧租约、其他登录设备、重复编号都不能再写入。
+    codex_remote::set_dot_send_enabled(true);
+    dot.closed().await;
+    let mut dot = app.sse_at(&cookie, path).await;
+    let writable = dot.matching(|e| e["kind"] == "loading").await;
+    assert_eq!(writable["canSend"], true);
+    assert_eq!(
+        app.post(send_path, &cookie, payload.clone()).await.status(),
+        StatusCode::GONE
+    );
+    payload["lease"] = writable["lease"].clone();
+    assert_eq!(
+        app.post(send_path, &other, payload.clone()).await.status(),
+        StatusCode::GONE
+    );
+    dot.matching(|e| e["messages"][1]["text"] == "收到消息")
+        .await;
+    let mut malformed = payload.clone();
+    malformed["text"] = json!("\u{1b}[201~\r");
+    assert_eq!(
+        app.post(send_path, &cookie, malformed).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let (one, two) = tokio::join!(
+        app.post(send_path, &cookie, payload.clone()),
+        app.post(send_path, &cookie, payload.clone())
+    );
+    let result = ok_json(one).await;
+    assert_eq!(result["status"], "echoed");
+    assert_eq!(result["requestId"], payload["requestId"]);
+    assert_eq!(ok_json(two).await, result);
+    let reply = dot
+        .matching(|e| e["messages"][3]["text"] == "测试回复")
+        .await;
+    assert_eq!(reply["messages"][2]["text"], "123");
+    assert!(reply["messages"][2]["mine"].as_bool().unwrap());
+    assert_eq!(
+        ok_json(app.post(send_path, &cookie, payload.clone()).await).await,
+        result
+    );
+    payload["text"] = json!("另一条消息");
+    assert_eq!(
+        app.post(send_path, &cookie, payload.clone()).await.status(),
+        StatusCode::CONFLICT
+    );
+    // 模拟终端将下一条显示成另一段文字。SSE 和 POST 到达顺序不同，
+    // 仍需让客户端明确知道是哪一次在回车前取消，且不在错误信息中包含草稿。
+    payload["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    payload["text"] = json!("987");
+    let refused = app.post(send_path, &cookie, payload.clone()).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let error = dot.matching(|e| e["kind"] == "error").await;
+    assert_eq!(error["notSubmittedRequestId"], payload["requestId"]);
+    assert!(!error["message"].as_str().unwrap().contains("987"));
+    dot.closed().await;
+    codex_remote::set_dot_enabled(false);
+    general
+        .matching(|e| {
+            assert_ne!(e["kind"], "snapshot");
+            assert!(!e.to_string().contains("收到消息"));
+            e["kind"] == "status" && e["data"]["dot"]["enabled"] == false
+        })
+        .await;
+    assert_eq!(
+        app.post(renew, &cookie, lease).await.status(),
+        StatusCode::GONE
+    );
+    // 账号或主机登录失效时主动关闭。前一次终端退出不妨碍后续手动打开。
+    codex_remote::set_dot_enabled(true);
+    let mut switched = app.sse_at(&cookie, path).await;
+    assert_eq!(
+        switched.matching(|e| e["kind"] == "loading").await["canSend"],
+        false
+    );
+    app.backend
+        .events
+        .send(json!({"method":"account/updated","params":{}}))
+        .unwrap();
+    switched.closed().await;
+    let mut last = app.sse_at(&cookie, path).await;
+    last.matching(|e| e["kind"] == "loading").await;
+    ok_json(app.post("/api/logout", &cookie, json!({})).await).await;
+    last.closed().await;
+    codex_remote::set_dot_enabled(false);
+    app.shutdown().await;
+}
+
+/// 按需联调 Flutter。只把回环地址和测试口令交给测试进程，不向生产客户端暴露测试开关。
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn dot_flutter_local_fixture() {
+    let (_root, mut app) = dot_fixture().await;
+    codex_remote::set_dot_enabled(true);
+    codex_remote::set_dot_send_enabled(true);
+    let status = tokio::process::Command::new("flutter")
+        .args(["test", "--no-pub", "test/dot_integration_test.dart"])
+        .current_dir("APP")
+        .env("CODEX_REMOTE_DOT_FIXTURE_URL", &app.base)
+        .env("CODEX_REMOTE_DOT_FIXTURE_TOKEN", &app.password)
+        .status()
+        .await
+        .unwrap();
+    codex_remote::set_dot_enabled(false);
+    app.shutdown().await;
+    assert!(status.success());
 }

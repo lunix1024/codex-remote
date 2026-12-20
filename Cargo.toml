@@ -39,6 +39,12 @@ quick-xml = "0.39"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 仅在本机 Dot 终端内解析控制序列和宽字符，客户端不接触原始终端数据。
+vt100 = "0.16"
+unicode-width = "0.2"
+tempfile = "3"
+
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 

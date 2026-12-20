@@ -266,6 +266,15 @@ body.mobile{background:var(--paper);overscroll-behavior:none}
 .hero .sky{position:absolute;left:0;bottom:-24px;width:100%;height:calc(100% + var(--top) + 24px);z-index:0}
 .hero>div{position:relative}
 .hero .host{font-weight:610;font-size:.95rem;gap:8px;max-width:65%}
+/* Dot 属于当前主机。按钮紧靠主机选择器，给右侧天线和搜索留出空间。 */
+.dot-entry{flex:none;min-height:48px;margin:0 auto 0 12px;border-radius:16px}
+.dot-entry span{display:flex;align-items:center;gap:5px;padding:5px 11px;border-radius:20px;background:var(--paper);color:var(--accent);font-size:.9rem;font-weight:650;box-shadow:0 1px 4px #27226112}
+.dot-entry:hover span{background:var(--violet-bg)}
+.dot-history{padding:0 21px calc(24px + var(--bottom));line-height:1.7;user-select:text}
+.dot-history p{color:var(--copy);margin-bottom:22px}
+.dot-history .author small{font-variant-numeric:tabular-nums}
+.dot-header .chat-title{display:flex;align-items:center}
+.dot-header .chat-title small{display:block;max-width:100%}
 .online{display:inline-flex;position:relative}
 .online:after{content:"";width:7px;height:7px;border:2px solid #e4e6ff;background:#19b37e;position:absolute;right:-2px;bottom:1px;border-radius:50%}
 .hero .hero-title{margin:auto 0 10px 1px;display:flex;flex-direction:column;align-items:flex-start}
@@ -336,6 +345,12 @@ nav .active .icon{stroke-width:2.2;fill:var(--violet-bg)}
   .hero .hero-title{position:absolute;right:65px;bottom:1px;margin:0}
   .mobile .hero .host{max-width:44%}
   .hero .host{max-width:47%}
+  /* 短屏改成单行，两个长名称可以截断。避免绝对定位的项目菜单遮住 Dot。 */
+  .hero.has-dot{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto 48px;align-items:center;padding:0 5px 0 12px;gap:4px}
+  .hero.has-dot .between{display:contents}
+  .hero.has-dot .hero-title{position:static;grid-area:1/2;min-width:0}
+  .hero.has-dot :is(.host,.scope){max-width:100%;gap:3px}
+  .hero.has-dot .dot-entry{margin:0}
   .filters{padding-top:0}
   nav{padding-top:2px}
 }
@@ -893,7 +908,9 @@ const pane=v=>document.getElementById('screen'+v.index)
 function init(){
   hosts=demoHosts()
   host=hosts[0]
-  views=[viewport(0),viewport(1,'chat',1),viewport(2,'approval',2)]
+  // 仅在 #dot 预览中给第一台演示主机开启入口。普通预览和其他主机维持原样。
+  host.dot=location.hash==='#dot'
+  views=[viewport(0),host.dot?viewport(1,'dot'):viewport(1,'chat',1),viewport(2,'approval',2)]
   // 直接进入审批场景时，返回键仍然能回到对应的对话。
   views[2].history.push({page:'chat',id:2,scroll:0})
   active=0
@@ -939,9 +956,11 @@ function home(v){
   const pending=host.threads.filter(t=>waiting(t)&&(v.project===null||t.project===v.project)).length
   const tabs=[['all','全部'],['pending','待处理'+(pending?`<em>${pending}</em>`:'')],['live','执行中'],['done','已完成']]
   const search=v.page==='search'
-  const hero=`<header class="hero">${art('sky')}
+  const showDot=host.dot&&v.filter!=='history'
+  const hero=`<header class="hero${showDot?' has-dot':''}">${art('sky')}
       <div class="between">
         ${button('switch',`<span class="online">${icon('Laptop',21)}</span><span class="ellipsis">${escapeText(host.name)}</span>${icon('ChevronDown',16)}`,'host')}
+        ${showDot?button('dot',`<span>${icon('MessageCircle',16)}Dot</span>`,'dot-entry','打开 Dot 对话'):''}
         ${ib('search','Search','搜索会话',23)}
       </div>
       <div class="hero-title"><h1>会话</h1>${button('scope',`<span class="ellipsis">${escapeText(v.project===null?'全部项目':projectName(v.project))}</span>${icon('ChevronDown',15)}`,'scope')}</div>
@@ -1041,6 +1060,23 @@ function composer(t) {
 function duration(start) {
   const n=Math.floor((Date.now()-start)/1000)
   return [Math.floor(n/60),n%60].map(v=>String(v).padStart(2,'0')).join(':')
+}
+// 只展示虚构的可见文字。单独的滚动区域不会触发代码会话的已读逻辑或发送操作。
+function dotView(){
+  const reply=(time,text)=>`<div class="author">${icon('MessageCircle',21,'purple')}<strong>Dot</strong><small>${time}</small></div><p>${escapeText(text)}</p>`
+  return `<header class="bar chatbar dot-header">${ib('back','ArrowLeft','返回会话列表')}
+      <div class="chat-title"><b>Dot</b><small class="ellipsis">${escapeText(host.name)} · 只读</small></div>
+      ${ib('dot-refresh','RotateCcw','刷新 Dot 对话')}
+    </header>
+    <section class="scroll dot-history" aria-label="Dot 消息">
+      <div class="stamp">仅显示最近可见的内容</div>
+      ${bubble('周六想骑车去湖边，午饭前回来。帮我排一下时间。')}
+      ${reply('09:26','如果单程骑 40 分钟，可以 8 点半出发，9 点 10 分到湖边。沿湖慢慢逛一小时，10 点半往回骑，11 点 10 分就能到家。')}
+      ${bubble('想在湖边多坐一会儿，最晚几点往回骑？')}
+      ${reply('09:29','11 点动身就行。按原路骑回来，11 点 40 分到家，还留了 20 分钟余量。')}
+      ${bubble('顺便列个轻装出门的清单。')}
+      ${reply('09:32','头盔、水壶、手机、钥匙和一套补胎工具。想在湖边坐久一点，再带一张折叠坐垫。')}
+    </section>`
 }
 function chat(v,t){
   const head=`<div class="bar chatbar">${ib('back','ArrowLeft','返回')}
@@ -1305,6 +1341,8 @@ async function act(v,action){
     case 'back':return back(v)
     case 'close':return close(v)
     case 'tab':return tab(v,arg)
+    case 'dot':return host.dot && go(v,'dot')
+    case 'dot-refresh':return toast(v,'演示数据已是最新')
     case 'search':go(v,'search');return root.querySelector('input').focus()
     case 'filter':return filter(v,arg)
     case 'clear':v.query='';v.project=null;return filter(v,'all')
@@ -1409,7 +1447,7 @@ async function act(v,action){
 
 // 桌面默认同时展示三个可点击的场景。窄屏不缩小字号，自动切换到最近操作的单屏。
 const focused=()=>mobile.matches||narrow.matches||single
-const labels={home:'会话列表',projects:'项目',hosts:'主机管理',settings:'设置',chat:'实时对话',approval:'操作审批',new:'新建会话',search:'搜索会话'}
+const labels={home:'会话列表',projects:'项目',hosts:'主机管理',settings:'设置',chat:'实时对话',dot:'Dot 对话 · 只读',approval:'操作审批',new:'新建会话',search:'搜索会话'}
 function tools(){
   $('#tools .views').innerHTML=button('overview',icon('Columns3',17)+'多屏预览',single?'':'active','',selected(!single))+
     button('focus',icon('Smartphone',17)+'单屏体验',single?'active':'','',selected(single))
@@ -1476,13 +1514,16 @@ function render(v,navigating=false,bottom=false){
   const focused=document.activeElement
   const focusedField=el.contains(focused)&&(focused instanceof HTMLTextAreaElement||focused instanceof HTMLInputElement)?focused:null
   const selection=focusedField?.selectionStart
-  const content=v.page==='approval'?approval(t):v.page==='chat'?chat(v,t):v.page==='new'?newThread(v):
+  const content=v.page==='dot'?dotView():v.page==='approval'?approval(t):v.page==='chat'?chat(v,t):v.page==='new'?newThread(v):
     v.tab==='home'||v.page==='search'?home(v):secondary(v)
   el.innerHTML=`<div class="app ${navigating?'enter':''}">${statusBar()}${content}</div>`
   const scroll=el.querySelector('.app .scroll')
   const input=el.querySelector('.composer textarea')
   if(input)sizeInput(input)
-  if(scroll)scroll.scrollTop=bottom||(v.page==='chat'&&navigating&&v.history.length&&t.log.length)?scroll.scrollHeight:oldScroll
+  // 首次打开 Dot 时定位到末尾，后续重绘保留阅读位置。Dot 没有普通线程的日志。
+  const showLatest=bottom||(v.page==='dot'&&(navigating||!current))||
+    (v.page==='chat'&&navigating&&v.history.length&&t.log.length)
+  if(scroll)scroll.scrollTop=showLatest?scroll.scrollHeight:oldScroll
   if(!navigating&&focusedField?.matches('textarea,input')){
     const field=focusedField instanceof HTMLTextAreaElement?el.querySelector('textarea'):el.querySelector('input')
     if(field){
@@ -1614,6 +1655,10 @@ setInterval(()=>{
 },1000)
 window.addEventListener('resize',()=>{fit();views.forEach(messagePosition)})
 document.addEventListener('visibilitychange',()=>views.forEach(markRead))
+// 切换同一文件的锚点不会自动重载。只在进出 Dot 演示时重置模拟场景。
+window.addEventListener('hashchange',()=>{
+  if(hosts[0].dot!==(location.hash==='#dot')){init();setup()}
+})
 init()
 setup()
 

@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api.dart';
 import 'codex_info.dart';
 import 'connection_store.dart';
+import 'dot_session.dart';
 import 'outgoing_attachment.dart';
 import 'thread_activity.dart';
 
@@ -118,7 +119,55 @@ class Workbench extends ChangeNotifier {
   final Map<String, Json> _steerEchoes = {};
   int _historyGeneration = 0;
   bool _hasOlderHistory = false;
-  Json status = {};
+  Json _status = {};
+  Json get status => _status;
+  set status(Json value) {
+    final couldSend = object(_status['dot'])['canSend'];
+    _status = value;
+    // 桌面连接中断后可能遗漏账号切换。此时只清除历史预览，独立的 Dot 实时流
+    // 仍可继续读取。授权改变时也不复用旧权限下的内容。
+    if (!connected || couldSend != object(value['dot'])['canSend']) {
+      _dotCache.clear();
+    }
+    // 开关更新和旧主机缺失能力时都立即回收，之后再开启也须由用户重新点选。
+    if (!dotAvailable) _releaseDot();
+  }
+
+  // Dot 走独立终端，只依赖主机授权和自身能力，不受普通线程的桌面连接状态影响。
+  final _dotCache = DotSnapshotCache();
+  DotSession? _dot;
+  DotSession? get dot => _dot;
+  bool get dotAvailable {
+    final flags = status['dot'];
+    return ready &&
+        !loginBusy &&
+        api != null &&
+        flags is Map &&
+        flags['enabled'] == true &&
+        flags['available'] == true;
+  }
+
+  void openDot() {
+    if (!dotAvailable || _dot != null) return;
+    // 仅在主机登录和账号事件流连续有效时跨页面共享。单独打开 Dot 仍可实时查看。
+    _dot = DotSession(api!, cache: connected ? _dotCache : null);
+    emit();
+  }
+
+  void closeDot() {
+    if (_dot == null) return;
+    _releaseDot(keepPreview: true);
+    emit();
+  }
+
+  void _releaseDot({bool keepPreview = false}) {
+    _dot?.dispose();
+    _dot = null;
+    // 仅正常离开详情、切换到普通会话时保留上次消息。即便当前未打开 Dot，
+    // 登录失效、切换主机、账号变更或撤销访问也必须清理尚未展示的预览。
+    if (!keepPreview || !connected) _dotCache.clear();
+  }
+
   Json sessionOptions = {};
   Json newSettings = {'approvalsReviewer': 'auto_review'};
   bool loadingOptions = false;
@@ -257,6 +306,7 @@ class Workbench extends ChangeNotifier {
     _initialized = true;
     restoring = automatic;
     loginBusy = true;
+    _releaseDot();
     error = '';
     notice = '';
     emit();
@@ -344,6 +394,7 @@ class Workbench extends ChangeNotifier {
   }
 
   void _expire() {
+    _releaseDot();
     codexInfo.attach(null);
     // 主机或认证会话变更时清理目录和偏好；下一次按新的主机地址恢复独立设置。
     sessionOptions = {};
@@ -673,6 +724,7 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<void> select(String id) async {
+    _releaseDot(keepPreview: true);
     _historyGeneration++;
     _hasOlderHistory = false;
     turnHistory.clear();
@@ -1576,6 +1628,7 @@ class Workbench extends ChangeNotifier {
   }
 
   void _stopEvents() {
+    _dotCache.clear();
     _stream++;
     _reconnect?.cancel();
     api?.closeEvents();
@@ -1610,11 +1663,13 @@ class Workbench extends ChangeNotifier {
             codexInfo.setConnected(status['connected'] == true);
           }
           if (kind == 'resync') {
+            // 这是普通线程的刷新通知，无需重开独立的 Dot 连接。
             codexInfo.invalidate(clear: true);
             _scheduleDetail();
             _scheduleList();
           }
           if (kind == 'codex-info-invalidated') {
+            if (event['clear'] == true) _releaseDot();
             codexInfo.invalidate(clear: event['clear'] == true);
           }
           if (kind == 'request' || kind == 'request-resolved') {
@@ -1639,6 +1694,7 @@ class Workbench extends ChangeNotifier {
       } finally {
         if (generation == _stream && ready && foreground) {
           streamConnected = false;
+          _dotCache.clear();
           codexInfo.setConnected(false);
           emit();
           _reconnect = Timer(const Duration(seconds: 3), _openEvents);
@@ -1857,6 +1913,7 @@ class Workbench extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _releaseDot();
     codexInfo.dispose();
     _session++;
     itemDetails.clear();

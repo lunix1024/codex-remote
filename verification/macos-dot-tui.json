@@ -1,0 +1,18 @@
+{
+  "verifiedOn": "2026-12-20",
+  "platform": "macOS arm64",
+  "desktop": "26.1215.41732 (45005)",
+  "bundledCodex": "0.179.0-alpha.5.1",
+  "probe": "scripts/verify-dot-tui.py",
+  "chatMessagesSent": 0,
+  "readStateChange": "unknown",
+  "result": {
+    "dotMenu": true,
+    "dotView": true,
+    "sizes": [[140, 192], [92, 192], [140, 192]],
+    "visibleHeaders": [6, 2, 6],
+    "sameVisibleBlocksAfterResize": true,
+    "nonemptyBlocks": 6,
+    "cliExitCode": 0
+  }
+}

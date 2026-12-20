@@ -4,6 +4,46 @@
 
 extern char *cr_request(const char *json);
 extern void cr_free(char *response);
+extern void cr_set_dot_enabled(bool enabled);
+extern void cr_set_dot_send_enabled(bool enabled);
+
+// 本机单独保存两项权限，不随连接配置导入。升级时即使已经允许查看，也不会授权发送。
+static NSString *const CRDotEnabledKey = @"HostDotRemoteViewing";
+static NSString *const CRDotSendEnabledKey = @"HostDotRemoteSending";
+static bool dotPreference(NSString *key) {
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:key];
+    // boolForKey: 会把字符串 "YES" 和非零数字也转成真。缺失或损坏的偏好一律按关闭处理。
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() && [value boolValue];
+}
+
+static void saveDotPreference(NSString *key, bool enabled) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id previous = [defaults objectForKey:key];
+    // macOS 可能认为数字 1 和布尔值 YES 相等，从而跳过类型更新。只有用户主动
+    // 操作开关时才清除类型错误的旧值，确保下次启动能按严格布尔规则恢复权限。
+    if (previous && CFGetTypeID((__bridge CFTypeRef)previous) != CFBooleanGetTypeID()) {
+        [defaults removeObjectForKey:key];
+    }
+    [defaults setBool:enabled forKey:key];
+}
+
+// 工作线程可能正在处理请求。撤销时先禁止发送，恢复时先允许查看，
+// 确保两个回调之间不会出现“不可查看但可发送”的瞬时状态。
+static void applyDotPermissions(bool viewing, bool sending) {
+    if (!viewing) cr_set_dot_send_enabled(false);
+    cr_set_dot_enabled(viewing);
+    if (viewing) cr_set_dot_send_enabled(sending);
+}
+
+void cr_restore_dot_permissions(void) {
+    // Rust 在 AppKit 事件循环和主机工作线程启动前调用，因此单独创建自动释放池。
+    @autoreleasepool {
+        bool viewing = dotPreference(CRDotEnabledKey);
+        // 清除不匹配的旧授权，防止之后仅开启查看就恢复发送权限。
+        if (!viewing) [NSUserDefaults.standardUserDefaults removeObjectForKey:CRDotSendEnabledKey];
+        applyDotPermissions(viewing, dotPreference(CRDotSendEnabledKey));
+    }
+}
 
 // 仅在主线程同步交换 JSON，不把完整链接或配置写入偏好、日志或进程参数。
 static NSDictionary *request(NSDictionary *command) {
@@ -322,7 +362,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     NSTextField *_uploadSummary, *_uploadMessage;
     NSSegmentedControl *_retention;
     NSDictionary *_uploadState;
-    NSSwitch *_login;
+    NSSwitch *_login, *_dotAccess, *_dotSendAccess;
     NSSegmentedControl *_theme;
     NSProgressIndicator *_spinner;
     NSTextField *_status, *_hint, *_heading, *_instruction, *_emptyTitle, *_detail, *_loginInfo;
@@ -465,39 +505,64 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _attachmentsNav = [self add:_sidebar title:@"附件管理" icon:@"paperclip" style:CRNavigation
         action:@selector(attachments:) frame:NSMakeRect(16, 268, 214, 44)];
     _prefs = surface(root, NSZeroRect, nil, 0);
-    label(_prefs, NSMakeRect(0, 30, 588, 40), @"偏好设置", 26, NSFontWeightBold, ink());
-    label(_prefs, NSMakeRect(0, 84, 260, 22), @"通用", 14, NSFontWeightMedium, muted());
-    label(_prefs, NSMakeRect(0, 376, 260, 22), @"关于", 14, NSFontWeightMedium, muted());
-    NSArray *names = @[@"外观", @"登录时打开", @"关闭窗口时", @"Codex Remote"];
-    NSArray *icons = @[@"sun.max", @"power", @"menubar.rectangle", @"info.circle"];
+    label(_prefs, NSMakeRect(0, 18, 588, 40), @"偏好设置", 26, NSFontWeightBold, ink());
+    label(_prefs, NSMakeRect(0, 60, 260, 22), @"通用", 14, NSFontWeightMedium, muted());
+    label(_prefs, NSMakeRect(0, 412, 260, 22), @"关于", 14, NSFontWeightMedium, muted());
+    NSString *dotTitle = @"允许远程查看 Dot";
+    NSString *dotInfo = @"能登录本主机的所有客户端均可查看当前 Codex 账号的 Dot 消息。\n打开对话可能将消息标为已读。";
+    NSString *sendTitle = @"允许远程发送 Dot 消息";
+    NSString *sendInfo = @"能登录本主机的所有设备都可代表你向 Dot 发送消息。";
+    NSArray *names = @[@"外观", @"登录时打开", @"关闭窗口时", dotTitle, sendTitle, @"Codex Remote"];
+    NSArray *icons = @[@"sun.max", @"power", @"menubar.rectangle", @"bubble.left.and.bubble.right",
+                       @"paperplane", @"info.circle"];
     NSArray *descriptions = @[@"", @"登录系统后自动启动并收起到菜单栏", @"收起到菜单栏，保持手机连接",
-        [NSString stringWithFormat:@"版本 %@ · macOS", self.version]];
+        dotInfo, sendInfo, [NSString stringWithFormat:@"版本 %@ · macOS", self.version]];
+    // 偏好页高度固定。常规行用相同的间距，Dot 额外留一行完整显示已读提示。
+    const CGFloat top = 88, step = 61, extra = 18;
+    const NSUInteger dotRow = 3;
+    const CGFloat dotTop = top + dotRow * step, sendTop = dotTop + step + extra;
     for (NSUInteger i = 0; i < names.count; i++) {
-        CGFloat y = i == 3 ? 416 : 118 + i * 81;
+        CGFloat y = i == names.count - 1 ? 438 : top + i * step + (i > dotRow ? extra : 0);
         CRSurface *tile = surface(_prefs, NSMakeRect(0, y + 4, 38, 38), pair(0xf0edff, 0x342e55), 10);
         NSImageView *icon = [NSImageView imageViewWithImage:symbol(icons[i], accent())];
         icon.frame = NSMakeRect(9, 9, 20, 20);
         [tile addSubview:icon];
         label(_prefs, NSMakeRect(52, i ? y : y + 12, 276, 23), names[i], 15, NSFontWeightSemibold, ink());
-        NSTextField *detail = label(_prefs, NSMakeRect(52, y + 26, 448, 24), descriptions[i],
+        NSTextField *detail = label(_prefs, NSMakeRect(52, y + 22, 448, i == dotRow ? 40 : 22), descriptions[i],
                                       13, NSFontWeightRegular, muted());
         if (i == 1) _loginInfo = detail;
-        surface(_prefs, NSMakeRect(0, i == 3 ? 490 : y + 60, 588, 1), line(), 0);
+        surface(_prefs, NSMakeRect(0, NSMaxY(detail.frame) + 6, 588, 1), line(), 0);
     }
     _theme = [NSSegmentedControl segmentedControlWithLabels:@[@"跟随系统", @"浅色", @"深色"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(themeChanged:)];
-    _theme.frame = NSMakeRect(372, 122, 216, 34);
+    _theme.frame = NSMakeRect(372, top + 6, 216, 34);
     _theme.accessibilityLabel = @"外观";
     NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@"HostAppearance"];
     _theme.selectedSegment = mode >= 0 && mode < _theme.segmentCount ? mode : 0;
     [self themeChanged:nil];
     [_prefs addSubview:_theme];
-    _login = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, 207, 46, 30)];
+    _login = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, top + step + 8, 46, 30)];
     _login.target = self;
     _login.action = @selector(login:);
     _login.accessibilityLabel = @"登录时打开";
     [_prefs addSubview:_login];
     [self refreshLogin];
+    _dotAccess = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, dotTop + 8, 46, 30)];
+    _dotAccess.state = dotPreference(CRDotEnabledKey) ? NSControlStateValueOn : NSControlStateValueOff;
+    _dotAccess.target = self;
+    _dotAccess.action = @selector(dotAccessChanged:);
+    _dotAccess.accessibilityLabel = dotTitle;
+    _dotAccess.accessibilityHelp = dotInfo;
+    [_prefs addSubview:_dotAccess];
+    _dotSendAccess = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, sendTop + 8, 46, 30)];
+    _dotSendAccess.enabled = _dotAccess.state == NSControlStateValueOn;
+    _dotSendAccess.state = _dotSendAccess.enabled && dotPreference(CRDotSendEnabledKey)
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    _dotSendAccess.target = self;
+    _dotSendAccess.action = @selector(dotAccessChanged:);
+    _dotSendAccess.accessibilityLabel = sendTitle;
+    _dotSendAccess.accessibilityHelp = sendInfo;
+    [_prefs addSubview:_dotSendAccess];
     label(_prefs, NSMakeRect(0, 521, 394, 22), @"退出后，电脑上的任务会继续运行。",
           13, NSFontWeightRegular, muted());
     [self add:_prefs title:@"退出程序" icon:@"power" style:CRDanger action:@selector(exit:)
@@ -632,6 +697,19 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     if (sender) [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"HostAppearance"];
     NSApp.appearance = mode == 1 ? [NSAppearance appearanceNamed:NSAppearanceNameAqua] :
         mode == 2 ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : nil;
+}
+
+- (void)dotAccessChanged:(NSSwitch *)sender {
+    // 仅主动操作已启用的发送开关才能授予发送权限。再次打开查看时始终从只读开始。
+    bool viewing = _dotAccess.state == NSControlStateValueOn;
+    bool sending = viewing && sender == _dotSendAccess && _dotSendAccess.enabled &&
+                   _dotSendAccess.state == NSControlStateValueOn;
+    applyDotPermissions(viewing, sending);
+    _dotSendAccess.enabled = viewing;
+    _dotSendAccess.state = sending ? NSControlStateValueOn : NSControlStateValueOff;
+    // 先写发送状态，避免在两次写入间中断时重新打开查看会复用旧的发送授权。
+    saveDotPreference(CRDotSendEnabledKey, sending);
+    saveDotPreference(CRDotEnabledKey, viewing);
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {

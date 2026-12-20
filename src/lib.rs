@@ -10,6 +10,9 @@ pub mod codex_info;
 pub mod connection_qr;
 pub mod desktop;
 mod desktop_process;
+mod dot;
+#[cfg(target_os = "macos")]
+pub use dot::{set_enabled as set_dot_enabled, set_send_enabled as set_dot_send_enabled};
 pub mod error;
 pub mod image_preview;
 pub mod platform;

@@ -22,6 +22,8 @@ void main() {
   late SharedPreferences prefs;
   final writes = <Json>[];
   final streams = <HttpResponse>[];
+  final dotStreams = <HttpResponse>[];
+  var dotAuthorized = false;
   var sendUnknown = false;
   Completer<void>? sendGate;
   Json? planSettings;
@@ -70,6 +72,8 @@ void main() {
     prefs = await SharedPreferences.getInstance();
     writes.clear();
     streams.clear();
+    dotStreams.clear();
+    dotAuthorized = false;
     sendUnknown = false;
     sendGate = null;
     planSettings = null;
@@ -109,6 +113,28 @@ void main() {
           Cookie('session', 'test')..httpOnly = true,
         );
         result = {'authenticated': true};
+      } else if (path == '/api/dot/events') {
+        // 模拟独立 SSE，拆分 JSON 的 data 行，验证普通事件与 Dot 快照互不串流。
+        dotAuthorized =
+            cookieSeen &&
+            request.method == 'GET' &&
+            request.headers.value(HttpHeaders.acceptHeader) ==
+                'text/event-stream';
+        final response = request.response;
+        response.bufferOutput = false;
+        response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+          charset: 'utf-8',
+        );
+        dotStreams.add(response);
+        response.write(': 心跳\n\ndata: {"kind":"loading","lease":"模拟租约"}\n\n');
+        response.write(
+          'data: {"kind":"snapshot",\ndata: "messages":['
+          '{"time":"08:36","speaker":"dot","mine":false,"text":"模拟回复"}]}\n\n',
+        );
+        await response.flush();
+        return;
       } else if (path == '/api/events') {
         request.response.bufferOutput = false;
         request.response.headers.contentType = ContentType(
@@ -242,7 +268,7 @@ void main() {
   });
   tearDown(() async {
     w.dispose();
-    for (final response in streams) {
+    for (final response in [...streams, ...dotStreams]) {
       unawaited(response.close().catchError((_) {}));
     }
     await server.close(force: true);
@@ -426,6 +452,116 @@ void main() {
     );
     expect(cookieSeen, isTrue);
     expect(w.projects.single['id'], 'project');
+  });
+
+  test('Dot 沿用登录 Cookie。普通重同步不影响阅读，账号或能力变更立即释放独立快照', () async {
+    const enabled = {
+      'kind': 'status',
+      'data': {
+        'connected': true,
+        'dot': {'enabled': true, 'available': true},
+      },
+    };
+    expect(w.dotAvailable, isFalse);
+    await event(enabled);
+    await waitFor(() => w.dotAvailable);
+    expect(dotStreams, isEmpty);
+    w.openDot();
+    final first = w.dot!..setVisible(true);
+    await waitFor(() => first.messages != null);
+    expect(dotAuthorized, isTrue);
+    expect(first.messages!.single.text, '模拟回复');
+    expect(w.turns, isEmpty);
+    await event({'kind': 'resync'});
+    await event({'kind': 'codex-info-invalidated', 'clear': false});
+    await event({
+      'kind': 'status',
+      'data': {...object(enabled['data']), 'revision': 2},
+    });
+    await waitFor(() => w.status['revision'] == 2);
+    expect(w.dot, same(first));
+    expect(dotStreams, hasLength(1));
+    await event({'kind': 'codex-info-invalidated', 'clear': true});
+    await waitFor(() => w.dot == null);
+    expect(first.messages, isNull);
+    w.openDot();
+    final second = w.dot!..setVisible(true);
+    // 本机模拟服务尚未有机会返回第二份快照，此时不能展示旧账号的预览。
+    expect(second.messages, isNull);
+    await waitFor(() => second.messages != null);
+    await event({
+      'kind': 'status',
+      'data': {
+        'connected': true,
+        'dot': {'enabled': false, 'available': true},
+      },
+    });
+    await waitFor(() => !w.dotAvailable);
+    expect(w.dot, isNull);
+    expect(second.messages, isNull);
+    await event(enabled);
+    await waitFor(() => w.dotAvailable);
+    w.openDot();
+    w.dot!.setVisible(true);
+    expect(w.dot!.messages, isNull);
+    expect(streams, hasLength(1));
+    expect(w.connected, isTrue);
+    expect(loginCount, 1);
+    expect(
+      prefs.getKeys().any((key) => prefs.get(key).toString().contains('模拟回复')),
+      isFalse,
+    );
+  });
+
+  test('Dot 在同一连接下重开即有预览，刷新等新快照，关闭页面后收到账号变更立即清空', () async {
+    const enabled = {
+      'kind': 'status',
+      'data': {
+        'connected': true,
+        'dot': {'enabled': true, 'available': true},
+      },
+    };
+    await event(enabled);
+    await waitFor(() => w.dotAvailable);
+    w.openDot();
+    final first = w.dot!..setVisible(true);
+    await waitFor(() => !first.syncing);
+    expect(first.messages!.single.text, '模拟回复');
+    w.closeDot();
+    expect(first.messages, isNull);
+    expect(dotStreams, hasLength(1));
+
+    // 不让出事件循环，验证在第二条 HTTP 连接尚未到达模拟主机时就能阅读。
+    w.openDot();
+    final second = w.dot!..setVisible(true);
+    expect(second.hasLease, isFalse);
+    expect(second.showingCached, isTrue);
+    expect(second.messages!.single.text, '模拟回复');
+    expect(dotStreams, hasLength(1));
+    await waitFor(() => !second.syncing);
+    expect(second.showingCached, isFalse);
+    second.refresh();
+    expect(second.showingCached, isTrue);
+    expect(second.messages!.single.text, '模拟回复');
+    await waitFor(() => !second.syncing);
+    expect(dotStreams, hasLength(3));
+    w.closeDot();
+    // 用同一主事件流的下一条状态作为屏障，确保先处理完 clear 通知。
+    await event({'kind': 'codex-info-invalidated', 'clear': true});
+    await event({
+      'kind': 'status',
+      'data': {...object(enabled['data']), 'revision': 99},
+    });
+    await waitFor(() => w.status['revision'] == 99);
+    w.openDot();
+    final third = w.dot!..setVisible(true);
+    expect(third.messages, isNull);
+    await waitFor(() => !third.syncing);
+    expect(third.messages!.single.text, '模拟回复');
+    expect(
+      prefs.getKeys().any((key) => prefs.get(key).toString().contains('模拟回复')),
+      isFalse,
+    );
   });
 
   test('未打开会话的完成事件更新侧栏和未读，重新打开不自动清除', () async {

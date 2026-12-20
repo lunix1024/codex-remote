@@ -29,6 +29,9 @@ use std::{
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 
+#[cfg(target_os = "macos")]
+mod dot_events;
+
 /// 网关只持有一条到桌面后端的连接，没有创建/结束 app-server 的权限。
 /// 监听器由启动入口提前绑定，确保端口冲突在打开桌面前被发现。
 pub struct Config {
@@ -40,6 +43,8 @@ pub struct Config {
 
 #[derive(Clone)]
 struct ApiState {
+    #[cfg(target_os = "macos")]
+    dot: Arc<crate::dot::Host>,
     auth: Arc<Auth>,
     bridge: Arc<Bridge>,
     operations: Arc<OperationStore>,
@@ -56,6 +61,14 @@ impl ApiState {
         let mut status = self.bridge.status().await;
         status["hostName"] = Value::String(self.host_name.clone());
         status["executionMode"] = Value::String("desktop-shared".into());
+        #[cfg(target_os = "macos")]
+        {
+            status["dot"] = self.dot.status().await;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            status["dot"] = json!({"enabled":false,"available":false,"canSend":false});
+        }
         status
     }
 }
@@ -159,6 +172,8 @@ fn download_response(body: Body, size: u64, path: &str) -> Result<Response> {
 /// SSE 每个连接使用独立有界队列；失去事件时要求重新读取快照，不补发写操作。
 async fn events(state: ApiState, session_cookie: String, timeline: bool) -> Response {
     let mut incoming = state.bridge.subscribe();
+    // 普通事件流只传开关和能力。即使客户端订阅所有代码线程，也看不到 Dot 内容。
+    let mut dot_preference = crate::dot::preference();
     let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     tokio::spawn(async move {
         let mut stopping = state.stopping.clone();
@@ -191,6 +206,7 @@ async fn events(state: ApiState, session_cookie: String, timeline: bool) -> Resp
                 _ = stopping.changed() => break,
                 _ = &mut session_changed => continue,
                 _ = heartbeat.tick() => continue,
+                _ = dot_preference.changed() => json!({"kind":"status","data":state.status().await}),
                 message = incoming.recv() => match message {
                     Ok(mut event) => {
                         if event["kind"] == "status" { event["data"] = state.status().await; }
@@ -279,6 +295,40 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
     }
     if path == "/api/status" && method == "GET" {
         return Ok(json_response(state.status().await));
+    }
+    #[cfg(target_os = "macos")]
+    if path == "/api/dot/events" && method == "GET" {
+        return dot_events::open(state, session_cookie).await;
+    }
+    #[cfg(target_os = "macos")]
+    if path == "/api/dot/send" && method == "POST" {
+        let data = body(request).await?;
+        // 读取请求体可能等待网络，不能只凭接收请求头时的登录状态授权发送。
+        if !state.auth.authenticated(&session_cookie).await || *state.stopping.borrow() {
+            return Err(AppError::new(401, "主机登录已失效。"));
+        }
+        let auth = state.auth.clone();
+        let current = session_cookie.clone();
+        let runtime = tokio::runtime::Handle::current();
+        return Ok(json_response(
+            state
+                .dot
+                .send(
+                    &session_cookie,
+                    field(&data, "lease")?,
+                    field(&data, "requestId")?,
+                    field(&data, "text")?,
+                    // 此回调只在 PTY 的阻塞线程里执行，输入前和提交前都要再次检查登录。
+                    move || runtime.block_on(auth.authenticated(&current)),
+                )
+                .await?,
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if path == "/api/dot/keepalive" && method == "POST" {
+        let id = field(&body(request).await?, "lease")?;
+        state.dot.renew(&session_cookie, &id)?;
+        return Ok(json_response(json!({"ok":true})));
     }
     if path == "/api/codex-info" && method == "GET" {
         return Ok(json_response(state.bridge.codex_info().await?));
@@ -847,6 +897,8 @@ pub async fn run_with_host_ready(
     let (manager, maintenance) =
         crate::uploads::UploadManager::start(uploads.clone(), bridge.clone());
     let state = ApiState {
+        #[cfg(target_os = "macos")]
+        dot: crate::dot::Host::new(attached.binary),
         auth,
         bridge: bridge.clone(),
         operations,

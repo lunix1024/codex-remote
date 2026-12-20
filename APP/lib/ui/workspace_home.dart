@@ -50,6 +50,8 @@ class _ThreadListState extends State<ThreadList> {
   void _select(_Tab target) {
     if (target == tab) return;
     FocusManager.instance.primaryFocus?.unfocus();
+    // 宽屏切到主机或设置等其他标签时，不能让已隐藏入口的 Dot 还在读消息。
+    w.closeDot();
     setState(() => tab = target);
     if (target == _Tab.settings) unawaited(w.codexInfo.refresh());
   }

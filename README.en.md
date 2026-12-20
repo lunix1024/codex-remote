@@ -129,6 +129,14 @@ On **macOS**, closing the window or selecting **收起到菜单栏** (Hide to me
 | **保存并重启服务** (Save and restart service) | Saves settings and restarts the host service; the phone disconnects briefly | Codex App and tasks continue |
 | **确认重启** (Confirm restart) during repair or update | Closes and reopens Codex App | **May interrupt tasks; confirm when idle** |
 
+### Send and receive Dot messages on a Mac host (experimental)
+
+In the Mac host's preferences, turn on **允许远程查看 Dot** (Allow remote viewing of Dot). To send text, also enable **允许远程发送 Dot 消息** (Allow remote sending of Dot messages). Select **Dot** next to the host name on the client's Conversations screen to open the main chat and follow replies live. Reopen the chat after changing permissions.
+
+Both settings are off by default. **Enabling sending lets anyone who can sign in to the host send messages to Dot on your behalf.** Turning off viewing also revokes sending. Only one client can open Dot at a time. Opening the chat may mark messages as read. The app syncs recent text visible in the terminal until you leave the chat or put the app in the background. If the send result is unclear, check the conversation first. The app never resends automatically.
+
+The bundled Codex must support `tui_dots`, and the signed-in account must have access to Dot. No separate CLI installation or login is needed.
+
 ### Attachment management
 
 When the Mac or Windows host service is ready, open **设置 → 附件管理** (Settings → Attachment management) to see the number and total size of files uploaded by clients to this computer. Select **刷新** to update the totals or **打开文件夹** to open the host’s `.runtime/uploads` directory.

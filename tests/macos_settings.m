@@ -2,6 +2,21 @@
 #import "../src/host_macos.m"
 
 static NSDictionary *pollReply;
+// 记录本地开关发给服务的值，不连接 Codex，也不访问任何真实对话。
+static bool dotEnabled, dotSendEnabled;
+void cr_set_dot_enabled(bool enabled) {
+    NSCAssert(enabled || !dotSendEnabled, @"关闭查看前必须先撤销发送权限");
+    dotEnabled = enabled;
+}
+void cr_set_dot_send_enabled(bool enabled) {
+    NSCAssert(!enabled || dotEnabled, @"开启发送前必须先恢复查看权限");
+    dotSendEnabled = enabled;
+}
+
+static void toggleDot(NSSwitch *control, BOOL on) {
+    control.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    [control sendAction:control.action to:control.target];
+}
 
 char *cr_request(const char *json) {
     if (strstr(json, "\"poll\"")) {
@@ -30,8 +45,31 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
 @implementation RemoteController (SettingsTest)
 - (void)checkSettings {
     self.version = @"test";
+    // Rust 测试为每次执行生成独立的程序名，其偏好域与正式应用及并发测试隔离。
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults removeObjectForKey:CRDotEnabledKey];
+    [defaults removeObjectForKey:CRDotSendEnabledKey];
+    cr_restore_dot_permissions();
+    NSAssert(!dotEnabled && !dotSendEnabled, @"新安装后 Dot 不应默认开放");
+    [defaults setBool:YES forKey:CRDotEnabledKey];
+    cr_restore_dot_permissions();
+    NSAssert(dotEnabled && !dotSendEnabled, @"升级时原有的查看权限不能扩大发送权限");
+    [defaults setObject:@1 forKey:CRDotSendEnabledKey];
+    cr_restore_dot_permissions();
+    NSAssert(dotEnabled && !dotSendEnabled, @"数字不应被当成发送授权");
+    // 模拟上次明确开启过两项权限后的冷启动。回调会检查每一步的授权顺序。
+    dotEnabled = false;
+    [defaults removeObjectForKey:CRDotSendEnabledKey];
+    [defaults setBool:YES forKey:CRDotSendEnabledKey];
+    cr_restore_dot_permissions();
+    NSAssert(dotEnabled && dotSendEnabled, @"有效的发送授权未恢复");
+    [defaults setObject:@"YES" forKey:CRDotEnabledKey];
+    cr_restore_dot_permissions();
+    NSAssert(!dotEnabled && !dotSendEnabled && !dotPreference(CRDotSendEnabledKey),
+             @"查看授权无效时还应清除旧的发送授权");
     [self buildWindow];
     [self checkQrVisibility];
+    [self checkDotAccess];
     NSView *root = _window.contentView;
     NSArray *sizes = @[[NSValue valueWithSize:root.bounds.size],
                        [NSValue valueWithSize:_window.contentMinSize],
@@ -71,6 +109,70 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
                  @"%@ 被纵向拉伸，文字会偏离中心", input.accessibilityLabel);
     }
     [self checkDraft];
+}
+
+- (void)checkDotLabel:(NSSwitch *)control {
+    // 两项风险说明都必须在页面中完整可见，不能仅依靠辅助功能朗读或鼠标悬停。
+    NSTextField *detail = nil;
+    for (NSView *view in _prefs.subviews) {
+        if ([view isKindOfClass:NSTextField.class] &&
+            [((NSTextField *)view).stringValue isEqual:control.accessibilityHelp]) {
+            detail = (NSTextField *)view;
+            break;
+        }
+    }
+    NSAssert(detail && NSContainsRect(_prefs.bounds, detail.frame) && NSContainsRect(_prefs.bounds, control.frame) &&
+             !NSIntersectsRect(detail.frame, control.frame) &&
+             [detail.cell cellSizeForBounds:detail.bounds].height <= NSHeight(detail.frame),
+             @"Dot 说明被截断或遮挡");
+}
+
+- (void)checkViewing:(BOOL)viewing sending:(BOOL)sending {
+    NSAssert(dotEnabled == viewing && dotSendEnabled == sending &&
+             dotPreference(CRDotEnabledKey) == viewing && dotPreference(CRDotSendEnabledKey) == sending,
+             @"运行时与保存的 Dot 权限不一致");
+    NSAssert((_dotAccess.state == NSControlStateValueOn) == viewing &&
+             (_dotSendAccess.state == NSControlStateValueOn) == sending && _dotSendAccess.enabled == viewing,
+             @"Dot 开关未反映当前授权");
+}
+
+- (void)checkDotAccess {
+    [self showPage:CRPreferences];
+    NSAssert(_dotAccess.enabled && [_dotAccess.accessibilityLabel isEqual:@"允许远程查看 Dot"] &&
+             [_dotAccess.accessibilityHelp containsString:@"所有客户端"] &&
+             [_dotAccess.accessibilityHelp containsString:@"已读"], @"Dot 查看开关或权限说明缺失");
+    NSAssert([_dotSendAccess.accessibilityLabel isEqual:@"允许远程发送 Dot 消息"] &&
+             [_dotSendAccess.accessibilityHelp containsString:@"所有设备"] &&
+             [_dotSendAccess.accessibilityHelp containsString:@"代表你"], @"Dot 发送开关或权限说明缺失");
+    [self checkDotLabel:_dotAccess];
+    [self checkDotLabel:_dotSendAccess];
+    NSDictionary *previous = _state;
+    [self checkViewing:NO sending:NO];
+    // 即使收到了已禁用控件的迟到事件，也不允许单独开启发送。
+    _dotSendAccess.state = NSControlStateValueOn;
+    [self dotAccessChanged:_dotSendAccess];
+    [self checkViewing:NO sending:NO];
+    // 旧值如果是数字 1，用户明确点击开关后也必须保存为布尔值，
+    // 否则本次运行看似开启，下一次启动却会把数字视为无效授权。
+    [NSUserDefaults.standardUserDefaults setObject:@1 forKey:CRDotEnabledKey];
+    toggleDot(_dotAccess, YES);
+    [self checkViewing:YES sending:NO];
+    [NSUserDefaults.standardUserDefaults setObject:@1 forKey:CRDotSendEnabledKey];
+    toggleDot(_dotSendAccess, YES);
+    cr_restore_dot_permissions();
+    [self checkViewing:YES sending:YES];
+    toggleDot(_dotSendAccess, NO);
+    [self checkViewing:YES sending:NO];
+    toggleDot(_dotSendAccess, YES);
+    toggleDot(_dotAccess, NO);
+    [self checkViewing:NO sending:NO];
+    toggleDot(_dotAccess, YES);
+    cr_restore_dot_permissions();
+    [self checkViewing:YES sending:NO];
+    toggleDot(_dotAccess, NO);
+    NSAssert(_state == previous && _page == CRPreferences, @"变更 Dot 权限不应重启服务或切换页面");
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:CRDotEnabledKey];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:CRDotSendEnabledKey];
 }
 
 // 对同一块画面取样，验证地址改变时遮罩下确实没有绘出码点。避开中央锁、文字和四角线。

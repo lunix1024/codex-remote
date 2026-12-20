@@ -111,6 +111,9 @@ pub struct Bridge {
     write_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// 账户或额度通知使在途快照失效，不让旧账户的读取结果越过变更事件。
     codex_info_revision: AtomicU64,
+    // Dot 只需知道登录身份发生变化。独立信号避免普通代码事件和额度更新中断阅读。
+    #[cfg(target_os = "macos")]
+    account_change: tokio::sync::watch::Sender<()>,
 }
 
 impl Bridge {
@@ -132,6 +135,8 @@ impl Bridge {
             project_creation: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             codex_info_revision: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            account_change: tokio::sync::watch::channel(()).0,
         });
         let weak = Arc::downgrade(&result);
         tokio::spawn(async move {
@@ -177,6 +182,10 @@ impl Bridge {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn account_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.account_change.subscribe()
     }
     async fn write_gate(&self, id: &str) -> Arc<Mutex<()>> {
         self.write_locks
@@ -324,6 +333,10 @@ impl Bridge {
             return;
         }
         if method == "account/rateLimits/updated" || method == "account/updated" {
+            #[cfg(target_os = "macos")]
+            if method == "account/updated" {
+                self.account_change.send_replace(());
+            }
             self.codex_info_revision.fetch_add(1, Ordering::SeqCst);
             // 通知只表达失效，不把稀疏额度、账户信息和凭据直接广播给手机。
             self.emit(json!({"kind":"codex-info-invalidated","clear":method == "account/updated"}));
