@@ -168,6 +168,56 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('首次进入会话弹出键盘时输入栏紧贴键盘，收起再打开位置一致', (tester) async {
+    final w = await mount(tester);
+    // 让列表中的会话可发送，初次打开时仍走真实的选择、取详情和焦点处理流程。
+    w.threads.firstWhere((t) => t['id'] == 'c').addAll({
+      'managed': true,
+      'controlTarget': 'shared',
+      'capabilities': {'send': true},
+    });
+    w.sessionOptions = {'models': []};
+    addTearDown(tester.view.resetViewInsets);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetPadding);
+    tester.view.viewPadding = const FakeViewPadding(top: 36, bottom: 24);
+    tester.view.padding = tester.view.viewPadding;
+    await tester.tap(find.byKey(const ValueKey('thread:c')));
+    await tester.pump();
+    final field = find.byType(TextField).last;
+    final send = find.byTooltip('发送消息');
+    final screen =
+        tester.view.physicalSize.height / tester.view.devicePixelRatio;
+    final rest = tester.getBottomLeft(send).dy;
+    // 首次弹出时输入法可能先报告工具栏高度，面板就绪后才给出完整高度；
+    // 再次弹出则可能一步到位。两种路径下输入栏都应紧跟每次上报的位置。
+    for (final heights in [
+      [64.0, 160.0, 320.0],
+      [320.0],
+    ]) {
+      await tester.tap(field);
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+      tester.view.padding = const FakeViewPadding(top: 36);
+      for (final height in heights) {
+        tester.view.viewInsets = FakeViewPadding(bottom: height);
+        await tester.pump(const Duration(milliseconds: 32));
+        // 测量最下面的发送行。紧凑模式留 6dp 外距、4dp 内距和 1dp 边框。
+        expect(
+          screen - height - tester.getBottomLeft(send).dy,
+          closeTo(11, 1),
+          reason: '键盘高度序列 $heights，当前高度 $height',
+        );
+      }
+      tester.testTextInput.hide();
+      tester.view.resetViewInsets();
+      tester.view.padding = tester.view.viewPadding;
+      await tester.pumpAndSettle();
+      expect(tester.getBottomLeft(send).dy, closeTo(rest, 1));
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('项目、搜索、归档和外观使用真实底部导航，返回逐级生效', (tester) async {
     final w = await mount(tester);
     await tester.tap(find.text('项目'));

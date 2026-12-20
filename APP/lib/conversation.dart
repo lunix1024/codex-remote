@@ -342,9 +342,12 @@ class _ConversationState extends State<Conversation> {
     ];
     return LayoutBuilder(
       builder: (context, constraints) {
+        // Scaffold 已按键盘高度压缩正文，并清除了传给子树的底部 viewInsets。
+        // 约束变化时从当前窗口判断是否切换紧凑布局，避免首次弹出时仍保留常规间距。
+        // 这里只判断可见性，实际避让仍由 Scaffold 统一处理，防止重复抬高输入栏。
         final compact =
             constraints.maxHeight < 520 ||
-            MediaQuery.viewInsetsOf(context).bottom > 0;
+            View.of(context).viewInsets.bottom > 0;
         final pending = w.requests
             .where((r) => r['status'] != 'resolved')
             .toList();

@@ -4,17 +4,21 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import java.io.File
 import java.util.UUID
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
-// 网络及会话权限判断仍在 Dart/主机端；原生层只负责系统附件选择、私有缓存复制与另存为。
+// 网络及会话权限判断仍在 Dart/主机端；原生层处理窗口适配和系统文件操作。
 class MainActivity : FlutterActivity() {
     private val saveRequest = 4101
     private var pendingResult: MethodChannel.Result? = null
@@ -23,6 +27,31 @@ class MainActivity : FlutterActivity() {
     private val pickRequest = 4102
     private var pendingPickerResult: MethodChannel.Result? = null
     private var pickingImages = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+
+        // Android 11 起 FlutterView 会在输入法动画结束时重放起始阶段缓存的窗口边距。
+        // 输入法首次加载期间若又修正了面板高度，缓存值可能已过期，导致输入栏停在半途。
+        // 只监听父容器并继续向下分发，保留 FlutterView 自己的逐帧动画和焦点处理。
+        val content = findViewById<View>(android.R.id.content) ?: return
+        content.setWindowInsetsAnimationCallback(object : WindowInsetsAnimation.Callback(
+            WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE
+        ) {
+            override fun onProgress(
+                insets: WindowInsets,
+                runningAnimations: MutableList<WindowInsetsAnimation>
+            ): WindowInsets = insets
+
+            override fun onEnd(animation: WindowInsetsAnimation) {
+                if (animation.typeMask and WindowInsets.Type.ime() != 0) {
+                    // 请求下一次布局按系统最新状态重新分发，收起或快速重开时也不沿用旧高度。
+                    content.requestApplyInsets()
+                }
+            }
+        })
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
