@@ -121,6 +121,9 @@ class _DotConversationState extends State<DotConversation>
       children: [
         Row(
           children: [
+            // Windows 的紧凑图标按钮只有 40 高，缓存提示需要 48。
+            // 矮窗口始终保留相同的最小标题高度，避免刷新前后正文上下跳动。
+            if (compact) const SizedBox(height: kMinInteractiveDimension),
             IconButton(
               tooltip: widget.wide ? '关闭 Dot 对话' : '返回会话列表',
               icon: Icon(widget.wide ? Icons.close : Icons.arrow_back_rounded),
@@ -144,7 +147,7 @@ class _DotConversationState extends State<DotConversation>
                           Flexible(
                             flex: 2,
                             child: SizedBox(
-                              height: 48,
+                              height: kMinInteractiveDimension,
                               child: FittedBox(
                                 fit: BoxFit.scaleDown,
                                 child: _DotStatus(session: session),
