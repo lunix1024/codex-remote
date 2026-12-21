@@ -191,14 +191,11 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
         @"link":@"demo-one", @"qr":[first base64EncodedStringWithOptions:0]} mutableCopy];
     pollReply = ready;
     [self poll:nil];
-    NSAssert(!_join.hidden && !_qr.hidden && _qr.enabled && _qr.image && !_zoom.hidden &&
-             !_qrEye.hidden && [_qrEye.accessibilityLabel isEqual:@"隐藏二维码"], @"首次应能扫码和放大");
-    NSColor *shown = [self qrSample];
-    [_qrEye performClick:nil];
+    // 首次就绪只能看到可点击的遮罩。放大按钮不能响应，主按钮也不能直接打开大图。
+    NSAssert(!_join.hidden && !_qr.hidden && _qr.enabled && !_qr.image && !_qrEye.hidden &&
+             [_qr.accessibilityLabel isEqual:@"显示二维码"] && [_qrEye.accessibilityLabel isEqual:@"显示二维码"] &&
+             _zoom.hidden && !_zoom.enabled, @"首次就绪应隐藏二维码并允许点击显示");
     NSColor *covered = [self qrSample];
-    NSAssert(![shown isEqual:covered] && !_qr.hidden && !_qr.image && !_qr.enabled &&
-             _zoom.hidden && !_zoom.enabled && [_qrEye.accessibilityLabel isEqual:@"显示二维码"],
-             @"闭眼后应清空可放大的图片并显示遮罩");
     ready[@"index"] = @1;
     ready[@"link"] = @"demo-two";
     ready[@"qr"] = [second base64EncodedStringWithOptions:0];
@@ -206,13 +203,32 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
     [self showPage:CRPreferences];
     [self poll:nil];
     [self showPage:CRConnection];
-    NSAssert([covered isEqual:[self qrSample]] && !_qr.image && !_qr.enabled && _zoom.hidden,
+    NSAssert([covered isEqual:[self qrSample]] && !_qr.image && _qr.enabled && _zoom.hidden,
              @"切换地址、页面或出现更新提示不应自动揭开遮罩");
     NSAssert(!NSIntersectsRect(_qr.frame, _qrEye.frame) && NSContainsRect(_join.bounds, _qrEye.frame) &&
              NSMinY(_qrEye.frame) == NSMinY(_qr.frame) && NSMinX(_qrEye.frame) == NSMinX(_zoom.frame),
              @"眼睛应跟随扫码框右上角，不应遮挡二维码");
     NSAssert([_link isEqual:@"demo-two"] && _copyLink.enabled && _addresses.enabled,
              @"闭眼不应影响地址选择和复制目标");
+    [_qr performClick:nil];
+    NSAssert(_qr.enabled && !_zoom.hidden && _zoom.enabled && _qr.action == @selector(enlarge:) &&
+             [_qrEye.accessibilityLabel isEqual:@"隐藏二维码"] &&
+             NSEqualSizes(_qr.image.size, [[NSImage alloc] initWithData:second].size),
+             @"点击遮罩应直接显示切换后的新码，再次点击才放大");
+
+    // 已显示时切回原地址，必须同步换图，不能退回遮罩，也不能继续展示旧链接。
+    ready[@"index"] = @0;
+    ready[@"link"] = @"demo-one";
+    ready[@"qr"] = [first base64EncodedStringWithOptions:0];
+    [ready removeObjectForKey:@"update"];
+    [self poll:nil];
+    NSAssert(![covered isEqual:[self qrSample]] && !_zoom.hidden && _zoom.enabled &&
+             [_link isEqual:@"demo-one"] && NSEqualSizes(_qr.image.size, [[NSImage alloc] initWithData:first].size),
+             @"二维码显示期间切换地址应立即显示新地址的二维码");
+    [_qrEye performClick:nil];
+    NSAssert([covered isEqual:[self qrSample]] && !_qr.image && _qr.enabled && _zoom.hidden &&
+             !_zoom.enabled && [_qrEye.accessibilityLabel isEqual:@"显示二维码"],
+             @"眼睛应重新遮住二维码并清空图片，遮罩仍可点击");
     pollReply = @{@"phase":@"stopped"};
     [self poll:nil];
     NSAssert(_join.hidden && !_qr.image && _qrEye.hidden, @"停止服务时没有撤下扫码入口");
@@ -221,11 +237,12 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
     NSAssert(!_qr.image && !_qrEye.hidden && _zoom.hidden, @"重启服务不应自动显示新码");
     [_qrEye performClick:nil];
     NSAssert(_qr.enabled && !_zoom.hidden && _zoom.enabled &&
-             NSEqualSizes(_qr.image.size, [[NSImage alloc] initWithData:second].size),
+             NSEqualSizes(_qr.image.size, [[NSImage alloc] initWithData:first].size),
              @"睁眼后应恢复当前地址的二维码和放大入口");
     ready[@"qr"] = @"";
     [self poll:nil];
-    NSAssert(_qr.hidden && _qrEye.hidden && _zoom.hidden && _copyLink.enabled, @"无码时只保留链接入口");
+    NSAssert(_qr.hidden && !_qr.enabled && _qrEye.hidden && _zoom.hidden && _copyLink.enabled,
+             @"无码时只保留链接入口");
     pollReply = nil;
 }
 

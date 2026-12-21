@@ -487,7 +487,7 @@ impl Window {
         if self.visual.page == visual::Page::QrCode {
             self.visual.navigate(visual::Page::Connection);
         }
-        self.visual.qr_message = "服务就绪后显示连接二维码".into();
+        self.visual.qr_message = "服务就绪后可查看连接二维码".into();
         self.sync_qr_controls();
         self.visual.copied_until = None;
         SetWindowTextW(self.copy, wide("复制连接链接").as_ptr());
@@ -666,13 +666,19 @@ impl Window {
         }
     }
 
-    /// 切换地址、收到新链接或点击眼睛都走同一条路径。尤其不能因为新码编码成功，
-    /// 就在闭眼时重新允许键盘聚焦或点击放大。地址选择和复制链接不依赖显隐状态。
+    /// 二维码生成成功后，遮罩和眼睛都可操作；显示二维码后才启用放大。
+    /// 切换地址和服务重启只刷新控件可用性，不能在编码成功或失败时改变用户的显隐选择。
     unsafe fn sync_qr_controls(&self) {
-        let visible = self.visual.visible_qr().is_some();
-        for id in [QR, QR_ZOOM] {
-            EnableWindow(GetDlgItem(self.hwnd, id as i32), visible as i32);
+        for id in [QR, QR_TOGGLE] {
+            EnableWindow(
+                GetDlgItem(self.hwnd, id as i32),
+                self.visual.qr.is_some() as i32,
+            );
         }
+        EnableWindow(
+            GetDlgItem(self.hwnd, QR_ZOOM as i32),
+            self.visual.visible_qr().is_some() as i32,
+        );
         InvalidateRect(GetDlgItem(self.hwnd, QR as i32), null(), 0);
     }
 
@@ -899,25 +905,13 @@ impl Window {
                 address::back(self)
             }
             // 收起到托盘后页面仍是连接首页。忽略滞后的按钮消息，避免恢复窗口时意外露出二维码。
-            QR_TOGGLE | QR_ZOOM | QR if IsWindowVisible(self.hwnd) == 0 => {}
-            QR_TOGGLE
-                if self.visual.page == visual::Page::Connection
-                    && self.connection_ready()
-                    && self.visual.qr.is_some() =>
+            QR_TOGGLE | QR_ZOOM | QR
+                if IsWindowVisible(self.hwnd) != 0 && self.connection_ready() =>
             {
-                self.visual.qr_hidden = !self.visual.qr_hidden;
-                self.sync_qr_controls();
-                self.layout();
-            }
-            // 除了禁用控件，还要拦住闭眼前已排队的放大命令，防止绕过遮罩进入大图页。
-            QR | QR_ZOOM if self.connection_ready() && self.visual.visible_qr().is_some() => {
-                match self.visual.page {
-                    visual::Page::Connection => self.visual.navigate(visual::Page::QrCode),
-                    visual::Page::QrCode if command == QR => {
-                        self.visual.navigate(visual::Page::Connection)
-                    }
-                    _ => return,
+                if !self.visual.activate_qr(command) {
+                    return;
                 }
+                self.sync_qr_controls();
                 self.layout();
                 // 独立的放大按钮在大图页已经隐藏，把焦点交给可点击返回的二维码。
                 if command == QR_ZOOM {
@@ -1838,8 +1832,8 @@ mod tests {
     }
 
     #[test]
-    fn hidden_qr_withholds_updated_code_until_revealed() {
-        // 纯状态测试也在无交互桌面的构建机运行。绘制和放大共用 visible_qr 这一出口。
+    fn qr_starts_hidden_and_keeps_visibility_when_links_change() {
+        // 纯状态测试也在无交互桌面的构建机运行，覆盖遮罩、眼睛、放大入口的实际分支。
         let mut visual = visual::VisualState::default();
         let code = |token: &str| {
             codex_remote::connection_qr::ConnectionQr::new(&format!(
@@ -1847,14 +1841,39 @@ mod tests {
             ))
             .unwrap()
         };
+        for command in [QR, QR_TOGGLE, QR_ZOOM] {
+            assert!(!visual.activate_qr(command), "尚无有效码时不能修改显示偏好");
+        }
         visual.qr = Some(code("first"));
-        assert!(visual.visible_qr().is_some());
-        visual.qr_hidden = true;
         assert!(visual.visible_qr().is_none());
         visual.qr = Some(code("second"));
         assert!(visual.visible_qr().is_none());
-        visual.qr_hidden = false;
+        assert!(!visual.activate_qr(QR_ZOOM));
+        assert!(visual.activate_qr(QR));
+        assert!(visual.page == visual::Page::Connection);
         assert!(visual.visible_qr().is_some());
+        visual.qr = Some(code("third"));
+        assert!(visual.visible_qr().is_some());
+        assert!(visual.activate_qr(QR));
+        assert!(visual.page == visual::Page::QrCode);
+        assert!(!visual.activate_qr(QR_TOGGLE));
+        assert!(visual.activate_qr(QR));
+        assert!(visual.page == visual::Page::Connection);
+
+        // 服务重启会先撤下旧码，再收到带新口令的链接；同一窗口保留显隐偏好。
+        visual.qr = None;
+        assert!(visual.visible_qr().is_none());
+        assert!(!visual.activate_qr(QR_TOGGLE));
+        visual.qr = Some(code("restarted"));
+        assert!(visual.visible_qr().is_some());
+        assert!(visual.activate_qr(QR_TOGGLE));
+        assert!(visual.visible_qr().is_none());
+        assert!(!visual.activate_qr(QR_ZOOM));
+        assert!(visual.activate_qr(QR_TOGGLE));
+        assert!(visual.visible_qr().is_some());
+        assert!(visual.activate_qr(QR_ZOOM));
+        assert!(visual.page == visual::Page::QrCode);
+        assert!(visual::VisualState::default().qr_hidden);
     }
 
     #[test]
@@ -1899,12 +1918,16 @@ mod tests {
                 window.visual.qr.is_some(),
                 "就绪后必须生成当前局域网地址的二维码"
             );
+            assert!(
+                window.visual.visible_qr().is_none(),
+                "首次就绪默认遮住二维码"
+            );
             SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
             window.select_link();
             assert!(window.visual.qr.is_some(), "选择本机地址也应生成对应二维码");
             assert!(text(window.link).contains("127.0.0.1"));
             assert_ne!(IsWindowEnabled(GetDlgItem(window.hwnd, QR as i32)), 0);
-            // 已有二维码后才收到的账号提示不能重选网络地址、隐藏二维码或唤起托盘窗口。
+            // 已有二维码后才收到的账号提示不能重选网络地址、更改显隐或唤起托盘窗口。
             let message = "启动时账号检查超时。\n请检查网络和代理，在 ChatGPT 新建窗口。";
             window
                 .sender
@@ -1940,33 +1963,48 @@ mod tests {
             let eye = GetDlgItem(window.hwnd, QR_TOGGLE as i32);
             let zoom = GetDlgItem(window.hwnd, QR_ZOOM as i32);
             assert_ne!(IsWindowVisible(eye), 0);
+            assert_eq!(text(eye), "显示二维码");
+            assert_eq!(text(qr), "点击显示二维码");
+            assert_ne!(IsWindowEnabled(qr), 0);
+            assert_eq!(IsWindowVisible(zoom), 0);
+            assert_eq!(IsWindowEnabled(zoom), 0);
+            window.command(QR);
+            assert!(window.visual.page == visual::Page::Connection);
+            assert!(window.visual.visible_qr().is_some());
+            assert_eq!(text(qr), "点击放大连接二维码");
             assert_eq!(text(eye), "隐藏二维码");
             assert!(matches!(
                 visual::button_icon(QR_TOGGLE, eye),
                 Some(icons::Icon::Eye)
             ));
             assert_ne!(IsWindowVisible(zoom), 0);
+            SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
+            window.select_link();
+            assert!(text(window.link).contains("127.0.0.1"));
+            assert!(window.visual.visible_qr().is_some(), "显示时切换地址仍显示");
+            assert_ne!(IsWindowEnabled(zoom), 0);
             window.command(QR_TOGGLE);
             assert_eq!(text(eye), "显示二维码");
             assert!(matches!(
                 visual::button_icon(QR_TOGGLE, eye),
                 Some(icons::Icon::EyeClosed)
             ));
-            assert_eq!(text(qr), "二维码已隐藏");
-            assert_eq!(IsWindowEnabled(qr), 0);
+            assert_eq!(text(qr), "点击显示二维码");
+            assert_ne!(IsWindowEnabled(qr), 0);
             assert_eq!(IsWindowVisible(zoom), 0);
-            SendMessageW(window.combo, CB_SETCURSEL, 0, 0);
+            SendMessageW(window.combo, CB_SETCURSEL, 1, 0);
             window.select_link();
-            assert!(text(window.link).contains("127.0.0.1"));
+            assert!(text(window.link).contains("192.168.1.100"));
             assert_ne!(IsWindowEnabled(window.copy), 0);
             assert!(window.visual.visible_qr().is_none());
-            for id in [QR, QR_ZOOM] {
-                assert_eq!(IsWindowEnabled(GetDlgItem(window.hwnd, id as i32)), 0);
-                window.command(id);
-                assert!(window.visual.page == visual::Page::Connection);
-            }
+            assert_eq!(IsWindowEnabled(zoom), 0);
+            window.command(QR_ZOOM);
+            assert!(window.visual.page == visual::Page::Connection);
+            assert!(window.visual.visible_qr().is_none());
             window.command(SETTINGS);
             assert_eq!(IsWindowVisible(eye), 0);
+            window.command(QR);
+            assert!(window.visual.visible_qr().is_none());
             window.command(DARK);
             window.command(HOME);
             assert_eq!(text(eye), "显示二维码");
@@ -2014,6 +2052,8 @@ mod tests {
             std::fs::create_dir_all(&directory).unwrap();
             window.hide();
             assert_eq!(IsWindowVisible(window.hwnd), 0);
+            window.command(QR);
+            assert!(window.visual.visible_qr().is_none());
             window.command(QR_TOGGLE);
             window.command(SHOW_MESSAGE as usize);
             assert_ne!(IsWindowVisible(window.hwnd), 0);
@@ -2028,6 +2068,9 @@ mod tests {
             assert!(window.addresses.is_empty(), "停止时必须清空旧口令链接");
             assert!(window.visual.qr.is_none(), "停止时必须清除二维码");
             assert_eq!(IsWindowVisible(eye), 0);
+            for control in [qr, eye, zoom] {
+                assert_eq!(IsWindowEnabled(control), 0);
+            }
             // 停止请求后迟到的 Ready 不能把已停止的窗口重新标为就绪。
             window
                 .sender
@@ -2098,9 +2141,13 @@ mod tests {
                     fixture_command(hwnd, QR_TOGGLE);
                     // 进入消息循环后再模拟高位通知，避免初始化时的重入保护吞掉测试消息。
                     fixture_command(hwnd, QR_TOGGLE | ((BN_DOUBLECLICKED as usize) << 16));
-                    assert_eq!(IsWindowEnabled(GetDlgItem(hwnd, QR as i32)), 0);
+                    fixture_command(hwnd, QR | ((BN_DOUBLECLICKED as usize) << 16));
+                    let qr = GetDlgItem(hwnd, QR as i32);
+                    assert_ne!(IsWindowEnabled(qr), 0);
+                    assert_eq!(text(qr), "点击显示二维码");
                     screenshot(hwnd, &directory.join("host-gui-qr-hidden.png"));
-                    fixture_command(hwnd, QR_TOGGLE);
+                    fixture_command(hwnd, QR);
+                    assert_eq!(text(qr), "点击放大连接二维码");
                     fixture_command(hwnd, QR);
                     assert_eq!(text(GetDlgItem(hwnd, BACK as i32)), "返回连接首页");
                     screenshot(hwnd, &directory.join("host-gui-qr-expanded.png"));
@@ -2502,7 +2549,7 @@ mod tests {
                     assert_ne!(
                         IsWindowEnabled(GetDlgItem(hwnd, QR as i32)),
                         0,
-                        "回环地址也应显示二维码"
+                        "回环地址也应允许点击显示二维码"
                     );
                     screenshot(hwnd, &directory.join("host-gui-local-qr.png"));
                     sender.send(Event::UpdateAvailable).unwrap();

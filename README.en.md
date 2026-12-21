@@ -56,7 +56,7 @@ The universal Mac package includes Apple silicon and Intel builds. Testing so fa
 
 1. **Prepare the computer.** Initial sharing may require restarting Codex App. **If Codex is part of ChatGPT on your Mac, confirming a restart closes the entire ChatGPT application.** Finish or stop any running tasks first.
 2. **Start the host.** Double-click `codex-remote.exe` or `Codex Remote.app` and wait for **服务已就绪** (Service ready). The host asks for confirmation before restarting the desktop app. See [Connection states](#connection-states).
-3. **Choose an address.** On the same LAN, select the host's LAN address. For access from other networks, [we recommend Tailscale or EasyTier](#phone-and-remote-access). Select the host's virtual IPv4 address once both devices are connected. The QR code updates with the address. Click it to enlarge.
+3. **Choose an address.** On the same LAN, select the host's LAN address. For access from other networks, [we recommend Tailscale or EasyTier](#phone-and-remote-access). Select the host's virtual IPv4 address once both devices are connected. Click **点击显示二维码** (Show QR code) to reveal the code, then click it again to enlarge.
 4. **Connect the client.** On Android, tap **扫码连接** (Scan to connect) and scan the QR code in the host window. On Windows, paste the host link into **主机地址** (Host address) and click **连接主机** (Connect). The client remembers the computer and tries to reconnect on the next launch.
 
 To add another computer, go to **主机 → 扫码添加** (Hosts → Scan to add). If already connected, verify the target and tap **连接并切换** (Connect and switch). To refresh a saved connection, select the host and tap **重新扫码** (Rescan).
@@ -115,7 +115,7 @@ Available controls depend on the host and the experimental Codex App server. Kee
 
 The left pane shows the computer name, service status, and service controls. The right pane shows the QR code, address selector, and **复制连接链接** (Copy link). Stopping the service hides the QR code. Select **启动服务** (Start service) to reconnect.
 
-Before sharing your screen, click the eye at the top right of the QR code to hide the code and disable zoom. Click it again to reveal the code. Changing the address or restarting the service keeps the code hidden. Quitting and reopening the host app shows it by default. You can still copy the link while the code is hidden. Keep the link private because it contains the access token.
+The QR code starts hidden each time you launch the host app. Click the scan area or the eye at its top right to reveal the code. Click the visible code to enlarge it, or click the eye to hide it again. Changing the address or restarting the service preserves your visibility choice. The code always reflects the selected address. You can still copy the link while the code is hidden. Keep the link private because it contains the access token.
 
 Select **设置** (Settings) in the upper right. In [偏好设置 (Preferences)](docs/assets/screenshots/host-preferences.png), choose light, [dark](docs/assets/screenshots/host-connection-dark.png), or system appearance, manage login startup, or quit. Use **连接配置** (Connection settings) to change the listen address, port, and password. Use [附件管理 (Attachment management)](#attachment-management) to review uploads and free disk space.
 

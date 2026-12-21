@@ -166,14 +166,13 @@ pub(in super::super) unsafe fn layout(w: &Window) {
             let qr_x = center - qr / 2;
             place(QR, qr_x, qr_y, qr, qr);
             if w.visual.qr.is_some() {
-                // 两个按钮都在取景框外，沿同一列对齐。眼睛独立于二维码控件，
-                // 所以禁用二维码放大后，仍可通过鼠标或键盘恢复显示。
+                // 遮罩与眼睛都能显示二维码。独立放大按钮仅在二维码可见时进入布局和 Tab 顺序。
                 let right = qr_x + qr + 8;
                 let hidden = w.visual.qr_hidden;
                 caption(
                     QR,
                     if hidden {
-                        "二维码已隐藏"
+                        QR_REVEAL_LABEL
                     } else {
                         "点击放大连接二维码"
                     },

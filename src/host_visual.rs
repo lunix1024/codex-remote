@@ -17,6 +17,9 @@ use windows_sys::Win32::{
     },
 };
 
+// 自绘遮罩与原生按钮的可访问名称保持一致，键盘和鼠标使用者都能了解下一步操作。
+const QR_REVEAL_LABEL: &str = "点击显示二维码";
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Page {
     #[default]
@@ -45,7 +48,7 @@ pub(super) struct VisualState {
     pub button_font: HFONT,
     pub field_brush: HBRUSH,
     pub qr: Option<ConnectionQr>,
-    // 显隐属于当前窗口，切换地址、主题、页面或重启服务都保留选择，新窗口默认睁眼。
+    // 显隐属于当前窗口。新窗口默认遮住访问口令，换地址、切页和重启服务只更新码的内容。
     pub qr_hidden: bool,
     pub qr_message: String,
     token: usize,
@@ -69,8 +72,8 @@ impl Default for VisualState {
             button_font: null_mut(),
             field_brush: null_mut(),
             qr: None,
-            qr_hidden: false,
-            qr_message: "服务就绪后显示连接二维码".into(),
+            qr_hidden: true,
+            qr_message: "服务就绪后可查看连接二维码".into(),
             token: 0,
             started: Instant::now(),
         }
@@ -81,6 +84,24 @@ impl VisualState {
     /// 绘制和放大只取允许展示的码。闭眼期间仍可更新缓存，睁眼后直接显示最新选择。
     pub fn visible_qr(&self) -> Option<&ConnectionQr> {
         self.qr.as_ref().filter(|_| !self.qr_hidden)
+    }
+
+    /// 遮罩与二维码共用一个原生按钮。首次点击只揭开遮罩，下一次点击才进入大图。
+    /// 眼睛可双向切换；独立放大按钮可能在遮罩启用前已有消息排队，不能借此显示口令。
+    pub(super) fn activate_qr(&mut self, command: usize) -> bool {
+        if self.qr.is_none() {
+            return false;
+        }
+        match (self.page, command) {
+            (Page::Connection, QR_TOGGLE) => self.qr_hidden = !self.qr_hidden,
+            (Page::Connection, QR) if self.qr_hidden => self.qr_hidden = false,
+            (Page::Connection, QR | QR_ZOOM) if self.visible_qr().is_some() => {
+                self.navigate(Page::QrCode)
+            }
+            (Page::QrCode, QR) => self.navigate(Page::Connection),
+            _ => return false,
+        }
+        true
     }
 
     /// 切页不触发服务启停，退出配置前由控制器处理草稿。
@@ -229,8 +250,8 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     w.stop_button = button(w, STOP, "停止服务");
     button(w, HIDE, "收起到托盘");
     w.copy = button(w, COPY, "复制连接链接");
-    button(w, QR, "点击放大连接二维码");
-    button(w, QR_TOGGLE, "隐藏二维码");
+    button(w, QR, QR_REVEAL_LABEL);
+    button(w, QR_TOGGLE, "显示二维码");
     button(w, QR_ZOOM, "放大连接二维码");
     w.sync_qr_controls();
     button(w, HOME, "返回连接");
@@ -826,7 +847,7 @@ unsafe fn draw_qr_mask(item: &DRAWITEMSTRUCT, dpi: f32, font: HFONT) {
     let previous = SelectObject(dc, font);
     DrawTextW(
         dc,
-        wide("二维码已隐藏").as_ptr(),
+        wide(QR_REVEAL_LABEL).as_ptr(),
         -1,
         &mut label,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -905,7 +926,8 @@ unsafe fn draw_connection_qr(item: &DRAWITEMSTRUCT, scale: f32) {
         canvas.line(x, y, x, y + 24. * dy, 0x7863ff, 2.5);
     }
     drop(canvas);
-    if item.itemState & ODS_FOCUS != 0 && !visual.qr_hidden {
+    // 遮罩也可以通过 Tab 聚焦和空格激活，显隐两种状态均应标出当前焦点。
+    if item.itemState & ODS_FOCUS != 0 {
         let focus = RECT {
             left: rect.left + 1,
             top: rect.top + 1,

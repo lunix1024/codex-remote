@@ -257,15 +257,16 @@ typedef NS_ENUM(NSInteger, CRStyle) {
         case CRDanger: fg = danger(); break;
         case CRText: fg = muted(); break;
         case CRCode:
-            bg = self.enabled ? NSColor.whiteColor : pair(0xf5f4fd, 0x27253a);
-            border = self.enabled ? rgb(0xe5e5f0) : pair(0xe5e5f0, 0x434356);
+            // 遮罩本身也可点击。是否绘制码点仅取决于按钮当前是否持有图片。
+            bg = self.image ? NSColor.whiteColor : pair(0xf5f4fd, 0x27253a);
+            border = self.image ? rgb(0xe5e5f0) : pair(0xe5e5f0, 0x434356);
             break;
     }
     CGFloat radius = _style == CRCode ? 16 : 11;
     NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
                                                          xRadius:radius yRadius:radius];
     if (bg) {
-        // 隐藏时二维码按钮会禁用，但遮罩必须保持完全不透明。
+        // 二维码区域始终使用不透明底色，避免重新隐藏时透出先前的码点。
         [(self.enabled || _style == CRPrimary || _style == CRCode ? bg : [bg colorWithAlphaComponent:0.5]) setFill];
         [shape fill];
     }
@@ -277,7 +278,7 @@ typedef NS_ENUM(NSInteger, CRStyle) {
     }
     if (border) { [border setStroke]; [shape stroke]; }
     if (_style == CRCode) {
-        if (self.enabled) {
+        if (self.image) {
             [self.image drawInRect:NSInsetRect(b, 4, 4) fromRect:NSZeroRect
                 operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES
                 hints:@{NSImageHintInterpolation:@(NSImageInterpolationNone)}];
@@ -285,7 +286,7 @@ typedef NS_ENUM(NSInteger, CRStyle) {
             // 遮罩直接替代码点，复用外框和四角。按钮自身不再持有可被放大的图片。
             drawSymbol(symbol(@"lock", accent()), w / 2, h / 2 - 16, 28);
             NSDictionary *attrs = @{NSFontAttributeName:self.font, NSForegroundColorAttributeName:muted()};
-            NSString *message = @"二维码已隐藏";
+            NSString *message = @"点击显示二维码";
             CGFloat width = [message sizeWithAttributes:attrs].width;
             [message drawAtPoint:NSMakePoint(round((w - width) / 2), h / 2 + 10) withAttributes:attrs];
         }
@@ -462,9 +463,11 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _instruction = label(_join, NSZeroRect, @"打开手机 App，点击「扫码连接」",
         14, NSFontWeightRegular, muted());
     _instruction.alignment = NSTextAlignmentCenter;
-    _qr = [self add:_join title:@"" icon:nil style:CRCode action:@selector(enlarge:) frame:NSZeroRect];
+    // 仅新建窗口时默认隐藏。地址和服务状态会反复刷新，不能在刷新时重置用户的选择。
+    _qrMasked = YES;
+    _qr = [self add:_join title:@"" icon:nil style:CRCode action:@selector(toggleQr:) frame:NSZeroRect];
     _qr.imagePosition = NSImageOnly;
-    _qrEye = [self add:_join title:@"" icon:@"eye" style:CRSelected
+    _qrEye = [self add:_join title:@"" icon:@"closed-eye" style:CRSelected
         action:@selector(toggleQr:) frame:NSZeroRect];
     _zoom = [self add:_join title:@"" icon:@"arrow.up.right.and.arrow.down.left" style:CRText
         action:@selector(enlarge:) frame:NSZeroRect];
@@ -846,9 +849,13 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     BOOL visible = image && !_qrMasked;
     _qr.image = visible ? image : nil;
     _qr.hidden = _qrEye.hidden = !image;
-    _qr.enabled = _zoom.enabled = visible;
+    // 隐藏时扫码框只负责显示当前地址的二维码；再次点击才进入大图。
+    // 没有有效图片时两种操作都不可用，复制链接仍由连接状态独立控制。
+    _qr.enabled = image != nil;
+    _qr.action = _qrMasked ? @selector(toggleQr:) : @selector(enlarge:);
+    _zoom.enabled = visible;
     _zoom.hidden = !visible;
-    _qr.accessibilityLabel = _qrMasked ? @"二维码已隐藏" : @"放大连接二维码";
+    _qr.accessibilityLabel = _qrMasked ? @"显示二维码" : @"放大连接二维码";
     _qrEye.glyph = _qrMasked ? @"closed-eye" : @"eye";
     _qrEye.toolTip = _qrEye.accessibilityLabel = _qrMasked ? @"显示二维码" : @"隐藏二维码";
     _qrEye.needsDisplay = _qr.needsDisplay = YES;
