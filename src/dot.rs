@@ -41,6 +41,8 @@ mod host;
 #[cfg(target_os = "macos")]
 mod outbound;
 #[cfg(target_os = "macos")]
+mod reflow;
+#[cfg(target_os = "macos")]
 mod screen;
 #[cfg(target_os = "macos")]
 mod terminal;

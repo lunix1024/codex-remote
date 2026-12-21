@@ -257,32 +257,112 @@ pub(super) fn sending(lines: &[String]) -> bool {
     in_room(lines) && matches!(latest_receipt(history(lines)), Some((_, "Sending…")))
 }
 
-/// Codex 在 140 列宽屏上预留消息栏和右侧 4 列。只合并能填满可用列的连续文字，
-/// 保留段落、列表、缩进和空白行。屏幕没有原始 Markdown，也没有稳定的消息编号。
-fn body(rows: &[&str], gutter: usize) -> String {
+/// Codex 的 Markdown 渲染器按列表层级计算悬挂缩进。顶层编号即便有两位数，
+/// 续行仍缩进三列。无法从屏幕可靠区分的嵌套列表和代码块保留原样。
+fn list_indent(line: &str) -> usize {
+    if line.starts_with("• ") || line.starts_with("- ") {
+        2
+    } else if line
+        .split_once(". ")
+        .is_some_and(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    {
+        3
+    } else {
+        0
+    }
+}
+
+/// 140 列终端扣除左栏、分隔符和右侧 4 列后通常还剩 120 列。屏幕不提供原始
+/// Markdown，必须按上一条物理行的占用列数判断，不能拿已拼接的整段去比较。
+fn render(rows: &[&str], gutter: usize, speaker: &str) -> (String, Vec<usize>) {
     let width = COLUMNS.saturating_sub(gutter + 2 + 4);
+    let reply = speaker == "dot";
+    let mut uncertain = Vec::new();
     let mut text = String::new();
-    let mut previous = "";
-    for row in rows {
-        if !text.is_empty() {
-            let remaining = width.saturating_sub(previous.width());
-            let wrapped = !row.starts_with(' ')
-                && !previous.starts_with(' ')
-                && row.chars().next().is_some_and(|c| {
-                    remaining < unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
-                });
-            if !wrapped {
+    let mut previous: &str = "";
+    let mut indent = 0;
+    let mut mixed_link = false;
+    for (index, &row) in rows.iter().enumerate() {
+        let next = row.trim_start_matches(' ');
+        // 独占一行的网址也可能是独立段落，只有链接与文本混排时才启用按词还原。
+        let link =
+            reply && next.contains(' ') && (next.contains("https://") || next.contains("http://"));
+        // 只接受与当前列表标记完全对齐的续行。空行、下一项、额外缩进或独立
+        // 代码行都重新开始判断，防止把段落和代码吸进前一条列表项。
+        let candidate = !previous.is_empty()
+            && !next.is_empty()
+            && row.len() - next.len() == indent
+            && (indent > 0 || !previous.starts_with(' '))
+            && (!reply || list_indent(next) == 0);
+        let remaining = width.saturating_sub(previous.width());
+        let split_char = next
+            .chars()
+            .next()
+            .is_some_and(|c| remaining < unicode_width::UnicodeWidthChar::width(c).unwrap_or(0));
+        // 带链接的混排会把空格之间的一整段移到下一行，列表也可能按词折行。
+        // 只有原位置放不下“空格 + 首词”才补回一个空格。本人消息参与发送回显
+        // 核对，不能套用 Markdown 的推断规则，仍只拼接放不下一个字符的满行。
+        let word_overflows = reply
+            && candidate
+            && next
+                .split(' ')
+                .next()
+                .is_some_and(|word| word.width() + 1 > remaining);
+        let split_word = (indent > 0 || mixed_link || link) && word_overflows;
+        // 只为确实存在两种解释的断点请求第二次排版。普通短句、空行、缩进代码、
+        // 明确的下一项和本人回显都不会触发。没有下行的满行也无需复核。
+        if reply && candidate && (split_char || word_overflows) {
+            // 记录续行行号。同一条消息可能既有长段落又有代码，不能顺手改写其他行。
+            uncertain.push(index);
+        }
+        if candidate && (split_char || split_word) {
+            // 混排按空格切分，即便末词恰好占满本行也应保留词间空格。
+            // 纯文本的满行仍按字符拼接，避免在连续中文中间凭空插入空格。
+            if !split_char || mixed_link {
+                text.push(' ');
+            }
+            text.push_str(next);
+            mixed_link |= link;
+        } else {
+            if !text.is_empty() {
                 text.push('\n');
             }
+            text.push_str(row);
+            indent = if reply { list_indent(row) } else { 0 };
+            mixed_link = link;
         }
-        text.push_str(row);
         previous = row;
     }
     text.truncate(text.trim_end().len());
-    text
+    (text, uncertain)
 }
 
-pub(super) fn messages(lines: &[String]) -> Vec<Message> {
+/// 两种列宽共用完全相同的消息边界、回执过滤和身份校验。物理行只在本机内存中
+/// 比较，宽屏多露出的旧消息不能进入快照，也不能用作发送成功的凭据。
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Block {
+    pub raw: Message,
+    gutter: usize,
+}
+
+impl Block {
+    /// 仅在常规宽度调用，先给出可立即展示的结果。宽屏直接保留其原始物理行。
+    pub(super) fn display(&self) -> (Message, Vec<usize>) {
+        let rows: Vec<_> = self.raw.text.split('\n').collect();
+        let (text, uncertain) = render(&rows, self.gutter, &self.raw.speaker);
+        (
+            Message {
+                text,
+                speaker: self.raw.speaker.clone(),
+                time: self.raw.time.clone(),
+                mine: self.raw.mine,
+            },
+            uncertain,
+        )
+    }
+}
+
+pub(super) fn blocks(lines: &[String]) -> Vec<Block> {
     if !in_room(lines) {
         return Vec::new();
     }
@@ -309,13 +389,16 @@ pub(super) fn messages(lines: &[String]) -> Vec<Message> {
         if receipt.is_some_and(|(owner, _)| owner == index) {
             block.pop();
         }
-        let text = body(&block, gutter);
+        let text = block.join("\n").trim_matches('\n').to_owned();
         if !text.is_empty() {
-            output.push(Message {
-                time: time.to_owned(),
-                speaker: speaker.to_owned(),
-                text,
-                mine: speaker == "you",
+            output.push(Block {
+                gutter,
+                raw: Message {
+                    time: time.to_owned(),
+                    speaker: speaker.to_owned(),
+                    text,
+                    mine: speaker == "you",
+                },
             });
         }
     }
@@ -325,6 +408,35 @@ pub(super) fn messages(lines: &[String]) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn messages(lines: &[String]) -> Vec<Message> {
+        blocks(lines)
+            .iter()
+            .map(|block| block.display().0)
+            .collect()
+    }
+
+    fn body(rows: &[&str], gutter: usize, speaker: &str) -> String {
+        render(rows, gutter, speaker).0
+    }
+
+    #[test]
+    fn only_ambiguous_dot_boundaries_require_a_second_layout() {
+        let full = "中".repeat(60);
+        for rows in [
+            vec!["短句", "下一段"],
+            vec![&full, "", "下一段"],
+            vec![&full, "2. 下一项"],
+            vec![&full, "    缩进代码"],
+            vec![&full],
+        ] {
+            assert!(render(&rows, 14, "dot").1.is_empty());
+        }
+        assert!(render(&[&full, "本人消息"], 14, "you").1.is_empty());
+        assert_eq!(render(&[&full, "可能是手动分段"], 14, "dot").1, [1]);
+        let numbered = format!("1. {} AI", "x".repeat(112));
+        assert_eq!(render(&[&numbered, "   助手"], 14, "dot").1, [1]);
+    }
 
     // 按 192 × 140 的默认布局模拟粘贴后的画面。输入框向上扩展，光标始终停在
     // 第 189 行。状态和导航用固定的虚构文案，测试不依赖本机账号、路径或终端。
@@ -662,19 +774,116 @@ mod tests {
     }
 
     #[test]
+    fn rejoins_wrapped_numbered_dot_word() {
+        // 首行占 118 列，单个汉字刚好放得下，但放不下完整的“ 助手”。
+        let first = format!("1. {} AI", "x".repeat(112));
+        let rows = [first.as_str(), "   助手"];
+        assert_eq!(body(&rows, 14, "dot"), format!("{first} 助手"));
+        // 本人输入的相同文本不能发生改变，否则发送回显核对会失败。
+        assert_eq!(body(&rows, 14, "you"), rows.join("\n"));
+        // 恰好能容纳完整下一个词时，换行应当来自原文。
+        let shorter = format!("1. {} AI", "x".repeat(109));
+        let rows = [shorter.as_str(), "   助手"];
+        assert_eq!(body(&rows, 14, "dot"), rows.join("\n"));
+    }
+
+    #[test]
+    fn rejoins_wrapped_numbered_dot_replies() {
+        // 用虚构链接复现首行占 95 和 91 列的两个例子，避免将实际聊天内容留在测试里。
+        let first = format!("4. (https://example.org/{}) 帮助 AI", "a".repeat(62));
+        let second = format!(
+            "7. (https://example.org/{}) 为 Claude Code、Codex",
+            "b".repeat(44)
+        );
+        assert_eq!((first.width(), second.width()), (95, 91));
+        let lines = room(&[
+            &format!("    12:03 dot │ {first}"),
+            "              │    助手快速查找并整理最近发布的 30 条示例。",
+            &format!("              │ {second}"),
+            "              │    等工具提供示例数据，方便开发者在本地复现问题。",
+        ]);
+        let result = messages(&lines);
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].text,
+            format!("{first} 助手快速查找并整理最近发布的 30 条示例。\n{second} 等工具提供示例数据，方便开发者在本地复现问题。")
+        );
+    }
+
+    #[test]
+    fn reflows_each_physical_row_and_keeps_list_boundaries() {
+        // 两位数序号的首行与续行前缀宽度不同，计算第三行时必须算入第二行的缩进。
+        let first = format!("10. {} AI", "a".repeat(110));
+        let second = format!("   {} 和", "b".repeat(111));
+        let bullet = format!("• {} AI", "c".repeat(113));
+        let rows = [
+            first.as_str(),
+            second.as_str(),
+            "   Codex 一起",
+            "   手动换行",
+            "",
+            bullet.as_str(),
+            "  助手",
+        ];
+        assert_eq!(
+            body(&rows, 14, "dot"),
+            format!(
+                "{first} {} Codex 一起\n   手动换行\n\n{bullet} 助手",
+                second.trim_start()
+            )
+        );
+    }
+
+    #[test]
+    fn preserves_code_nested_items_and_unrelated_lines_after_links() {
+        let long = format!("1. https://example.org/{}", "a".repeat(97));
+        assert_eq!(long.width(), 120);
+        for next in [
+            "2. 下一项",
+            "   - 子项",
+            "   1. 子项",
+            "    代码",
+            "无缩进的新段落",
+        ] {
+            assert_eq!(body(&[&long, next], 14, "dot"), format!("{long}\n{next}"));
+        }
+        let plain = format!("https://example.org/{} AI", "b".repeat(95));
+        assert_eq!(
+            body(&[&plain, "助手", "", "新段"], 14, "dot"),
+            format!("{plain} 助手\n\n新段")
+        );
+        // 混排中的完整英文单词刚好落在行尾也要恢复分词空格。单独一行的链接
+        // 则缺少混排证据，不能只因下一行比较长就吃掉它们之间的换行。
+        let full = format!("1. https://example.org/{} AI", "a".repeat(94));
+        assert_eq!(full.width(), 120);
+        assert_eq!(body(&[&full, "   助手"], 14, "dot"), format!("{full} 助手"));
+        let prefix = "中".repeat(60);
+        assert_eq!(
+            body(&[&prefix, &full, "助手"], 14, "you"),
+            format!("{prefix}{full}助手")
+        );
+        let link = format!("https://example.org/{}", "a".repeat(96));
+        let rows = [link.as_str(), "另一段正文"];
+        assert_eq!(body(&rows, 14, "dot"), rows.join("\n"));
+    }
+
+    #[test]
     fn reflows_full_width_chinese_without_losing_hard_breaks_or_code() {
         let full = "林".repeat(60);
         let nearly_full = "x".repeat(119);
         let code = format!("    {}", "a".repeat(116));
         assert_eq!(
-            body(&[&full, "续接", "新段"], 14),
+            body(&[&full, "续接", "新段"], 14, "dot"),
             format!("{full}续接\n新段")
         );
         assert_eq!(
-            body(&[&nearly_full, "汉字"], 14),
+            body(&[&nearly_full, "汉字"], 14, "dot"),
             format!("{nearly_full}汉字")
         );
-        assert_eq!(body(&[&code, "尾行"], 14), format!("{code}\n尾行"));
-        assert_eq!(body(&[&full, "", "空行"], 14), format!("{full}\n\n空行"));
+        assert_eq!(body(&[&code, "尾行"], 14, "dot"), format!("{code}\n尾行"));
+        assert_eq!(
+            body(&[&full, "", "空行"], 14, "dot"),
+            format!("{full}\n\n空行")
+        );
     }
 }

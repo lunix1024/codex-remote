@@ -1,8 +1,15 @@
 // 只用于 macOS 集成测试。模拟 CLI 的固定终端对话和局部重绘，不加载用户配置，不访问网络。
 #include <stdio.h>
+#include <signal.h>
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
+
+// 本夹具只有短消息，完全没有断行歧义，收到调宽请求就让集成测试失败。
+static void unexpected_resize(int sig) {
+    (void)sig;
+    _exit(12);
+}
 
 // 光标、输入框和底栏都要符合实际 Dot 界面，确保测试经过生产代码的目标核验。
 static void empty_composer(void) {
@@ -23,6 +30,7 @@ int main(int argc, char **argv) {
     if (tcgetattr(0, &mode)) return 2;
     cfmakeraw(&mode);
     if (tcsetattr(0, TCSANOW, &mode)) return 3;
+    signal(SIGWINCH, unexpected_resize);
     setbuf(stdout, NULL);
     // 在控制序列中间断开，验证多次 read 仍然能识别终端查询。
     printf("\033[?2004h\033[?10");

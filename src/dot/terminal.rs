@@ -1,6 +1,6 @@
 //! 在独立的本地伪终端中运行桌面自带的 Codex。只允许固定 /dot 操作和经核对的正文。
 //! 既不读取凭据，也不把房间内容、控制序列或终端报错写入日志、文件和普通事件流。
-use super::{outbound, screen, Access};
+use super::{outbound, reflow::Review, screen, Access};
 use serde_json::{json, Value};
 use std::{
     fs::File,
@@ -17,6 +17,8 @@ use tokio::sync::watch;
 
 const ROWS: u16 = 192;
 const COLUMNS: u16 = 140;
+const WIDE: u16 = 200;
+const REDRAW_TIMEOUT: Duration = Duration::from_millis(1500);
 const IO_ERROR: &str = "本机 Dot 终端已断开，请重新打开。";
 const START_ERROR: &str = "无法启动内置 Codex，请检查主机上的 ChatGPT 应用。";
 
@@ -143,6 +145,25 @@ impl Pty {
         })
     }
 
+    /// 只改变当前私有 PTY 的宽度，不写入按键。保留实际协商过的粘贴等输入模式，
+    /// 清空旧画面，必须由 Codex 重新绘制完整的历史和底栏才能继续。
+    fn resize(&self, vt: &mut vt100::Parser<Replies>, columns: u16) -> io::Result<()> {
+        let size = libc::winsize {
+            ws_row: ROWS,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: master 在调用期间由 self 持有，size 是有效且只读的窗口尺寸。
+        if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let modes = vt.screen().input_mode_formatted();
+        *vt = vt100::Parser::new_with_callbacks(ROWS, columns, 0, Replies::default());
+        vt.process(&modes);
+        Ok(())
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut fd = libc::pollfd {
             fd: self.master.as_raw_fd(),
@@ -239,6 +260,8 @@ enum Phase {
     Confirm,
     Opening,
     Live,
+    Wide,
+    Restoring,
 }
 
 fn drive(
@@ -256,6 +279,7 @@ fn drive(
     let mut dirty = false;
     let mut previous = None;
     let mut sending = None;
+    let mut review = Review::default();
     while !tx.is_closed() && !enabled.has_changed().unwrap_or(true) && enabled.borrow().enabled {
         match pty.read(&mut buf) {
             Ok(0) => {}
@@ -287,7 +311,11 @@ fn drive(
             continue;
         }
         if now < next
-            || (!dirty && matches!(phase, Phase::Live) && sending.is_none() && !inbox.pending())
+            || (!dirty
+                && matches!(phase, Phase::Live)
+                && sending.is_none()
+                && !inbox.pending()
+                && !review.due(now))
         {
             continue;
         }
@@ -296,8 +324,31 @@ fn drive(
             break;
         }
         next = now + Duration::from_millis(120);
-        let lines: Vec<String> = vt.screen().rows(0, COLUMNS).collect();
+        let lines: Vec<String> = vt.screen().rows(0, vt.screen().size().1).collect();
         let cursor = vt.screen().cursor_position();
+        // 调宽时绝不消费发送请求或外发临时快照。宽屏没有及时重绘就放弃复核，
+        // 恢复后重新核对原宽度和输入框，排队的请求仍须经过原有的时效与权限检查。
+        if matches!(phase, Phase::Wide) {
+            let wide = screen::blocks(&lines);
+            if wide.is_empty() && now < deadline {
+                continue;
+            }
+            review.finish(&wide);
+            pty.resize(&mut vt, COLUMNS).map_err(|_| IO_ERROR)?;
+            phase = Phase::Restoring;
+            deadline = now + REDRAW_TIMEOUT;
+            dirty = false;
+            continue;
+        }
+        if matches!(phase, Phase::Restoring) {
+            if !dirty || !screen::in_room(&lines) || screen::blocks(&lines).is_empty() {
+                if now < deadline {
+                    continue;
+                }
+                return Err("Dot 窗口未能恢复，请刷新后重试。");
+            }
+            phase = Phase::Live;
+        }
         if now >= deadline && !matches!(phase, Phase::Live) {
             return Err(match phase {
                 Phase::Ready => "Codex 未就绪，请在电脑上检查登录状态、信任提示和终端版本。",
@@ -343,7 +394,19 @@ fn drive(
                 if !screen::in_room(&lines) {
                     return Err("已离开 Dot 或无法识别当前界面，已停止同步。");
                 }
-                let current = screen::messages(&lines);
+                let blocks = screen::blocks(&lines);
+                let mut uncertain = Vec::new();
+                let mut current: Vec<_> = blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, block)| {
+                        let (message, check) = block.display();
+                        if !check.is_empty() {
+                            uncertain.push(i);
+                        }
+                        message
+                    })
+                    .collect();
                 inbox.set_ready();
                 if enabled.borrow().send {
                     let frame = Composer {
@@ -374,11 +437,25 @@ fn drive(
                         }
                     }
                 }
+                let check = review.present(blocks, &mut current, &uncertain, now);
                 if previous.as_ref() != Some(&current) {
                     tx.send_replace(Some(json!({"kind":"snapshot","messages":current})));
                     previous = Some(current);
                 }
                 dirty = false;
+                // 首屏先发。粘贴、确认回车、等待本人回显期间都保持 140 列不变。
+                if check && sending.is_none() && !inbox.pending() {
+                    if !screen::sending(&lines)
+                        && screen::empty_composer(&lines, cursor)
+                        && pty.resize(&mut vt, WIDE).is_ok()
+                    {
+                        phase = Phase::Wide;
+                        deadline = now + REDRAW_TIMEOUT;
+                    } else {
+                        // 输入框忙或系统拒绝调宽时原屏仍可用，不中断查看，也不反复尝试。
+                        review.finish(&[]);
+                    }
+                }
             }
             _ => {}
         }
@@ -597,6 +674,58 @@ mod tests {
         assert!(vt.callbacks().drawing.is_some());
         vt.process(b"\x1b[?2026l");
         assert!(vt.callbacks().drawing.is_none());
+    }
+
+    #[tokio::test]
+    async fn resize_only_on_ambiguous_breaks_and_never_publish_wide_history() {
+        // 真实伪终端配合虚构历史。夹具只响应窗口尺寸变化，收到额外按键、重复
+        // 调宽都会自行退出，因而也能发现只修正字符串但未实际切换窗口的错误。
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("dot-resize");
+        assert!(Command::new("cc")
+            .args(["tests/fixtures/dot_resize.c", "-o"])
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, mut rx) = watch::channel(None);
+        let (_switch, enabled) = watch::channel(Access {
+            enabled: true,
+            send: true,
+        });
+        let (mut outbox, inbox) = outbound::channel(|| true);
+        let task = tokio::task::spawn_blocking(move || run(&binary, &tx, &enabled, inbox));
+        let full = "x".repeat(120);
+        for (count, expected) in [
+            (1, format!("{full}新段落")),
+            (1, format!("{full}\n新段落")),
+            (2, format!("{full}\n新段落")),
+        ] {
+            tokio::time::timeout(Duration::from_secs(8), rx.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let frame = rx.borrow_and_update();
+            let rows = frame.as_ref().unwrap()["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            assert_eq!(rows[0]["text"], expected);
+            if count == 2 {
+                assert_eq!(rows[1]["text"], "新回复");
+            }
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.changed())
+            .await
+            .is_err());
+        // 只发送给编译出来的 C 夹具，确认核对完成后能继续粘贴、回车并识别回显。
+        let receipt = outbox
+            .submit(uuid::Uuid::new_v4(), "123".into(), || true)
+            .unwrap();
+        assert_eq!(outbound::wait(receipt).await.unwrap(), "echoed");
+        let frame = rx.borrow().clone().unwrap();
+        assert_eq!(frame["messages"][0]["text"], format!("{full}\n新段落"));
+        assert_eq!(frame["messages"][2]["text"], "123");
+        drop(rx);
+        task.await.unwrap().unwrap();
     }
 
     /// 仅供手动验收。该测试会打开真实 Dot，可能更新已读状态；绝不输出原文或请求发送。
