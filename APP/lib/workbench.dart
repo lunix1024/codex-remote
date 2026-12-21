@@ -43,20 +43,27 @@ class Workbench extends ChangeNotifier {
   /// 当前会话的已加载审批可兼容旧主机；其他会话使用新主机提供的轻量摘要。
   ThreadIndicator indicatorFor(Json thread) {
     final op = pending(thread['id']);
-    final effective = selected?['id'] == thread['id']
-        ? {...thread, ...selected!}
-        : thread;
-    final useDetail =
-        selected?['id'] == thread['id'] &&
-        !loadingDetail &&
-        detailError.isEmpty;
+    final isSelected = selected?['id'] == thread['id'];
+    final effective = isSelected ? {...thread, ...selected!} : thread;
+    final useDetail = isSelected && !loadingDetail && detailError.isEmpty;
+    // 刷新中或读取失败时，已收到的提问、桌面回复和本地回显仍能确定待答状态。
+    // 首次读取失败后，仅一条工具进度也能生成轮次。此时沿用列表摘要，
+    // 避免把缺少原题的增量误当成已回答。是否允许提交仍由 canWrite 单独控制。
+    final items = turns.lastOrNull?['items'];
+    final useQuestion =
+        useDetail ||
+        (isSelected &&
+            items is List &&
+            items.reversed.whereType<Json>().any(
+              (item) => isAsyncQuestion(item) || closesAsyncQuestion(item),
+            ));
     return describeThread(
       effective,
       live:
           ready && foreground && streamConnected && status['connected'] == true,
       uncertain: op != null && !isWriting(op),
       requests: useDetail ? requests : null,
-      hasAsyncQuestion: useDetail ? asyncQuestion != null : null,
+      hasAsyncQuestion: useQuestion ? asyncQuestion != null : null,
     );
   }
 

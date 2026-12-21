@@ -2538,27 +2538,42 @@ async fn http_session_pagination_deduplication_turns_and_approval_contract() {
     stream.closed().await;
 }
 
-/// 使用临时、独立的 Mach-O 测试程序穿过真实的内置程序路径校验、伪终端和网关。
+/// 使用临时、独立的 PE 或 Mach-O 测试程序穿过真实的内置程序路径校验、伪终端和网关。
 /// 只编译仓库里的演示终端，运行时没有任何指向个人 ChatGPT 安装的备用路径。
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 async fn dot_fixture() -> (tempfile::TempDir, Harness) {
+    use tokio::process::Command;
+
     let root = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "macos")]
     let binary = root
         .path()
         .canonicalize()
         .unwrap()
         .join("Fixture.app/Contents/Resources/codex");
+    // 带空格的安装目录也必须能通过 ConPTY 启动。rustc 只用标准库，避免要求测试
+    // 进程先进入 Visual Studio 开发者终端或额外在 PATH 中提供 cl.exe。
+    #[cfg(windows)]
+    let binary = root.path().join("Fixture App/resources/codex.exe");
     std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    assert!(std::process::Command::new("cc")
-        .args(["tests/fixtures/dot.c", "-o"])
+    #[cfg(target_os = "macos")]
+    let (mut compiler, source) = (Command::new("cc"), "tests/fixtures/dot.c");
+    #[cfg(windows)]
+    let (mut compiler, source) = (
+        Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())),
+        "tests/fixtures/dot_windows.rs",
+    );
+    assert!(compiler
+        .args([source, "-o"])
         .arg(&binary)
         .status()
+        .await
         .unwrap()
         .success());
     (root, Harness::start_with_binary(Some(binary)).await)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dot_private_stream_reads_redraws_renews_and_revokes() {
     let (_root, mut app) = dot_fixture().await;
@@ -2566,6 +2581,11 @@ async fn dot_private_stream_reads_redraws_renews_and_revokes() {
     let renew = "/api/dot/keepalive";
     let cookie = app.login().await;
     let other = app.login().await;
+    // 即使模拟 CLI 支持 Dot，未授权时也不能公布入口或直接打开终端。
+    assert_eq!(
+        ok_json(app.get("/api/status", &cookie).await).await["dot"],
+        json!({"enabled":false,"available":false,"canSend":false})
+    );
     assert_eq!(app.get(path, "").await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(app.get(path, &cookie).await.status(), StatusCode::FORBIDDEN);
     let mut general = app.sse(&cookie).await;
@@ -2610,6 +2630,10 @@ async fn dot_private_stream_reads_redraws_renews_and_revokes() {
     // 写授权只对重新打开的连接生效。旧租约、其他登录设备、重复编号都不能再写入。
     codex_remote::set_dot_send_enabled(true);
     dot.closed().await;
+    assert_eq!(
+        ok_json(app.get("/api/status", &cookie).await).await["dot"],
+        json!({"enabled":true,"available":true,"canSend":true})
+    );
     let mut dot = app.sse_at(&cookie, path).await;
     let writable = dot.matching(|e| e["kind"] == "loading").await;
     assert_eq!(writable["canSend"], true);
@@ -2695,14 +2719,20 @@ async fn dot_private_stream_reads_redraws_renews_and_revokes() {
 }
 
 /// 按需联调 Flutter。只把回环地址和测试口令交给测试进程，不向生产客户端暴露测试开关。
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn dot_flutter_local_fixture() {
     let (_root, mut app) = dot_fixture().await;
     codex_remote::set_dot_enabled(true);
     codex_remote::set_dot_send_enabled(true);
-    let status = tokio::process::Command::new("flutter")
+    // Windows SDK 的入口为批处理文件。仅传固定测试参数，地址和口令均走子进程环境。
+    let flutter = if cfg!(windows) {
+        "flutter.bat"
+    } else {
+        "flutter"
+    };
+    let status = tokio::process::Command::new(flutter)
         .args(["test", "--no-pub", "test/dot_integration_test.dart"])
         .current_dir("APP")
         .env("CODEX_REMOTE_DOT_FIXTURE_URL", &app.base)

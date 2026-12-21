@@ -13,7 +13,7 @@ pub(crate) struct Access {
 static ACCESS: LazyLock<watch::Sender<Access>> =
     LazyLock::new(|| watch::channel(Access::default()).0);
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn set_enabled(enabled: bool) {
     ACCESS.send_if_modified(|value| {
         let before = *value;
@@ -23,7 +23,7 @@ pub fn set_enabled(enabled: bool) {
     });
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn set_send_enabled(enabled: bool) {
     ACCESS.send_if_modified(|value| {
         let before = value.send;
@@ -36,15 +36,15 @@ pub(crate) fn preference() -> watch::Receiver<Access> {
     ACCESS.subscribe()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod host;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod outbound;
 #[cfg(target_os = "macos")]
 mod reflow;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod screen;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod terminal;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use host::Host;

@@ -270,32 +270,44 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('极短横屏同步提示不挤动正在阅读的正文', (tester) async {
-    await mount(tester);
-    await open(tester);
-    tester.view.physicalSize = const Size(620, 260);
-    final snapshot = {
-      'kind': 'snapshot',
-      'messages': [
-        for (var i = 0; i < 10; i++)
-          {'time': '10:02', 'speaker': 'dot', 'text': '横屏消息 $i', 'mine': false},
-      ],
-    };
-    host.feeds.single.add(snapshot);
-    await tester.pumpAndSettle();
-    final anchor = find.text('横屏消息 2');
-    Scrollable.of(tester.element(anchor)).position.jumpTo(120);
-    await tester.pumpAndSettle();
-    final point = tester.getTopLeft(anchor);
-    await tester.tap(find.byTooltip('刷新 Dot 对话'));
-    await pumpSync(tester);
-    expect(find.text('上次对话 · 正在同步'), findsOneWidget);
-    expect(tester.getTopLeft(anchor), point);
-    host.feeds.last.add(snapshot);
-    await tester.pumpAndSettle();
-    expect(tester.getTopLeft(anchor), point);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+  testWidgets(
+    '极短横屏同步提示不挤动正在阅读的正文',
+    (tester) async {
+      await mount(tester);
+      await open(tester);
+      tester.view.physicalSize = const Size(620, 260);
+      final snapshot = {
+        'kind': 'snapshot',
+        'messages': [
+          for (var i = 0; i < 10; i++)
+            {
+              'time': '10:02',
+              'speaker': 'dot',
+              'text': '横屏消息 $i',
+              'mine': false,
+            },
+        ],
+      };
+      host.feeds.single.add(snapshot);
+      await tester.pumpAndSettle();
+      final anchor = find.text('横屏消息 2');
+      Scrollable.of(tester.element(anchor)).position.jumpTo(120);
+      await tester.pumpAndSettle();
+      final point = tester.getTopLeft(anchor);
+      await tester.tap(find.byTooltip('刷新 Dot 对话'));
+      await pumpSync(tester);
+      expect(find.text('上次对话 · 正在同步'), findsOneWidget);
+      expect(tester.getTopLeft(anchor), point);
+      host.feeds.last.add(snapshot);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(anchor), point);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
+  );
 
   testWidgets('缓存同步时失焦立即隐藏正文，恢复后或失败时不得再次显示旧记录', (tester) async {
     await mount(tester);

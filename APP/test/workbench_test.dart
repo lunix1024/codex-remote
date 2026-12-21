@@ -29,6 +29,7 @@ void main() {
   Json? planSettings;
   List<Json>? planTurns;
   var detailDelay = false;
+  var detailFails = false;
   var cookieSeen = false;
   var operationId = '';
   var loginCount = 0;
@@ -79,6 +80,7 @@ void main() {
     planSettings = null;
     planTurns = null;
     detailDelay = false;
+    detailFails = false;
     cookieSeen = false;
     loginCount = 0;
     rejectLogin = false;
@@ -240,6 +242,13 @@ void main() {
         writes.add(body);
         result = {'status': 'accepted'};
       } else if (path.startsWith('/api/threads/')) {
+        // 只让会话详情暂时不可用，主机和事件流仍正常连接。
+        if (detailFails && path.endsWith('thread-a')) {
+          request.response.statusCode = 503;
+          request.response.write(jsonEncode({'error': '详情暂不可用'}));
+          await request.response.close();
+          return;
+        }
         if (detailDelay && path.endsWith('thread-a')) {
           await Future<void>.delayed(const Duration(milliseconds: 150));
         }
@@ -623,6 +632,65 @@ void main() {
     await opening;
     await w.send(message: '示例');
     expect(writes.single['expectedTurnId'], 'turn');
+  });
+
+  test('首次读取失败后，工具进度保留列表中的待回复，桌面回答才清除', () async {
+    Future<void> complete(Json item) => event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {'threadId': 'thread-a', 'turnId': 'turn', 'item': item},
+    });
+    String label() => w.indicatorFor(w.threads.single).label;
+
+    // 提问发生在打开会话之前，列表只有题目编号。首次加载失败后，正文里没有原题。
+    await complete(asyncItem);
+    await waitFor(() => label() == '待回复');
+    detailFails = true;
+    await w.select('thread-a');
+    expect(w.detailError, isNotEmpty);
+    expect(label(), '待回复');
+
+    // 进度消息可以创建本地轮次，但它只是一条增量，不能证明先前的问题已答。
+    await complete({'type': 'commandExecution', 'id': 'tool'});
+    await waitFor(() => w.turns.isNotEmpty);
+    expect(label(), '待回复');
+    await complete({'type': 'userMessage', 'id': 'desktop-answer'});
+    await waitFor(() => label() == '执行中');
+  });
+
+  test('再次刷新期间和读取失败后保留待回复，收到桌面回复后移除', () async {
+    planTurns = [
+      {
+        'id': 'turn',
+        'status': 'inProgress',
+        'items': [asyncItem],
+      },
+    ];
+    await w.select('thread-a');
+    // 取侧栏实际使用的列表行。保留待办只用于显示，详情读取失败时仍禁止发送。
+    String label() => w.indicatorFor(w.threads.single).label;
+    expect(label(), '待回复');
+    detailFails = true;
+    final reading = w.refreshDetail();
+    final loadingLabel = label();
+    await reading;
+    expect(w.detailError, isNotEmpty);
+    expect(w.canCompose, isFalse);
+    expect(loadingLabel, '待回复');
+    expect(label(), '待回复');
+
+    // 详情仍不可用时，同一轮的实时回复也必须清掉旧题，不能一直沿用缓存。
+    await event({
+      'kind': 'protocol',
+      'method': 'item/completed',
+      'params': {
+        'threadId': 'thread-a',
+        'turnId': 'turn',
+        'item': {'type': 'userMessage', 'id': 'desktop-answer'},
+      },
+    });
+    await waitFor(() => w.asyncQuestion == null);
+    expect(label(), '执行中');
   });
 
   test('恢复连接后先校准待回复问题，避免再次提交断线时桌面已答的题目', () async {

@@ -15,7 +15,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 pub(super) type Receipt = watch::Receiver<Option<Result<&'static str>>>;
-type Check = Box<dyn Fn() -> bool + Send>;
+// Windows 的终端写线程要在落笔前重查当前授权，不能只使用排队前的结果。
+type Check = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub(super) struct Outbox {
     ready: Arc<AtomicBool>,
@@ -28,11 +29,13 @@ pub(super) struct Outbox {
 pub(super) struct Inbox {
     ready: Arc<AtomicBool>,
     receiver: mpsc::Receiver<Request>,
+    connection: mpsc::WeakSender<Request>,
     active: Check,
 }
 
-pub(super) fn channel(active: impl Fn() -> bool + Send + 'static) -> (Outbox, Inbox) {
+pub(super) fn channel(active: impl Fn() -> bool + Send + Sync + 'static) -> (Outbox, Inbox) {
     let (sender, receiver) = mpsc::channel(1);
+    let connection = sender.downgrade();
     let ready = Arc::new(AtomicBool::new(false));
     (
         Outbox {
@@ -43,7 +46,8 @@ pub(super) fn channel(active: impl Fn() -> bool + Send + 'static) -> (Outbox, In
         Inbox {
             ready,
             receiver,
-            active: Box::new(active),
+            connection,
+            active: Arc::new(active),
         },
     )
 }
@@ -60,11 +64,19 @@ impl Inbox {
         self.receiver.try_recv().ok()
     }
 
-    pub(super) fn valid(&self, request: &Request) -> bool {
-        !self.receiver.is_closed()
-            && (self.active)()
-            && (request.authorized)()
-            && request.started.elapsed() < Duration::from_secs(6)
+    /// 不复制消息正文，也不延长发送端的寿命。登录核验可能阻塞，返回后再次
+    /// 核对租约、连接及请求时限，再由调用者检查当前页面和本机权限。
+    pub(super) fn write_check(&self, request: &Request) -> impl Fn() -> bool + Send + 'static {
+        let connection = self.connection.clone();
+        let active = self.active.clone();
+        let authorized = request.authorized.clone();
+        let started = request.started;
+        move || {
+            authorized()
+                && active()
+                && connection.strong_count() > 0
+                && started.elapsed() < Duration::from_secs(6)
+        }
     }
 }
 
@@ -100,7 +112,7 @@ impl Outbox {
         &mut self,
         id: Uuid,
         text: String,
-        authorized: impl Fn() -> bool + Send + 'static,
+        authorized: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Receipt> {
         let text = validate(text)?;
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
@@ -124,7 +136,7 @@ impl Outbox {
             text,
             result,
             started: Instant::now(),
-            authorized: Box::new(authorized),
+            authorized: Arc::new(authorized),
             submitted: false,
         };
         self.sender
@@ -238,14 +250,14 @@ mod tests {
         inbox.set_ready();
         let result = outbox.submit(id, "无权发送".into(), || false).unwrap();
         let queued = inbox.next().unwrap();
-        assert!(!inbox.valid(&queued));
+        assert!(!inbox.write_check(&queued)());
         drop(queued);
         assert_eq!(wait(result).await.unwrap_err().status, 409);
 
         let second = Uuid::new_v4();
         let result = outbox.submit(second, "已提交".into(), || true).unwrap();
         let mut queued = inbox.next().unwrap();
-        assert!(inbox.valid(&queued));
+        assert!(inbox.write_check(&queued)());
         assert!(outbox
             .submit(Uuid::new_v4(), "并发".into(), || true)
             .is_err());
@@ -255,6 +267,21 @@ mod tests {
         let same = outbox.submit(second, "已提交".into(), || true).unwrap();
         assert_eq!(wait(same).await.unwrap(), "unknown");
         assert!(!inbox.pending());
+    }
+
+    #[test]
+    fn queued_check_does_not_keep_a_closed_view_alive() {
+        // 即使请求已经离开队列，断开查看后不能再由写线程消费回车。
+        let (mut outbox, mut inbox) = channel(|| true);
+        inbox.set_ready();
+        outbox
+            .submit(Uuid::new_v4(), "测试".into(), || true)
+            .unwrap();
+        let request = inbox.next().unwrap();
+        let check = inbox.write_check(&request);
+        assert!(check());
+        drop(outbox);
+        assert!(!check());
     }
 
     #[test]

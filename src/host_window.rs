@@ -7,6 +7,8 @@ mod address;
 mod attachments;
 #[path = "host_connection.rs"]
 mod connection;
+#[path = "host_dot.rs"]
+mod dot;
 #[path = "host_form.rs"]
 mod form;
 #[path = "host_icons.rs"]
@@ -143,6 +145,7 @@ struct Window {
     autostart: HWND,
     notice: HWND,
     visual: visual::VisualState,
+    dot: dot::Access,
     form: form::Editor,
     uploads: Option<UploadManager>,
     upload_status: UploadStatus,
@@ -264,6 +267,9 @@ fn run_initialized(
             autostart: null_mut(),
             notice: null_mut(),
             visual: visual::VisualState::default(),
+            // 确认是唯一实例后、窗口与服务线程创建前，先恢复当前用户的 Dot 授权。
+            // 托盘启动同样经过这里，单纯唤回已有窗口则不会重新读取或改变权限。
+            dot: dot::Access::restore(&directory),
             form: form::Editor::new(directory),
             uploads: None,
             upload_status: UploadStatus::default(),
@@ -885,6 +891,7 @@ impl Window {
                 form::load(self, false)
             }
             FOLLOW | LIGHT | DARK => theme::select(self, command),
+            dot::VIEW | dot::SEND => dot::command(self, command),
             attachments::NAV if !self.form.busy() && !self.connection.busy() => {
                 form::conceal(self);
                 self.visual.navigate(visual::Page::Attachments);
@@ -1166,7 +1173,9 @@ unsafe extern "system" fn window_proc(
                 let id = wparam & 0xffff;
                 let notification = wparam >> 16;
                 // 自绘按钮还可能发出双击通知。只处理实际点击，避免刚闭眼又响应第二条通知。
-                if matches!(id, QR_TOGGLE | QR_ZOOM | QR) && notification != BN_CLICKED as usize {
+                if matches!(id, QR_TOGGLE | QR_ZOOM | QR | dot::VIEW | dot::SEND)
+                    && notification != BN_CLICKED as usize
+                {
                     return 0;
                 }
                 if matches!(id, form::HOST | form::PORT | form::PASSWORD) {
@@ -2298,6 +2307,78 @@ mod tests {
             0,
             "退出必须销毁窗口"
         );
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 交互桌面；只操作临时目录中的 Dot 权限，不连接真实 Codex"]
+    fn dot_permissions_use_native_switches_and_fit_small_windows() {
+        run_isolated(false, |window| unsafe {
+            let view = GetDlgItem(window.hwnd, dot::VIEW as i32);
+            let send = GetDlgItem(window.hwnd, dot::SEND as i32);
+            let checked = |control| !GetPropW(control, wide("remote-checked").as_ptr()).is_null();
+            // 首页隐藏开关，即使有迟到的点击命令也不能授予访问权限。
+            window.command(dot::VIEW);
+            assert_eq!(IsWindowVisible(view), 0);
+            window.command(SETTINGS);
+            assert_ne!(IsWindowVisible(view), 0);
+            assert_ne!(IsWindowVisible(send), 0);
+            assert!(!checked(view) && !checked(send));
+            assert_eq!(IsWindowEnabled(send), 0);
+            window.command(dot::SEND);
+            assert!(!checked(view) && !checked(send));
+            window.command(dot::VIEW);
+            assert!(checked(view) && !checked(send));
+            assert_ne!(IsWindowEnabled(send), 0);
+            assert_eq!(GetNextDlgTabItem(window.hwnd, view, 0), send);
+            window.command(dot::SEND);
+            assert!(checked(view) && checked(send));
+            assert!(text(send).contains("已开启"));
+            assert_eq!(
+                dot::Access::restore(&window.form.directory),
+                dot::Access::Send
+            );
+
+            // 用真实字体检查最小窗口，权限风险提示不能被省略号截断或与开关重叠。
+            SetWindowPos(
+                window.hwnd,
+                null_mut(),
+                0,
+                0,
+                window.px(740),
+                window.px(538),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            window.layout();
+            for (id, button) in [(291, view), (293, send)] {
+                let label = GetDlgItem(window.hwnd, id);
+                let mut bounds: RECT = std::mem::zeroed();
+                let mut toggle: RECT = std::mem::zeroed();
+                GetWindowRect(label, &mut bounds);
+                GetWindowRect(button, &mut toggle);
+                assert!(bounds.right < toggle.left);
+                let dc = GetDC(label);
+                let old = SelectObject(dc, GetPropW(label, wide("remote-font").as_ptr()));
+                let caption = wide(text(label));
+                let mut size: SIZE = std::mem::zeroed();
+                GetTextExtentPoint32W(dc, caption.as_ptr(), (caption.len() - 1) as i32, &mut size);
+                SelectObject(dc, old);
+                ReleaseDC(label, dc);
+                assert!(size.cx > 0 && size.cx <= bounds.right - bounds.left);
+            }
+            window.command(dot::VIEW);
+            assert!(!checked(view) && !checked(send));
+            assert_eq!(IsWindowEnabled(send), 0);
+            window.command(dot::VIEW);
+            assert!(checked(view) && !checked(send));
+            assert_eq!(
+                dot::Access::restore(&window.form.directory),
+                dot::Access::View
+            );
+            window.command(dot::VIEW);
+            window.command(QUIT);
+            window.command(ACCEPT);
+        })
+        .unwrap();
     }
 
     #[test]
