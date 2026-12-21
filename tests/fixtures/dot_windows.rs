@@ -36,13 +36,13 @@ fn configure_console() {
 }
 
 /// 每段重绘主动刷新，既不依赖换行，也不假设 ConPTY 会原样转发控制序列或数据块边界。
-fn draw(text: &str) {
+pub(crate) fn draw(text: &str) {
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes()).unwrap();
     out.flush().unwrap();
 }
 
-fn expect_input(expected: &[u8]) {
+pub(crate) fn expect_input(expected: &[u8]) {
     let mut input = io::stdin().lock();
     let mut byte = [0];
     for &next in expected {
@@ -65,18 +65,20 @@ fn expect_after_blur(expected: &[u8]) {
     }
 }
 
-fn empty_composer() {
+pub(crate) fn empty_composer() {
     draw(concat!(
         "\x1b[191;1H  Dot\x1b[192;1H\x1b[2K  ? for shortcuts  ctrl+/ to switch · ctrl+c to close",
         "\x1b[189;1H\x1b[2K» Ask Codex to do anything\x1b[189;3H"
     ));
 }
 
-fn main() {
+/// 普通收发与动态调宽测试使用同一套程序参数、输入模式和斜杠菜单。
+/// 每个夹具都只能在启动时协商一次括号粘贴，重绘不能偷偷重新协商。
+pub(crate) fn enter_room() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["features", "list"] {
         println!("tui_dots   under development  false");
-        return;
+        std::process::exit(0);
     }
     assert_eq!(
         args,
@@ -103,6 +105,10 @@ fn main() {
     expect_after_blur(b"/dot");
     draw("\x1b[2J\x1b[191;1Hopen your Dot conversation\x1b[189;1H» /dot");
     expect_after_blur(b"\r");
+}
+
+fn main() {
+    enter_room();
 
     // 重绘相同的一条消息，再拆开页脚和第二条消息的绘制，覆盖增量更新和宽字符。
     draw("\x1b[2J\x1b[180;1H    09:41 you │ 你好");

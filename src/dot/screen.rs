@@ -330,10 +330,22 @@ fn render(rows: &[&str], gutter: usize, speaker: &str) -> (String, Vec<usize>) {
             // 记录续行行号。同一条消息可能既有长段落又有代码，不能顺手改写其他行。
             uncertain.push(index);
         }
-        if candidate && (split_char || split_word) {
-            // 混排按空格切分，即便末词恰好占满本行也应保留词间空格。
-            // 纯文本的满行仍按字符拼接，避免在连续中文中间凭空插入空格。
-            if !split_char || mixed_link {
+        // 新段以网址开头时，不能因为整条网址很长就吞掉上一行的换行。
+        // 这里和下面的拼接仅用于首屏及复核失败时的显示，断点仍交给宽屏核实。
+        let link_paragraph =
+            reply && indent == 0 && (next.starts_with("https://") || next.starts_with("http://"));
+        if candidate && (split_char || split_word) && !link_paragraph {
+            // 列表中恰好填满行尾的英文单词也需要分隔。网址本身则可能跨越
+            // 多个物理行，要看已拼出的最后一词，不能只查上一行是否含协议头。
+            let list_words = indent > 0
+                && previous.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && next.starts_with(|c: char| c.is_ascii_alphanumeric());
+            let in_url = mixed_link
+                && text
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|word| word.contains("https://") || word.contains("http://"));
+            if !split_char || (!in_url && (mixed_link || list_words)) {
                 text.push(' ');
             }
             text.push_str(next);
@@ -805,6 +817,24 @@ mod tests {
         let result = messages(&lines);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].text, "唯一可见的消息");
+    }
+
+    #[test]
+    fn provisional_dot_text_preserves_word_spacing_url_and_link_paragraphs() {
+        // 初次快照及宽屏不可用时也要避免截断网址或把相邻的英文单词粘在一起。
+        // 同时仍须把存疑位置交给宽屏复核，不能把推测当作原文。
+        let list = format!("1. {}end", "a ".repeat(57));
+        let url = format!("看 https://example.org/{}", "a".repeat(97));
+        let link = format!("https://example.org/{} 详情", "a".repeat(92));
+        for (first, second, expected) in [
+            (list.as_str(), "   next", format!("{list} next")),
+            (url.as_str(), "b", format!("{url}b")),
+            ("下载链接：", link.as_str(), format!("下载链接：\n{link}")),
+        ] {
+            let (text, uncertain) = render(&[first, second], 14, "dot");
+            assert_eq!(text, expected);
+            assert_eq!(uncertain, [1]);
+        }
     }
 
     #[test]

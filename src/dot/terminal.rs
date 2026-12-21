@@ -1,8 +1,6 @@
 //! 在独立的本地伪终端中运行桌面自带的 Codex。只允许固定 /dot 操作和经核对的正文。
 //! 既不读取凭据，也不把房间内容、控制序列或终端报错写入日志、文件和普通事件流。
-#[cfg(target_os = "macos")]
-use super::reflow::Review;
-use super::{outbound, screen, Access};
+use super::{outbound, reflow::Review, screen, Access};
 use serde_json::{json, Value};
 #[cfg(target_os = "macos")]
 use std::{
@@ -31,9 +29,7 @@ use windows::Pty;
 
 const ROWS: u16 = 192;
 const COLUMNS: u16 = 140;
-#[cfg(target_os = "macos")]
 const WIDE: u16 = 200;
-#[cfg(target_os = "macos")]
 const REDRAW_TIMEOUT: Duration = Duration::from_millis(1500);
 const IO_ERROR: &str = "本机 Dot 终端已断开，请重新打开。";
 const START_ERROR: &str = "无法启动内置 Codex，请检查主机上的 ChatGPT 应用。";
@@ -180,9 +176,8 @@ impl Pty {
         })
     }
 
-    /// 只改变当前私有 PTY 的宽度，不写入按键。保留实际协商过的粘贴等输入模式，
-    /// 清空旧画面，必须由 Codex 重新绘制完整的历史和底栏才能继续。
-    fn resize(&self, vt: &mut vt100::Parser<Replies>, columns: u16) -> io::Result<()> {
+    /// 只改变当前私有 PTY 的宽度，不写入按键。
+    fn resize(&self, columns: u16) -> io::Result<()> {
         let size = libc::winsize {
             ws_row: ROWS,
             ws_col: columns,
@@ -193,9 +188,6 @@ impl Pty {
         if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let modes = vt.screen().input_mode_formatted();
-        *vt = vt100::Parser::new_with_callbacks(ROWS, columns, 0, Replies::default());
-        vt.process(&modes);
         Ok(())
     }
 
@@ -320,7 +312,6 @@ impl vt100::Callbacks for Replies {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Phase {
     Ready,
     Typing(usize),
@@ -328,10 +319,26 @@ enum Phase {
     Confirm,
     Opening,
     Live,
-    #[cfg(target_os = "macos")]
     Wide,
-    #[cfg(target_os = "macos")]
-    Restoring,
+    // 等确认恢复后再采信宽屏。保留两份物理排版，识别 ConPTY 的旧画面回放。
+    Restoring(Vec<screen::Block>),
+}
+
+/// 尺寸变更成功后丢弃上一宽度的画面，等待 CLI 重新画出消息和底栏。失败时
+/// 保留原解析器。vt100 不记录 Windows 专用的 9001 模式，需要单独沿用，
+/// 否则一次调宽后就不能再通过安全按键报告输入换行。
+fn resize(pty: &Pty, vt: &mut vt100::Parser<Replies>, columns: u16) -> io::Result<()> {
+    pty.resize(columns)?;
+    let modes = vt.screen().input_mode_formatted();
+    let replies = Replies {
+        blur: vt.callbacks().blur,
+        #[cfg(windows)]
+        win32_keys: vt.callbacks().win32_keys,
+        ..Replies::default()
+    };
+    *vt = vt100::Parser::new_with_callbacks(ROWS, columns, 0, replies);
+    vt.process(&modes);
+    Ok(())
 }
 
 /// 授权核对与写入放在同一个线程连续执行。macOS 直接写入主端，Windows 必须
@@ -374,7 +381,6 @@ fn drive(
     let mut missing_footer = None;
     let mut previous = None;
     let mut sending = None;
-    #[cfg(target_os = "macos")]
     let mut review = Review::default();
     while !tx.is_closed() && !enabled.has_changed().unwrap_or(true) && enabled.borrow().enabled {
         match pty.read(&mut buf) {
@@ -406,18 +412,12 @@ fn drive(
             }
             continue;
         }
-        // 原宽度的消息提取与回显校验两端共用。只有 macOS 的 PTY 支持此处的
-        // 动态调宽流程，Windows ConPTY 保持固定尺寸和原有的分帧等待策略。
-        #[cfg(target_os = "macos")]
-        let review_due = review.due(now);
-        #[cfg(windows)]
-        let review_due = false;
         if now < next
             || (!dirty
                 && matches!(phase, Phase::Live)
                 && sending.is_none()
                 && !inbox.pending()
-                && !review_due)
+                && !review.due(now))
         {
             continue;
         }
@@ -430,27 +430,36 @@ fn drive(
         let cursor = vt.screen().cursor_position();
         // 调宽时绝不消费发送请求或外发临时快照。宽屏没有及时重绘就放弃复核，
         // 恢复后重新核对原宽度和输入框，排队的请求仍须经过原有的时效与权限检查。
-        #[cfg(target_os = "macos")]
         if matches!(phase, Phase::Wide) {
             let wide = screen::blocks(&lines);
+            // Windows 可能先完整回放 140 列的旧画面。如果两次排版确实相同
+            // （例如全部是手动换行），等待到期后仍可用相同的断点核对。
+            #[cfg(windows)]
+            if now < deadline && !review.wide_ready(&wide) {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
             if wide.is_empty() && now < deadline {
                 continue;
             }
-            review.finish(&wide);
-            pty.resize(&mut vt, COLUMNS).map_err(|_| IO_ERROR)?;
-            phase = Phase::Restoring;
+            resize(&pty, &mut vt, COLUMNS).map_err(|_| IO_ERROR)?;
+            phase = Phase::Restoring(wide);
             deadline = now + REDRAW_TIMEOUT;
             dirty = false;
             continue;
         }
-        #[cfg(target_os = "macos")]
-        if matches!(phase, Phase::Restoring) {
-            if !dirty || !screen::in_room(&lines) || screen::blocks(&lines).is_empty() {
+        if let Phase::Restoring(wide) = &phase {
+            let restored = screen::blocks(&lines);
+            let ready = dirty && !restored.is_empty();
+            #[cfg(windows)]
+            let ready = ready && review.restored(&restored, wide, now >= deadline);
+            if !ready {
                 if now < deadline {
                     continue;
                 }
                 return Err("Dot 窗口未能恢复，请刷新后重试。");
             }
+            review.finish(wide);
             phase = Phase::Live;
         }
         if now >= deadline && !matches!(phase, Phase::Live) {
@@ -521,9 +530,6 @@ fn drive(
                 }
                 missing_footer = None;
                 let blocks = screen::blocks(&lines);
-                #[cfg(windows)]
-                let current: Vec<_> = blocks.iter().map(|block| block.display().0).collect();
-                #[cfg(target_os = "macos")]
                 let (mut current, uncertain) = {
                     let mut uncertain = Vec::new();
                     let current: Vec<_> = blocks
@@ -571,7 +577,6 @@ fn drive(
                         }
                     }
                 }
-                #[cfg(target_os = "macos")]
                 let check = review.present(blocks, &mut current, &uncertain, now);
                 if previous.as_ref() != Some(&current) {
                     tx.send_replace(Some(json!({"kind":"snapshot","messages":current})));
@@ -579,11 +584,10 @@ fn drive(
                 }
                 dirty = false;
                 // 首屏先发。粘贴、确认回车、等待本人回显期间都保持 140 列不变。
-                #[cfg(target_os = "macos")]
                 if check && sending.is_none() && !inbox.pending() {
                     if !screen::sending(&lines)
                         && screen::empty_composer(&lines, cursor)
-                        && pty.resize(&mut vt, WIDE).is_ok()
+                        && resize(&pty, &mut vt, WIDE).is_ok()
                     {
                         phase = Phase::Wide;
                         deadline = now + REDRAW_TIMEOUT;
@@ -877,6 +881,93 @@ mod tests {
         assert!(vt.callbacks().drawing.is_some());
         vt.process(b"\x1b[?2026l");
         assert!(vt.callbacks().drawing.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_rechecks_list_url_and_manual_break_before_resuming_send() {
+        // 独立测试程序只从真实 ConPTY 尺寸读出重排时机，不连接真实账号。
+        // 它在宽屏会多显示一条旧记录，恢复后才追加新回复并接受一次发送。
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("dot resize.exe");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(Command::new(rustc)
+            .args([
+                "--edition=2021",
+                "tests/fixtures/dot_resize_windows.rs",
+                "-o"
+            ])
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, mut rx) = watch::channel(None);
+        let (_switch, enabled) = watch::channel(Access {
+            enabled: true,
+            send: true,
+        });
+        let (mut outbox, inbox) = outbound::channel(|| true);
+        let task = tokio::task::spawn_blocking(move || run(&binary, &tx, &enabled, inbox));
+        let expected = [
+            format!(
+                "1. {}end next\n\n{}\n新段落",
+                "a ".repeat(57),
+                "x".repeat(120)
+            ),
+            format!(
+                "看 https://example.org/{}{}",
+                "a".repeat(97),
+                "b".repeat(40)
+            ),
+            format!("下载链接：\nhttps://example.org/{} 详情", "a".repeat(92)),
+        ];
+        // 先有常规宽度的首屏。后续只允许原消息的分段得到修正或新增回复，
+        // 不允许把临时宽屏、重绘中的空消息或额外的旧历史发布给客户端。
+        let mut corrected = false;
+        let mut initial = true;
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                rx.changed().await.expect("伪终端提前退出");
+                let frame = rx.borrow_and_update();
+                let rows = frame.as_ref().unwrap()["messages"].as_array().unwrap();
+                assert!(matches!(rows.len(), 3 | 4));
+                assert_eq!(rows[0]["time"], "09:41");
+                if initial {
+                    assert_eq!(rows[0]["text"], expected[0].replace("\n新段落", "新段落"));
+                    initial = false;
+                }
+                let exact = rows
+                    .iter()
+                    .zip(&expected)
+                    .all(|(row, text)| row["text"] == *text);
+                if rows.len() == 4 {
+                    assert_eq!(rows[3]["text"], "新回复");
+                    assert!(corrected && exact, "新回复到达后仍须保留复核结果");
+                    break;
+                }
+                assert!(!corrected || exact, "不能重新发布未经核对的旧排版");
+                corrected = exact;
+            }
+        })
+        .await;
+        // 失败时也关闭查看，避免测试超时后仍有后台线程等候终端。
+        if received.is_err() {
+            drop(rx);
+            let _ = task.await;
+            panic!("没有在同一 Windows 终端完成调宽、复核和恢复");
+        }
+        let receipt = outbox
+            .submit(uuid::Uuid::new_v4(), "123".into(), || true)
+            .unwrap();
+        assert_eq!(outbound::wait(receipt).await.unwrap(), "echoed");
+        // 发送回执与快照是两条独立通道，收到回执时快照可能尚未发布。
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.borrow().as_ref().unwrap()["messages"][4]["text"], "123");
+        drop(rx);
+        task.await.unwrap().unwrap();
     }
 
     #[cfg(target_os = "macos")]

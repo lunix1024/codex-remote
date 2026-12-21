@@ -22,7 +22,7 @@ use std::{
 };
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::{
-    Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON},
+    Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON},
     JobObjects::{
         CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
@@ -315,7 +315,7 @@ pub(super) struct Pty {
     pub(super) master: Input,
     output: Receiver<Vec<u8>>,
     group: ProcessGroup,
-    _console: Console,
+    console: Console,
 }
 
 impl Pty {
@@ -367,8 +367,24 @@ impl Pty {
             master,
             output: rx,
             group,
-            _console: console,
+            console,
         })
+    }
+
+    /// 仅改变本次查看的缓冲区列数。高度不变，不能通过重启 CLI 重新打开会话。
+    pub(super) fn resize(&self, columns: u16) -> io::Result<()> {
+        require_running(&self.group.root)?;
+        let size = COORD {
+            X: i16::try_from(columns).map_err(|_| io::ErrorKind::InvalidInput)?,
+            Y: ROWS as i16,
+        };
+        // SAFETY: 句柄由当前 Pty 独占，关闭前始终有效。成功仅表示尺寸请求已受理，
+        // CLI 的重绘仍从原输出管道异步到达，调用方在恢复前不会粘贴或提交文字。
+        let hr = unsafe { ResizePseudoConsole(self.console.0, size) };
+        if hr < 0 {
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+        Ok(())
     }
 
     pub(super) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
