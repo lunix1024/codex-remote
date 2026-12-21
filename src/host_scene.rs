@@ -102,7 +102,6 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
         x,
         y,
         span,
-        gap,
         port,
         side,
         ..
@@ -206,7 +205,7 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
     }
     match w.visual.page {
         Page::Preferences => {
-            let start = y + 80;
+            let (start, gap, about) = g.preference_rows();
             let tile = |mid: i32, icon: Icon| {
                 c.rounded(x as f32, (mid - 18) as f32, 37., 37., 10., p.soft, None);
                 symbol(icon, x + 9, mid - 9, 19, p.accent);
@@ -215,6 +214,8 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
                 if p.dark { Icon::Moon } else { Icon::Sun },
                 Icon::Power,
                 Icon::Tray,
+                Icon::Eye,
+                Icon::Radio,
             ]
             .into_iter()
             .enumerate()
@@ -222,8 +223,8 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
                 tile(start + n as i32 * gap + gap / 2, ico);
                 rule(start + (n as i32 + 1) * gap);
             }
-            tile(start + 3 * gap + 79, Icon::Info);
-            rule(start + 3 * gap + 115);
+            tile(about + 51, Icon::Info);
+            rule(about + 80);
             c.rounded(
                 (x + span - 184) as f32,
                 (start + gap / 2 - 19) as f32,

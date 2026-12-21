@@ -63,6 +63,17 @@ struct Activity {
     live: bool,
 }
 
+impl Activity {
+    /// 离开共享实例后可能收不到桌面回复。保留轮次头供历史列表显示，但旧题号
+    /// 不能在重新接管时作为兜底，离开前发出的读取也不能把它重新写回。
+    fn revoke_question(&mut self) {
+        set_question(&mut self.last_turn, QuestionChange::Closed);
+        self.fingerprint = None;
+        self.live = false;
+        self.revision += 1;
+    }
+}
+
 /// 条目失效只影响当前展开操作，不能把只读失败误报为发送结果未知。
 fn item_read_error(error: AppError) -> AppError {
     if error.message.to_lowercase().contains("not found") {
@@ -123,6 +134,31 @@ fn turn_stamp(turn: &Value) -> Value {
         }
     }
     stamp
+}
+
+/// 摘要可能只有最初的请求和工具进度，无法单凭缺少题干断定已答。
+/// 只允许沿用同轮已经从实时事件或完整记录确认的题号；新问题、明确的追加
+/// 消息或最终答复都使旧题失效。首条用户消息是本轮请求，不是后续追加。
+fn confirmed_question<'a>(previous: &'a Value, summary: &Value) -> Option<&'a str> {
+    let question = previous["asyncQuestionId"].as_str()?;
+    if previous["id"] != summary["id"]
+        || !matches!(summary["status"].as_str(), Some("inProgress" | "completed"))
+    {
+        return None;
+    }
+    if let Some(items) = summary["items"].as_array() {
+        for (index, item) in items.iter().enumerate().rev() {
+            if index == 0 && item["type"] == "userMessage" {
+                break;
+            }
+            match question_change(item) {
+                Some(QuestionChange::Asked(id)) => return (id == question).then_some(question),
+                Some(QuestionChange::Closed) => return None,
+                None => {}
+            }
+        }
+    }
+    Some(question)
 }
 
 /// 同轮追加不会触发新的 turn/started，updatedAt 也可能停在同一秒。
@@ -189,7 +225,7 @@ pub struct Bridge {
     /// 账户或额度通知使在途快照失效，不让旧账户的读取结果越过变更事件。
     codex_info_revision: AtomicU64,
     // Dot 只需知道登录身份发生变化。独立信号避免普通代码事件和额度更新中断阅读。
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     account_change: tokio::sync::watch::Sender<()>,
 }
 
@@ -212,7 +248,7 @@ impl Bridge {
             project_creation: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             codex_info_revision: AtomicU64::new(0),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             account_change: tokio::sync::watch::channel(()).0,
         });
         let weak = Arc::downgrade(&result);
@@ -260,7 +296,7 @@ impl Bridge {
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn account_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.account_change.subscribe()
     }
@@ -410,7 +446,7 @@ impl Bridge {
             return;
         }
         if method == "account/rateLimits/updated" || method == "account/updated" {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if method == "account/updated" {
                 self.account_change.send_replace(());
             }
@@ -547,6 +583,17 @@ impl Bridge {
             }
             if let Some(arrived) = state.arrived.take() {
                 loaded.extend(arrived);
+            }
+            // 即使卸载和重新接管之间没有客户端查询列表，也要立即撤销旧题号。
+            let State {
+                loaded: previous,
+                activity,
+                ..
+            } = &mut *state;
+            for id in previous.difference(&loaded) {
+                if let Some(cached) = activity.get_mut(id) {
+                    cached.revoke_question();
+                }
             }
             state.subscribed.retain(|id| loaded.contains(id));
             state.active.retain(|id, _| loaded.contains(id));
@@ -786,13 +833,11 @@ impl Bridge {
     /// 只在最新一轮里倒序查找第一个有效的提问、回复或结束标记。长时间执行可能
     /// 在提问后生成多页工具进度，不能把第一页没找到当成已回答。沿用列表的总时限，
     /// 每页及时释放，延迟加载命令与工具正文，不跨轮次读取或缓存消息。
-    async fn check_latest_question(&self, thread: &str, stamp: &mut Value) -> Result<()> {
+    async fn check_latest_question(&self, thread: &str, stamp: &mut Value) -> Result<bool> {
         let mut params = json!({
             "threadId":thread,"turnId":stamp["id"],"sortDirection":"desc","limit":32,
             "deferOutput":{"commandExecution":true,"mcpToolCall":true}
         });
-        // 摘要省略了同轮追加。在核实前先移除候选编号，避免读取失败时把旧题误报为待办。
-        set_question(stamp, QuestionChange::Closed);
         let mut visited = HashSet::new();
         loop {
             let page = self.rpc.call("thread/items/list", params.clone()).await?;
@@ -805,10 +850,11 @@ impl Bridge {
                 .find_map(question_change)
             {
                 set_question(stamp, change);
-                return Ok(());
+                return Ok(true);
             }
             let Some(cursor) = next_cursor(&page, &mut visited)? else {
-                return Ok(());
+                // 如果只读到了工具进度，不能据此撤销已确认的待办，下次还需复核。
+                return Ok(!stamp["asyncQuestionId"].is_string());
             };
             params["cursor"] = json!(cursor);
         }
@@ -816,7 +862,7 @@ impl Bridge {
 
     /// 首次读取或列表版本变化时，仅取最新一轮；同一会话串行去重，整个列表并发限制为 4。
     /// 不遍历历史、不从更新时间推断完成；失败时允许列表继续展示原有基础状态。
-    async fn refresh_activity(&self, thread: &Value) {
+    async fn refresh_activity(&self, thread: &Value, deadline: tokio::time::Instant) {
         let Some(id) = thread["id"].as_str() else {
             return;
         };
@@ -832,7 +878,7 @@ impl Bridge {
                 .clone()
         };
         let _gate = gate.lock().await;
-        let (epoch, generation, revision, shared, fingerprint, live) = {
+        let (epoch, generation, revision, shared, fingerprint, previous, live) = {
             let state = self.state.lock().await;
             let shared = state.loaded.contains(id) && !state.reasons.contains_key(id);
             let fingerprint = activity_fingerprint(thread, shared);
@@ -847,8 +893,9 @@ impl Bridge {
                 shared,
                 fingerprint,
                 cached
-                    .filter(|value| value.live)
-                    .map(|value| value.last_turn.clone()),
+                    .map(|value| value.last_turn.clone())
+                    .unwrap_or_default(),
+                cached.is_some_and(|value| value.live),
             )
         };
         let Ok(page) = self
@@ -870,21 +917,43 @@ impl Bridge {
         // 轮次摘要只有首条请求和最终回答，可能遗漏同轮追加。在线时优先采用实时记录，
         // 同轮已结束时必须以新的终态为准，不能再被旧的执行中状态覆盖。
         let mut verified = true;
-        if let Some(stamp) = live.filter(|stamp| {
-            stamp["id"] == last_turn["id"]
-                && stamp["status"] == "inProgress"
-                && last_turn["status"] == "inProgress"
-        }) {
-            last_turn = stamp;
-        } else if shared
-            && (last_turn["status"] == "inProgress" || last_turn["asyncQuestionId"].is_string())
+        if !shared {
+            set_question(&mut last_turn, QuestionChange::Closed);
+        } else if live
+            && previous["id"] == last_turn["id"]
+            && previous["status"] == "inProgress"
+            && last_turn["status"] == "inProgress"
         {
-            verified = self.check_latest_question(id, &mut last_turn).await.is_ok();
+            last_turn = previous;
+        } else {
+            let known = rows
+                .first()
+                .and_then(|turn| confirmed_question(&previous, turn));
+            if last_turn["status"] == "inProgress"
+                || last_turn["asyncQuestionId"].is_string()
+                || known.is_some()
+            {
+                // 摘要可能漏掉同轮追加。在复核前只留下已确认的同轮题号，避免把
+                // 候选题号误报为待办。多页进度共用原预算，失败时下次重试。
+                set_question(
+                    &mut last_turn,
+                    known.map_or(QuestionChange::Closed, QuestionChange::Asked),
+                );
+                verified = matches!(
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.check_latest_question(id, &mut last_turn)
+                    )
+                    .await,
+                    Ok(Ok(true))
+                );
+            }
         }
         let mut state = self.state.lock().await;
         if state.epoch != epoch
             || state.generation != generation
             || !self.rpc.connected()
+            || shared != (state.loaded.contains(id) && !state.reasons.contains_key(id))
             || state.activity.get(id).map_or(0, |value| value.revision) != revision
         {
             return;
@@ -932,7 +1001,9 @@ impl Bridge {
         let data = stream::iter(page["data"].as_array().unwrap().clone())
             .map(|thread| async move {
                 if activity {
-                    let _ = tokio::time::timeout_at(deadline, self.refresh_activity(&thread)).await;
+                    let _ =
+                        tokio::time::timeout_at(deadline, self.refresh_activity(&thread, deadline))
+                            .await;
                 }
                 self.normalize(&thread).await
             })
@@ -1048,6 +1119,11 @@ impl Bridge {
             }
             Err(error) => return Err(error),
         }
+        if state.reasons.contains_key(id) {
+            if let Some(activity) = state.activity.get_mut(id) {
+                activity.revoke_question();
+            }
+        }
         Ok(())
     }
     pub async fn turns(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
@@ -1097,12 +1173,26 @@ impl Bridge {
                 && self.rpc.connected()
                 && state.activity.get(id).map_or(0, |value| value.revision) == activity_revision
             {
-                let latest = rows.first().map(turn_stamp).unwrap_or(Value::Null);
+                let mut latest = rows.first().map(turn_stamp).unwrap_or(Value::Null);
                 let active = state.active.get(id);
                 if active.is_none() || latest["id"].as_str() == active.map(String::as_str) {
+                    let shared = state.loaded.contains(id) && !state.reasons.contains_key(id);
                     trim_activity(&mut state, id);
                     let activity = state.activity.entry(id.into()).or_default();
                     if !activity.live || activity.last_turn["id"] == latest["id"] {
+                        // 只读历史和旧版客户端的摘要都不能单独确认一道新题；
+                        // 摘要缺少同轮追加，后续列表读取失败时尤其不能拿它恢复旧题。
+                        if !shared {
+                            set_question(&mut latest, QuestionChange::Closed);
+                        } else if view == "summary" {
+                            let known = rows
+                                .first()
+                                .and_then(|turn| confirmed_question(&activity.last_turn, turn));
+                            set_question(
+                                &mut latest,
+                                known.map_or(QuestionChange::Closed, QuestionChange::Asked),
+                            );
+                        }
                         activity.last_turn = latest;
                         activity.fingerprint = None;
                         activity.revision += 1;
@@ -2343,6 +2433,168 @@ mod tests {
         assert_eq!(
             page["data"][0]["activity"]["lastTurn"]["asyncQuestionId"],
             "next"
+        );
+        rpc.close();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn async_question_recheck_keeps_only_confirmed_questions_in_the_same_shared_turn() {
+        let question = json!({"type":"agentMessage","id":"q","delivery":"async",
+            "questions":[{"title":"题干只在详情中显示"}]});
+        let confirmed = json!({"result":{"data":[{"item":question}]}});
+        let failed = json!({"error":{"code":-32603,"message":"执行过程暂不可读"}});
+        let snapshot = Arc::new(StdMutex::new(json!({
+            "loaded":["thread"], "version":1,
+            "turn":{"id":"turn","status":"inProgress","items":[question]},
+            "tail":failed
+        })));
+        let backend = snapshot.clone();
+        let (rpc, _, _, task) = test_support::mock(move |method, params| {
+            let row = backend.lock().unwrap();
+            let result = match method {
+                "thread/loaded/list" => json!({"data":row["loaded"]}),
+                "thread/list" => json!({"data":[{"id":"thread","updatedAt":row["version"],
+                    "status":{"type":"active"}}]}),
+                "thread/resume" => json!({"thread":{"id":"thread"}}),
+                "thread/turns/list" => json!({"data":[row["turn"]]}),
+                // 最近一页只有工具进展，真正的题目或回复在下一页，故意让下一页间歇失败。
+                "thread/items/list" if params["cursor"].is_null() => json!({
+                    "data":[{"item":{"type":"commandExecution","id":"progress"}}],
+                    "nextCursor":"earlier"
+                }),
+                "thread/items/list" => {
+                    assert_eq!(params["cursor"], "earlier");
+                    return row["tail"].clone();
+                }
+                _ => panic!("意外调用：{method}"),
+            };
+            json!({"result":result})
+        })
+        .await;
+        let bridge = Bridge::new(rpc.clone());
+        let latest = || async {
+            let page = bridge.list(json!({"activity":"1"})).await.unwrap();
+            assert!(!page.to_string().contains("题干只在详情中显示"));
+            page["data"][0]["activity"]["lastTurn"].clone()
+        };
+        // 首次读取失败时，即使旧客户端刚读过带题号的摘要，也不能把候选题号当成待办。
+        bridge.sync_loaded().await.unwrap();
+        bridge.summary_turns("thread", None).await.unwrap();
+        assert!(latest().await["asyncQuestionId"].is_null());
+        snapshot.lock().unwrap()["tail"] = confirmed.clone();
+        assert_eq!(latest().await["asyncQuestionId"], "q");
+
+        // 列表版本变化，但仍是原轮次。首条请求不代表追加回复，进度也不能覆盖待答状态。
+        {
+            let mut row = snapshot.lock().unwrap();
+            row["version"] = json!(2);
+            row["turn"]["items"] = json!([{"type":"userMessage","id":"initial"},
+                {"type":"agentMessage","phase":"commentary","id":"progress"}]);
+            row["tail"] = failed.clone();
+        }
+        assert_eq!(latest().await["asyncQuestionId"], "q");
+        snapshot.lock().unwrap()["tail"] =
+            json!({"result":{"data":[{"item":{"type":"mcpToolCall","id":"tool"}}]}});
+        assert_eq!(latest().await["asyncQuestionId"], "q");
+        // 失败不缓存列表版本。同一版本重试读到真实回复后，后续失败不会复活旧题。
+        snapshot.lock().unwrap()["tail"] =
+            json!({"result":{"data":[{"item":{"type":"userMessage","id":"answer"}}]}});
+        assert!(latest().await["asyncQuestionId"].is_null());
+        {
+            let mut row = snapshot.lock().unwrap();
+            row["version"] = json!(3);
+            row["turn"]["items"] = json!([question]);
+            row["tail"] = failed.clone();
+        }
+        assert!(latest().await["asyncQuestionId"].is_null());
+
+        // 客户端两次查询之间曾失去共享权限，即使轮次和时间戳没变，也必须重新确认。
+        snapshot.lock().unwrap()["tail"] = confirmed.clone();
+        assert_eq!(latest().await["asyncQuestionId"], "q");
+        snapshot.lock().unwrap()["loaded"] = json!([]);
+        bridge.sync_loaded().await.unwrap();
+        {
+            let mut row = snapshot.lock().unwrap();
+            row["loaded"] = json!(["thread"]);
+            row["tail"] = failed.clone();
+        }
+        assert!(latest().await["asyncQuestionId"].is_null());
+        snapshot.lock().unwrap()["tail"] = confirmed;
+        assert_eq!(latest().await["asyncQuestionId"], "q");
+        {
+            let mut row = snapshot.lock().unwrap();
+            row["version"] = json!(4);
+            row["turn"] = json!({"id":"new","status":"inProgress","items":[]});
+            row["tail"] = failed;
+        }
+        assert_eq!(latest().await, json!({"id":"new","status":"inProgress"}));
+        rpc.close();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn async_question_reply_during_failed_recheck_wins_over_old_cache() {
+        let version = AtomicU64::new(0);
+        let (rpc, events, calls, task) = test_support::mock(move |method, _| {
+            let result = match method {
+                "thread/loaded/list" => json!({"data":["thread"]}),
+                "thread/list" => json!({"data":[{"id":"thread","status":{"type":"active"},
+                    "updatedAt":version.fetch_add(1, Ordering::SeqCst)}]}),
+                "thread/resume" => json!({"thread":{"id":"thread"}}),
+                "thread/turns/list" => {
+                    json!({"data":[{"id":"turn","status":"inProgress","items":[]}]})
+                }
+                "thread/items/list" => return Value::Null,
+                _ => panic!("意外调用：{method}"),
+            };
+            json!({"result":result})
+        })
+        .await;
+        let bridge = Bridge::new(rpc.clone());
+        let complete = |item: Value| {
+            bridge.receive(
+                rpc.epoch(),
+                json!({"method":"item/completed",
+            "params":{"threadId":"thread","turnId":"turn","item":item}}),
+            )
+        };
+        complete(json!({"type":"agentMessage","id":"q","delivery":"async",
+            "questions":[{"title":"测试"}]}))
+        .await;
+        let first = bridge.list(json!({"activity":"1"})).await.unwrap();
+        assert_eq!(
+            first["data"][0]["activity"]["lastTurn"]["asyncQuestionId"],
+            "q"
+        );
+
+        // 等待复核真正发出，再让桌面先回复、旧读取后失败，避免用固定延时猜测顺序。
+        let reader = bridge.clone();
+        let reading = tokio::spawn(async move { reader.list(json!({"activity":"1"})).await });
+        let request = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(id) = calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|call| call["method"] == "thread/items/list")
+                    .map(|call| call["id"].clone())
+                {
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        complete(json!({"type":"userMessage","id":"answer"})).await;
+        events
+            .send(json!({"id":request,"error":{"code":-32603,"message":"复核失败"}}))
+            .unwrap();
+        let page = reading.await.unwrap().unwrap();
+        assert_eq!(
+            page["data"][0]["activity"]["lastTurn"],
+            json!({"id":"turn","status":"inProgress"})
         );
         rpc.close();
         task.abort();

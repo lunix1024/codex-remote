@@ -141,7 +141,7 @@ impl Host {
         lease_id: String,
         request_id: String,
         text: String,
-        authorized: impl Fn() -> bool + Send + 'static,
+        authorized: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Value> {
         let request =
             Uuid::parse_str(&request_id).map_err(|_| AppError::new(400, "Dot 消息编号无效。"))?;

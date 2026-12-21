@@ -193,6 +193,20 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     label(w, 222, "登录系统后自动启动并收起到托盘", w.font);
     label(w, 223, "关闭窗口时", w.visual.button_font);
     label(w, 224, "收起到托盘，保持手机连接", w.font);
+    label(w, 290, dot::VIEW_LABEL, w.visual.button_font);
+    label(
+        w,
+        291,
+        "能登录主机的所有客户端都能查看，打开可能标为已读",
+        w.font,
+    );
+    label(w, 292, dot::SEND_LABEL, w.visual.button_font);
+    label(
+        w,
+        293,
+        "能登录主机的所有客户端都能代表你向 Dot 发消息",
+        w.font,
+    );
     label(w, 225, "关于", w.font);
     label(w, 226, "Codex Remote", w.visual.button_font);
     label(
@@ -297,6 +311,9 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     );
     SetPropW(address_field, wide("remote-font").as_ptr(), w.font);
     w.autostart = button(w, AUTOSTART, "开机启动：已关闭");
+    button(w, dot::VIEW, dot::VIEW_LABEL);
+    button(w, dot::SEND, dot::SEND_LABEL);
+    dot::sync(w);
     // 配置使用真正的原生输入控件，保留选中、复制、粘贴和键盘导航能力。
     // 口令默认遮挡，页面切换后自动恢复遮挡。
     label(w, 239, "连接配置", w.title_font);
@@ -480,21 +497,19 @@ pub(super) unsafe fn hit_test(hwnd: HWND, position: LPARAM) -> LRESULT {
 
 pub(super) unsafe fn set_autorun(w: &mut Window, enabled: bool) {
     w.visual.autorun = enabled;
+    set_switch(w.autostart, "开机启动", enabled);
+}
+
+/// 自绘开关只展示滑块。同步更新控件名称，让键盘用户和读屏软件也能识别功能与状态。
+pub(super) unsafe fn set_switch(control: HWND, label: &str, enabled: bool) {
     SetPropW(
-        w.autostart,
+        control,
         wide("remote-checked").as_ptr(),
         enabled as usize as HANDLE,
     );
-    SetWindowTextW(
-        w.autostart,
-        wide(if enabled {
-            "开机启动：已开启"
-        } else {
-            "开机启动：已关闭"
-        })
-        .as_ptr(),
-    );
-    InvalidateRect(w.autostart, null(), 0);
+    let state = if enabled { "已开启" } else { "已关闭" };
+    SetWindowTextW(control, wide(format!("{label}：{state}")).as_ptr());
+    InvalidateRect(control, null(), 0);
 }
 
 /// 提交反馈固定在操作区上方，保持字段位置稳定；错误不用弹窗打断输入。
@@ -570,7 +585,7 @@ pub(super) unsafe fn resize_resources(w: &mut Window) {
             219 | 206 | 230 | 232 | 239 | 260 | 270 | 280 => w.title_font,
             204 => w.heading_font,
             202 | 283 => w.visual.section_font,
-            213 | 221 | 223 | 226 | 284 | 286 => w.visual.button_font,
+            213 | 221 | 223 | 226 | 284 | 286 | 290 | 292 => w.visual.button_font,
             209 | 228 | 245 | 246 | 251 | 263 | 264 | 265 | 282 => w.visual.small_font,
             value if value == LINKS as i32 => w.visual.mono_font,
             value
@@ -778,6 +793,8 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
         address::SAVE => Icon::Check,
         address::CANCEL => Icon::Back,
         AUTOSTART => Icon::Power,
+        dot::VIEW => Icon::Eye,
+        dot::SEND => Icon::Radio,
         form::REVEAL => {
             if text(handle) == "隐藏" {
                 Icon::EyeOff
@@ -945,9 +962,8 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
                     }
                 }
                 205 | 207 | 209 | 215 | 218 | 220 | 222 | 224 | 225 | 228 | 229 | 231 | 238
-                | 244 | 245 | 246 | 251 | 261 | 263 | 264 | 265 | 271 | 281 | 282 | 285 | 287 => {
-                    p.muted
-                }
+                | 244 | 245 | 246 | 251 | 261 | 263 | 264 | 265 | 271 | 281 | 282 | 285 | 287
+                | 291 | 293 => p.muted,
                 288 => p.accent,
                 _ => p.text,
             }
@@ -1158,7 +1174,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         COPY | START | form::SAVE | address::SAVE | CONFIRM_REPAIR | ACCEPT
     ) || id == REPAIR && name != "更新连接"
         || id == CONNECTION_SETTINGS && width > 180.;
-    if id == AUTOSTART {
+    let switch = matches!(id, AUTOSTART | dot::VIEW | dot::SEND);
+    if switch {
         let checked = !GetPropW(hwnd, wide("remote-checked").as_ptr()).is_null();
         let track = if disabled {
             p.line
@@ -1275,7 +1292,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         GdipDeletePen(pen);
         GdipDeletePath(path);
     }
-    if id == AUTOSTART {
+    if switch {
         return;
     }
     if title_bar {

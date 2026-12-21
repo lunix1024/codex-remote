@@ -10,7 +10,6 @@ pub(super) struct Grid {
     pub x: i32,
     pub y: i32,
     pub span: i32,
-    pub gap: i32,
     pub port: i32,
     pub qr: i32,
     pub qr_y: i32,
@@ -38,7 +37,6 @@ impl Grid {
         };
         let x = center - span / 2;
         let y = ((height - 624) / 2 + 64).max(33);
-        let gap = ((height - 235) / 5).clamp(62, 82);
         let port = (span / 4).clamp(108, 140);
         let update = w.connection.phase == connection::Phase::UpdateAvailable;
         let qr = (height - 371 - if update { 38 } else { 0 }).clamp(158, 222);
@@ -51,7 +49,6 @@ impl Grid {
             x,
             y,
             span,
-            gap,
             port,
             qr,
             qr_y,
@@ -63,6 +60,14 @@ impl Grid {
     }
     pub fn qr_top(&self) -> i32 {
         self.qr_y + self.qr + 28
+    }
+
+    /// 前景控件与背景图标共享五行偏好设置的起点、行高和“关于”区域的起点。
+    /// 最小窗口也给每行双行文字留下 54 个逻辑像素，底部为版本与退出操作预留空间。
+    pub fn preference_rows(&self) -> (i32, i32, i32) {
+        let start = self.y + 68;
+        let gap = ((self.height - start - 163) / 5).clamp(54, 82);
+        (start, gap, start + 5 * gap)
     }
 }
 
@@ -81,7 +86,6 @@ pub(in super::super) unsafe fn layout(w: &Window) {
         x,
         y,
         span,
-        gap,
         port,
         qr,
         qr_y,
@@ -264,8 +268,8 @@ pub(in super::super) unsafe fn layout(w: &Window) {
         }
         Page::Preferences => {
             place(219, x, y, span, 36);
-            place(220, x, y + 51, span, 22);
-            let row = y + 80;
+            place(220, x, y + 41, span, 22);
+            let (row, gap, about) = grid.preference_rows();
             let a = x + 51;
             place(213, a, row + gap / 2 - 13, 100, 26);
             for (n, id) in [FOLLOW, LIGHT, DARK].into_iter().enumerate() {
@@ -278,16 +282,23 @@ pub(in super::super) unsafe fn layout(w: &Window) {
                     32,
                 );
             }
-            for (num, id) in [(1, 221), (2, 223)] {
+            for (num, id, switch) in [
+                (1, 221, Some(AUTOSTART)),
+                (2, 223, None),
+                (3, 290, Some(dot::VIEW)),
+                (4, 292, Some(dot::SEND)),
+            ] {
                 let mid = row + num * gap + gap / 2;
-                place(id, a, mid - 24, span - 110, 24);
-                place(id + 1, a, mid + 3, span - 108, 22);
+                place(id, a, mid - 23, span - 110, 23);
+                place(id + 1, a, mid + 1, span - 108, 22);
+                if let Some(button) = switch {
+                    place(button, x + span - 49, mid - 16, 49, 32);
+                }
             }
-            place(AUTOSTART, x + span - 49, row + gap + gap / 2 - 16, 49, 32);
-            let about = row + 3 * gap + 18;
-            place(225, x, about, span, 24);
-            place(226, a, about + 38, span - 56, 24);
-            place(229, a, about + 64, span - 56, 22);
+            // 产品名和版本改为并排，缩放到小窗口时仍能保留两行完整的权限风险提示。
+            place(225, x, about + 8, span, 24);
+            place(226, a, about + 39, 125, 24);
+            place(229, a + 132, about + 39, span - 188, 24);
             place(228, x, height - 66, span - 140, 28);
             place(QUIT, x + span - 117, height - 72, 117, 40);
         }

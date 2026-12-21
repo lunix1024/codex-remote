@@ -24,12 +24,22 @@ fn footer(lines: &[String]) -> String {
         .join("\n")
 }
 
+/// 在 Windows 内置 CLI 上还观察到双尖括号，保留原来的单尖括号识别。
+/// 两种提示符都只占一列。只剥离行首的固定前缀，绝不替换消息和草稿中的符号。
+fn prompt_text(line: &str) -> Option<&str> {
+    #[cfg(windows)]
+    if let Some(text) = line.strip_prefix("» ") {
+        return Some(text);
+    }
+    line.strip_prefix("› ")
+}
+
 /// 只在输入框开头接受固定命令。光标位置比按字符截取更可靠，空输入框可能显示占位语。
 pub(super) fn ready(lines: &[String], cursor: (u16, u16)) -> bool {
     let row = usize::from(cursor.0);
     if cursor.1 != 2
         || row < lines.len().saturating_sub(FOOTER_SEARCH)
-        || !lines.get(row).is_some_and(|line| line.starts_with("› "))
+        || lines.get(row).and_then(|line| prompt_text(line)).is_none()
     {
         return false;
     }
@@ -42,9 +52,7 @@ pub(super) fn dot_menu(lines: &[String], cursor: (u16, u16)) -> bool {
     let row = usize::from(cursor.0);
     cursor.1 == 6
         && row >= lines.len().saturating_sub(FOOTER_SEARCH)
-        && lines
-            .get(row)
-            .is_some_and(|line| line.trim_end() == "› /dot")
+        && lines.get(row).and_then(|line| prompt_text(line.trim_end())) == Some("/dot")
         && footer(lines).contains("open your dot conversation")
 }
 
@@ -62,7 +70,7 @@ pub(super) fn in_room(lines: &[String]) -> bool {
 }
 
 fn prompt(line: &str) -> bool {
-    line.starts_with("› ") || line == "›"
+    prompt_text(line).is_some() || line == "›" || (cfg!(windows) && line == "»")
 }
 
 // 与内置 Codex 的 composer_layout.rs 一致。左侧留两列给输入提示，右侧一列给滚动箭头。
@@ -95,7 +103,7 @@ fn composer(lines: &[String], cursor: (u16, u16)) -> Option<&[String]> {
 pub(super) fn empty_composer(lines: &[String], cursor: (u16, u16)) -> bool {
     cursor.1 == 2
         && matches!(composer(lines, cursor), Some([line])
-            if line.trim_end_matches(' ') == "› Ask Codex to do anything")
+            if prompt_text(line.trim_end_matches(' ')) == Some("Ask Codex to do anything"))
         && lines
             .last()
             .is_some_and(|line| line.contains("for shortcuts"))
@@ -106,8 +114,9 @@ pub(super) fn empty_composer(lines: &[String], cursor: (u16, u16)) -> bool {
 fn input_row(index: usize, line: &str) -> Option<&str> {
     let row = line.trim_end_matches(' ');
     match (index, row) {
-        (0, "›") | (_, "") => Some(""),
-        (0, _) => row.strip_prefix("› "),
+        (_, "") => Some(""),
+        (0, _) if prompt(row) => Some(prompt_text(row).unwrap_or("")),
+        (0, _) => None,
         _ => row.strip_prefix("  "),
     }
 }
@@ -116,7 +125,13 @@ fn input_row(index: usize, line: &str) -> Option<&str> {
 /// 加上 Dot 活动状态。仅允许这些已知状态和一组完整的导航键，不能把弹窗、
 /// 空输入提示或正文中恰好提及切换键的文字当成可提交状态。
 fn draft_navigation(line: &str) -> bool {
-    let Some(label) = line.trim().strip_suffix(" to switch · ⌃c to close") else {
+    // Windows 的快捷键标签拼写为 ctrl+c。仍须完整匹配结束键和导航，不能
+    // 只按“to close”判断，避免弹窗或无关界面中的提示截获回车。
+    let line = line.trim();
+    let label = line.strip_suffix(" to switch · ⌃c to close");
+    #[cfg(windows)]
+    let label = label.or_else(|| line.strip_suffix(" to switch · ctrl+c to close"));
+    let Some(label) = label else {
         return false;
     };
     let key = match label.strip_prefix("Dot · ") {
@@ -336,6 +351,25 @@ mod tests {
         lines[190] = "  ●  Dot".into();
         lines[191] = "  ⌃/ to switch · ⌃c to close".into();
         lines
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_prompt_and_key_labels_require_an_exact_match() {
+        // 启动、选中命令与提交文字是三次独立判断。不能将对话中间的符号当作提示。
+        let mut lines = draft(&["» Ask Codex to do anything"]);
+        lines[191] = "  ? for shortcuts  gpt-5".into();
+        assert!(ready(&lines, (188, 2)));
+        lines[188] = "» /dot".into();
+        lines[191] = "  open your Dot conversation".into();
+        assert!(dot_menu(&lines, (188, 6)));
+        lines[188] = "» /dot test".into();
+        assert!(!dot_menu(&lines, (188, 6)));
+        lines[188] = "» 甲»乙".into();
+        lines[191] = "  Dot · idle · ctrl+/ to switch · ctrl+c to close".into();
+        assert!(matches_composer(&lines, (188, 7), "甲»乙"));
+        lines[191] = "  Dot · idle · ctrl+/ to switch · ctrl+x to close".into();
+        assert!(!matches_composer(&lines, (188, 7), "甲»乙"));
     }
 
     #[test]

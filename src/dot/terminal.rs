@@ -2,18 +2,30 @@
 //! 既不读取凭据，也不把房间内容、控制序列或终端报错写入日志、文件和普通事件流。
 use super::{outbound, screen, Access};
 use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::Read,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::process::CommandExt,
     },
+    process::Child,
+};
+use std::{
+    io::{self, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+
+// 两个平台只替换伪终端的生命周期和管道。输入核对、授权、回显与消息提取共用同一套逻辑。
+#[cfg(windows)]
+#[path = "terminal_windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::Pty;
 
 const ROWS: u16 = 192;
 const COLUMNS: u16 = 140;
@@ -31,6 +43,15 @@ fn command(binary: &Path) -> Command {
             | "SSL_CERT_DIR" => {
                 cmd.env(key, val);
             }
+            // Windows 在清空继承环境后仍需能找到用户配置、系统组件和临时目录。
+            // 只允许本地路径和用户标识，避免将服务口令和其他进程的启动参数传入 TUI。
+            #[cfg(windows)]
+            "SYSTEMROOT" | "WINDIR" | "SYSTEMDRIVE" | "COMSPEC" | "PATHEXT" | "TEMP" | "TMP"
+            | "USERPROFILE" | "HOMEDRIVE" | "HOMEPATH" | "USERNAME" | "APPDATA"
+            | "LOCALAPPDATA" | "PROGRAMDATA" | "PROGRAMFILES" | "PROGRAMFILES(X86)"
+            | "PROGRAMW6432" => {
+                cmd.env(key, val);
+            }
             _ => {}
         }
     }
@@ -43,8 +64,15 @@ fn command(binary: &Path) -> Command {
 
 pub(super) async fn supports_dot(binary: &Path) -> bool {
     let mut cmd = tokio::process::Command::from(command(binary));
+    #[cfg(windows)]
+    {
+        // 从 GUI 查询功能清单时禁止闪出控制台，也不要继承用户当前打开的项目。
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        cmd.current_dir(std::env::temp_dir());
+    }
+    #[cfg(target_os = "macos")]
+    cmd.current_dir("/");
     cmd.args(["features", "list"])
-        .current_dir("/")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -74,6 +102,7 @@ pub(super) fn run(
     drive(&mut cmd, tx, enabled, inbox)
 }
 
+#[cfg(target_os = "macos")]
 struct Pty {
     // Rust 按声明顺序析构字段。macOS 在从端退出时可能等最后一批输出排空，
     // 必须先关主端再等待子进程，否则回复恰好到达时关闭页面可能卡在 wait4。
@@ -81,10 +110,12 @@ struct Pty {
     _process: Process,
 }
 
+#[cfg(target_os = "macos")]
 struct Process {
     child: Child,
 }
 
+#[cfg(target_os = "macos")]
 impl Pty {
     fn start(cmd: &mut Command) -> io::Result<Self> {
         let mut master = -1;
@@ -164,6 +195,7 @@ impl Pty {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Process {
     fn drop(&mut self) {
         // 先结束进程组再 wait，避免已回收进程号被重用。关闭时绝不模拟键盘命令。
@@ -191,6 +223,8 @@ impl Drop for Process {
 struct Replies {
     bytes: Vec<u8>,
     blur: bool,
+    #[cfg(windows)]
+    win32_keys: bool,
     // Ratatui 的一次同步重绘可能分多次到达。清屏与重新绘制之间不能取消息。
     drawing: Option<Instant>,
 }
@@ -200,11 +234,37 @@ impl vt100::Callbacks for Replies {
         &mut self,
         screen: &mut vt100::Screen,
         first: Option<u8>,
-        _: Option<u8>,
+        intermediate: Option<u8>,
         params: &[&[u16]],
         c: char,
     ) {
+        // Windows 的 Codex 探测括号粘贴及 Win32 按键报告后才切换到分帧输入。
+        // 某些 ConPTY 版本自行处理查询。只应答实际透传到这里的两种 DECRQM，
+        // 严格区分带 $ 的查询和普通控制序列，不把任意终端参数拼成回复。
+        if intermediate.is_some() {
+            #[cfg(windows)]
+            match (first, intermediate, params, c) {
+                (Some(b'?'), Some(b'$'), [[2004]], 'p') => {
+                    self.bytes.extend_from_slice(if screen.bracketed_paste() {
+                        b"\x1b[?2004;1$y"
+                    } else {
+                        b"\x1b[?2004;2$y"
+                    });
+                }
+                (Some(b'?'), Some(b'$'), [[9001]], 'p') => {
+                    self.bytes.extend_from_slice(if self.win32_keys {
+                        b"\x1b[?9001;1$y"
+                    } else {
+                        b"\x1b[?9001;2$y"
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
         match (first, params, c) {
+            #[cfg(windows)]
+            (Some(b'?'), [[9001]], 'h' | 'l') => self.win32_keys = c == 'h',
             (None, [[6]], 'n') => {
                 let (row, col) = screen.cursor_position();
                 let _ = write!(self.bytes, "\x1b[{};{}R", row + 1, col + 1);
@@ -212,7 +272,11 @@ impl vt100::Callbacks for Replies {
             (None, [[5]], 'n') => self.bytes.extend_from_slice(b"\x1b[0n"),
             (None, [[0]] | [], 'c') => self.bytes.extend_from_slice(b"\x1b[?6c"),
             (Some(b'?'), [[1004]], 'h') => {
-                self.bytes.extend_from_slice(b"\x1b[O");
+                // ConPTY 自己就可能请求焦点报告，Windows CLI 又会关闭它。
+                // 此时写入失焦序列可能被解析为用户按键，不能当作通用握手。
+                if !cfg!(windows) {
+                    self.bytes.extend_from_slice(b"\x1b[O");
+                }
                 self.blur = true;
             }
             (Some(b'?'), [[2026]], 'h') => {
@@ -241,6 +305,30 @@ enum Phase {
     Live,
 }
 
+/// 授权核对与写入放在同一个线程连续执行。macOS 直接写入主端，Windows 必须
+/// 把核对动作也交给管道写线程，避免排队期间撤销权限后仍补写回车。
+trait TerminalInput: Write {
+    fn write_checked(
+        &mut self,
+        bytes: &[u8],
+        valid: impl FnOnce() -> bool + Send + 'static,
+    ) -> io::Result<()>;
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl TerminalInput for std::fs::File {
+    fn write_checked(
+        &mut self,
+        bytes: &[u8],
+        valid: impl FnOnce() -> bool + Send + 'static,
+    ) -> io::Result<()> {
+        if !valid() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.write_all(bytes)
+    }
+}
+
 fn drive(
     cmd: &mut Command,
     tx: &watch::Sender<Option<Value>>,
@@ -254,6 +342,7 @@ fn drive(
     let mut deadline = Instant::now() + Duration::from_secs(25);
     let mut next = Instant::now();
     let mut dirty = false;
+    let mut missing_footer = None;
     let mut previous = None;
     let mut sending = None;
     while !tx.is_closed() && !enabled.has_changed().unwrap_or(true) && enabled.borrow().enabled {
@@ -306,7 +395,11 @@ fn drive(
             });
         }
         match phase {
-            Phase::Ready if screen::ready(&lines, cursor) && vt.callbacks().blur => {
+            Phase::Ready
+                if screen::ready(&lines, cursor)
+                    && (vt.callbacks().blur
+                        || (cfg!(windows) && vt.screen().bracketed_paste())) =>
+            {
                 deadline = now + Duration::from_secs(6);
                 phase = Phase::Typing(0);
             }
@@ -322,6 +415,7 @@ fn drive(
                 };
             }
             Phase::Menu if screen::dot_menu(&lines, cursor) => {
+                #[cfg(target_os = "macos")]
                 pty.master.write_all(b"\x1b[O").map_err(|_| IO_ERROR)?;
                 phase = Phase::Confirm;
             }
@@ -329,7 +423,14 @@ fn drive(
                 if !screen::dot_menu(&lines, cursor) {
                     return Err("Dot 菜单已变化，已停止操作。");
                 }
-                pty.master.write_all(b"\r").map_err(|_| IO_ERROR)?;
+                // 确认菜单也可能改变已读状态，撤销查看或关页后不可继续进入。
+                let access = enabled.clone();
+                let frames = tx.clone();
+                pty.master
+                    .write_checked(b"\r", move || {
+                        !frames.is_closed() && !access.has_changed().unwrap_or(true)
+                    })
+                    .map_err(|_| IO_ERROR)?;
                 phase = Phase::Opening;
                 deadline = now + Duration::from_secs(35);
             }
@@ -341,13 +442,25 @@ fn drive(
             }
             Phase::Live => {
                 if !screen::in_room(&lines) {
+                    // ConPTY 会独立合并终端重绘，可能先交付清屏或同步结束标志，
+                    // 下一批才恢复页脚。这期间不发布快照、不取发送请求、不确认回车。
+                    // 若始终无法确认仍在目标界面，按原有逻辑停止同步。
+                    if cfg!(windows)
+                        && missing_footer.get_or_insert(now).elapsed() < Duration::from_millis(500)
+                    {
+                        dirty = true;
+                        continue;
+                    }
                     return Err("已离开 Dot 或无法识别当前界面，已停止同步。");
                 }
+                missing_footer = None;
                 let current = screen::messages(&lines);
                 inbox.set_ready();
                 if enabled.borrow().send {
                     let frame = Composer {
                         vt: vt.screen(),
+                        #[cfg(windows)]
+                        win32_keys: vt.callbacks().win32_keys,
                         lines: &lines,
                         current: &current,
                     };
@@ -388,6 +501,8 @@ fn drive(
 
 struct Composer<'a> {
     vt: &'a vt100::Screen,
+    #[cfg(windows)]
+    win32_keys: bool,
     lines: &'a [String],
     current: &'a [screen::Message],
 }
@@ -404,7 +519,19 @@ fn paste(text: &str) -> Vec<u8> {
     fn block(data: &mut Vec<u8>, chunk: &str) {
         if !chunk.is_empty() {
             data.extend_from_slice(b"\x1b[200~");
+            #[cfg(target_os = "macos")]
             data.extend_from_slice(chunk.as_bytes());
+            #[cfg(windows)]
+            for &byte in chunk.as_bytes() {
+                // 原始 LF 在部分 ConPTY 输入模式下等同于 Ctrl+Enter，可能绕过
+                // 草稿核对提前提交。以虚拟键码为 0 的固定 Win32 报告表示换行。
+                // 接收端若没有启用分帧粘贴，不会得到回车键，草稿不匹配则取消。
+                if byte == b'\n' {
+                    data.extend_from_slice(WINDOWS_LINE_BREAK);
+                } else {
+                    data.push(byte);
+                }
+            }
             data.extend_from_slice(b"\x1b[201~");
         }
     }
@@ -419,6 +546,9 @@ fn paste(text: &str) -> Vec<u8> {
     data
 }
 
+#[cfg(windows)]
+const WINDOWS_LINE_BREAK: &[u8] = b"\x1b[0;0;10;1;0;1_";
+
 const DRAFT_MISMATCH: &str = "无法核对 Dot 输入框，已取消发送。请刷新后重试。";
 
 enum SendStep {
@@ -430,7 +560,7 @@ enum SendStep {
 /// 只有 Snapshot 可以作为消息广播。所有状态均在同一 PTY 线程中推进，
 /// HTTP 请求不能直接操作主端。一旦进入 Submitted 再无回车或确认取消的路径。
 fn process_send(
-    writer: &mut File,
+    writer: &mut impl TerminalInput,
     inbox: &mut outbound::Inbox,
     sending: &mut Option<Sending>,
     frame: Composer<'_>,
@@ -440,21 +570,28 @@ fn process_send(
     let now = Instant::now();
     let cursor = frame.vt.cursor_position();
     let editable = frame.vt.bracketed_paste() && !frame.vt.hide_cursor();
-    let valid = |inbox: &outbound::Inbox, request: &outbound::Request| {
-        inbox.valid(request) && !tx.is_closed() && !access.has_changed().unwrap_or(true)
+    let write_check = |inbox: &outbound::Inbox, request: &outbound::Request| {
+        let allowed = inbox.write_check(request);
+        let access = access.clone();
+        let frames = tx.clone();
+        move || allowed() && !frames.is_closed() && !access.has_changed().unwrap_or(true)
     };
     match sending.take() {
         None => {
             let Some(request) = inbox.next() else {
                 return Ok(SendStep::Snapshot);
             };
-            if !editable || !screen::empty_composer(frame.lines, cursor) || !valid(inbox, &request)
-            {
+            #[cfg(windows)]
+            if request.text.contains('\n') && !frame.win32_keys {
+                request.reject("当前 Windows 终端无法安全输入换行，请发送单行文字。");
+                return Ok(SendStep::Snapshot);
+            }
+            if !editable || !screen::empty_composer(frame.lines, cursor) {
                 request.reject("未确认 Dot 主对话的空输入框，未发送。请刷新后重试。");
                 return Ok(SendStep::Snapshot);
             }
             writer
-                .write_all(&paste(&request.text))
+                .write_checked(&paste(&request.text), write_check(inbox, &request))
                 .map_err(|_| IO_ERROR)?;
             *sending = Some(Sending::Pasted(request, now));
             Ok(SendStep::Draft)
@@ -473,12 +610,15 @@ fn process_send(
                 *sending = Some(Sending::Pasted(request, start));
                 return Ok(SendStep::Draft);
             }
-            if !valid(inbox, &request) {
-                return Err("Dot 连接已失效，已取消发送。");
-            }
             // 先标记再写入，部分写入、进程退出和网络断开均按结果未知处理。
             request.mark_submitted();
-            writer.write_all(b"\r").map_err(|_| IO_ERROR)?;
+            if let Err(error) = writer.write_checked(b"\r", write_check(inbox, &request)) {
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    // 写线程明确拒绝执行，回车从未写出，可向客户端确认未发送。
+                    request.reject("Dot 连接已失效，已取消发送。");
+                }
+                return Err(IO_ERROR);
+            }
             *sending = Some(Sending::Submitted(request, now, frame.current.to_vec()));
             Ok(SendStep::Draft)
         }
@@ -512,6 +652,14 @@ mod tests {
         for block in encoded.split_terminator("\x1b[201~") {
             let payload = block.strip_prefix("\x1b[200~").unwrap();
             assert!(!payload.contains(['/', '\\', '%']) || payload.len() == 1);
+            #[cfg(windows)]
+            {
+                assert!(!payload.contains('\n'));
+                plain.push_str(
+                    &payload.replace(std::str::from_utf8(WINDOWS_LINE_BREAK).unwrap(), "\n"),
+                );
+            }
+            #[cfg(target_os = "macos")]
             plain.push_str(payload);
         }
         assert_eq!(plain, text);
@@ -553,6 +701,8 @@ mod tests {
         let mut writer = tempfile::tempfile().unwrap();
         let frame = Composer {
             vt: screen.screen(),
+            #[cfg(windows)]
+            win32_keys: true,
             lines: &lines,
             current: &[],
         };
@@ -566,11 +716,27 @@ mod tests {
         // 模拟回复刚到时立即关闭。子进程持续写，父进程特意不排空现有输出。
         let (done, finished) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let mut cmd = Command::new("/usr/bin/yes");
-            cmd.arg("simulated Dot update");
+            #[cfg(target_os = "macos")]
+            let mut cmd = {
+                let mut cmd = Command::new("/usr/bin/yes");
+                cmd.arg("simulated Dot update");
+                cmd
+            };
+            #[cfg(windows)]
+            let mut cmd = {
+                // 仅启动本测试程序中指定的输出夹具，验证大于管道容量的重绘不会卡住关闭。
+                let mut cmd = command(&std::env::current_exe().unwrap());
+                cmd.current_dir(std::env::temp_dir())
+                    .env("CODEX_REMOTE_DOT_TEST_OUTPUT", "1")
+                    .args(["--ignored", "--nocapture", "windows_dot_output_fixture"]);
+                cmd
+            };
             let mut pty = Pty::start(&mut cmd).unwrap();
-            let mut first = [0; 8];
-            assert!(pty.read(&mut first).unwrap() > 0);
+            let mut first = [0; 32 * 1024];
+            let start = Instant::now();
+            while pty.read(&mut first).unwrap() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(2));
+            }
             std::thread::sleep(Duration::from_millis(80));
             drop(pty);
             done.send(()).unwrap();
@@ -579,6 +745,19 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("终端未按时释放");
         worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "仅供 ConPTY 关闭测试启动的隔离子进程"]
+    fn windows_dot_output_fixture() {
+        if std::env::var("CODEX_REMOTE_DOT_TEST_OUTPUT").as_deref() != Ok("1") {
+            return;
+        }
+        let mut out = io::stdout().lock();
+        let start = Instant::now();
+        let batch = "simulated Dot update\r\n".repeat(256);
+        while start.elapsed() < Duration::from_secs(5) && out.write_all(batch.as_bytes()).is_ok() {}
     }
 
     #[test]
@@ -590,28 +769,44 @@ mod tests {
         {
             vt.process(&[*byte]);
         }
-        assert_eq!(
-            vt.callbacks().bytes,
-            b"\x1b[O\x1b[3;7R\x1b]11;rgb:0000/0000/0000\x1b\\"
-        );
+        let mut expected = Vec::new();
+        #[cfg(target_os = "macos")]
+        expected.extend_from_slice(b"\x1b[O");
+        expected.extend_from_slice(b"\x1b[3;7R\x1b]11;rgb:0000/0000/0000\x1b\\");
+        assert_eq!(vt.callbacks().bytes, expected);
         assert!(vt.callbacks().drawing.is_some());
         vt.process(b"\x1b[?2026l");
         assert!(vt.callbacks().drawing.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paste_queries_follow_negotiated_modes() {
+        let mut vt = vt100::Parser::new_with_callbacks(ROWS, COLUMNS, 0, Replies::default());
+        // 模拟控制台拆包、切换模式及无关查询。只有两个已知模式允许产生固定响应。
+        for byte in b"\x1b[?2004h\x1b[?2004$p\x1b[?9001$p\x1b[?9001h\x1b[?9001$p\x1b[?9999$p" {
+            vt.process(&[*byte]);
+        }
+        assert_eq!(
+            vt.callbacks().bytes,
+            b"\x1b[?2004;1$y\x1b[?9001;2$y\x1b[?9001;1$y"
+        );
     }
 
     /// 仅供手动验收。该测试会打开真实 Dot，可能更新已读状态；绝不输出原文或请求发送。
     #[tokio::test]
     #[ignore]
     async fn local_dot_visible_messages() {
-        let binary = Path::new("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
-        assert!(supports_dot(binary).await, "内置 CLI 无 tui_dots");
+        // 与正式主机使用相同的桌面安装发现逻辑，不自动转向全局命令行安装。
+        let binary = crate::desktop::check().await.unwrap().binary;
+        assert!(supports_dot(&binary).await, "内置 CLI 无 tui_dots");
         let (tx, mut rx) = watch::channel(None);
         let (_switch, enabled) = watch::channel(Access {
             enabled: true,
             send: false,
         });
         let (_outbox, inbox) = outbound::channel(|| true);
-        let task = tokio::task::spawn_blocking(move || run(binary, &tx, &enabled, inbox));
+        let task = tokio::task::spawn_blocking(move || run(&binary, &tx, &enabled, inbox));
         let result = tokio::time::timeout(Duration::from_secs(70), async {
             while rx.changed().await.is_ok() {
                 let count = rx
