@@ -207,10 +207,14 @@ impl Controller {
                 Event::Notice(message) => {
                     // 登录状态与手机连接相互独立。链接尚未生成时仅暂存提示；
                     // 生成后随当前地址一起更新，不干扰重启确认或正在编辑的配置。
-                    self.notice = Some(message);
+                    self.notice = (!message.is_empty()).then_some(message);
                     self.show_links();
                 }
                 Event::Confirm(reason, reply) => {
+                    if codex_remote::recovery_enabled() {
+                        let _ = reply.send(false);
+                        continue;
+                    }
                     self.pending = Some(reply);
                     self.update = Some(json!({"phase":"confirm","message":reason}));
                 }
@@ -398,13 +402,13 @@ thread_local! {
 
 pub(super) fn run(directory: PathBuf, tray: bool, initial: InitialState) {
     extern "C" {
-        fn cr_restore_dot_permissions();
+        fn cr_restore_host_permissions();
         fn cr_run(tray: bool, version: *const c_char);
     }
     const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
     // initialize 可能立即启动服务。先恢复本机权限，确保菜单栏启动、自动重启和首次
     // 客户端查询均与偏好页一致。原生代码按依赖关系同步设置查看和发送，不传递对象指针。
-    unsafe { cr_restore_dot_permissions() };
+    unsafe { cr_restore_host_permissions() };
     let mut controller = Controller::new(directory);
     controller.initialize(initial);
     CONTROLLER.set(Some(controller));
@@ -418,6 +422,20 @@ pub(super) fn run(directory: PathBuf, tray: bool, initial: InitialState) {
 #[no_mangle]
 extern "C" fn cr_set_dot_enabled(enabled: bool) {
     codex_remote::set_dot_enabled(enabled);
+}
+
+// 授权仅来自 AppKit 本机开关，不能通过远程 API 修改。
+#[no_mangle]
+extern "C" fn cr_set_recovery_enabled(enabled: bool) {
+    codex_remote::set_recovery_enabled(enabled);
+    if enabled {
+        // 从本机等待确认切换到手机诊断，不能把打开开关视为同意关闭应用。
+        CONTROLLER.with_borrow_mut(|state| {
+            if let Some(host) = state {
+                host.pending.take();
+            }
+        });
+    }
 }
 
 /// 发送权限单独授权。服务会令旧的 Dot 页面失效，避免已打开的只读页面自动变为可写。

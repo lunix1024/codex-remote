@@ -4,19 +4,21 @@
 
 extern char *cr_request(const char *json);
 extern void cr_free(char *response);
+extern void cr_set_recovery_enabled(bool enabled);
 extern void cr_set_dot_enabled(bool enabled);
 extern void cr_set_dot_send_enabled(bool enabled);
 
-// 本机单独保存两项权限，不随连接配置导入。升级时即使已经允许查看，也不会授权发送。
+// 本机单独保存三项权限，不随连接配置导入。升级时即使已经允许查看，也不会授权发送。
+static NSString *const CRRecoveryKey = @"HostRemoteRecovery";
 static NSString *const CRDotEnabledKey = @"HostDotRemoteViewing";
 static NSString *const CRDotSendEnabledKey = @"HostDotRemoteSending";
-static bool dotPreference(NSString *key) {
+static bool accessPreference(NSString *key) {
     id value = [NSUserDefaults.standardUserDefaults objectForKey:key];
     // boolForKey: 会把字符串 "YES" 和非零数字也转成真。缺失或损坏的偏好一律按关闭处理。
     return value && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() && [value boolValue];
 }
 
-static void saveDotPreference(NSString *key, bool enabled) {
+static void saveAccessPreference(NSString *key, bool enabled) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     id previous = [defaults objectForKey:key];
     // macOS 可能认为数字 1 和布尔值 YES 相等，从而跳过类型更新。只有用户主动
@@ -35,13 +37,14 @@ static void applyDotPermissions(bool viewing, bool sending) {
     if (viewing) cr_set_dot_send_enabled(sending);
 }
 
-void cr_restore_dot_permissions(void) {
+void cr_restore_host_permissions(void) {
     // Rust 在 AppKit 事件循环和主机工作线程启动前调用，因此单独创建自动释放池。
     @autoreleasepool {
-        bool viewing = dotPreference(CRDotEnabledKey);
+        cr_set_recovery_enabled(accessPreference(CRRecoveryKey));
+        bool viewing = accessPreference(CRDotEnabledKey);
         // 清除不匹配的旧授权，防止之后仅开启查看就恢复发送权限。
         if (!viewing) [NSUserDefaults.standardUserDefaults removeObjectForKey:CRDotSendEnabledKey];
-        applyDotPermissions(viewing, dotPreference(CRDotSendEnabledKey));
+        applyDotPermissions(viewing, accessPreference(CRDotSendEnabledKey));
     }
 }
 
@@ -448,7 +451,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _service = [self add:_poster title:@"停止服务" icon:@"stop" style:CRGlass
         action:@selector(service:) frame:NSMakeRect(188, 199, 116, 37)];
     // 提示独占左栏一行，不挤占右栏的二维码或桥接更新入口。
-    _notice = [self add:_poster title:@"查看登录提示" icon:@"exclamationmark.triangle"
+    _notice = [self add:_poster title:@"查看桌面提示" icon:@"exclamationmark.triangle"
         style:CRGlass action:@selector(loginNotice:) frame:NSMakeRect(36, 248, 268, 37)];
     _notice.hidden = YES;
     _settings = [self add:root title:@"设置" icon:@"gearshape" style:CRText
@@ -515,13 +518,15 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     NSString *dotInfo = @"能登录本主机的所有客户端均可查看当前 Codex 账号的 Dot 消息。\n打开对话可能将消息标为已读。";
     NSString *sendTitle = @"允许远程发送 Dot 消息";
     NSString *sendInfo = @"能登录本主机的所有设备都可代表你向 Dot 发送消息。";
-    NSArray *names = @[@"外观", @"登录时打开", @"关闭窗口时", dotTitle, sendTitle, @"Codex Remote"];
+    NSString *repairTitle = @"允许远程修复 Codex";
+    NSString *repairInfo = @"故障时所有已登录客户端均可启动或重启桌面应用，可能中断任务。";
+    NSArray *names = @[@"外观", @"登录时打开", @"关闭窗口时", dotTitle, sendTitle, repairTitle, @"Codex Remote"];
     NSArray *icons = @[@"sun.max", @"power", @"menubar.rectangle", @"bubble.left.and.bubble.right",
-                       @"paperplane", @"info.circle"];
+                       @"paperplane", @"wrench.and.screwdriver", @"info.circle"];
     NSArray *descriptions = @[@"", @"登录系统后自动启动并收起到菜单栏", @"收起到菜单栏，保持手机连接",
-        dotInfo, sendInfo, [NSString stringWithFormat:@"版本 %@ · macOS", self.version]];
+        dotInfo, sendInfo, repairInfo, [NSString stringWithFormat:@"版本 %@ · macOS", self.version]];
     // 偏好页高度固定。常规行用相同的间距，Dot 额外留一行完整显示已读提示。
-    const CGFloat top = 88, step = 61, extra = 18;
+    const CGFloat top = 81, step = 52, extra = 18;
     const NSUInteger dotRow = 3;
     const CGFloat dotTop = top + dotRow * step, sendTop = dotTop + step + extra;
     for (NSUInteger i = 0; i < names.count; i++) {
@@ -551,7 +556,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     [_prefs addSubview:_login];
     [self refreshLogin];
     _dotAccess = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, dotTop + 8, 46, 30)];
-    _dotAccess.state = dotPreference(CRDotEnabledKey) ? NSControlStateValueOn : NSControlStateValueOff;
+    _dotAccess.state = accessPreference(CRDotEnabledKey) ? NSControlStateValueOn : NSControlStateValueOff;
     _dotAccess.target = self;
     _dotAccess.action = @selector(dotAccessChanged:);
     _dotAccess.accessibilityLabel = dotTitle;
@@ -559,13 +564,20 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     [_prefs addSubview:_dotAccess];
     _dotSendAccess = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, sendTop + 8, 46, 30)];
     _dotSendAccess.enabled = _dotAccess.state == NSControlStateValueOn;
-    _dotSendAccess.state = _dotSendAccess.enabled && dotPreference(CRDotSendEnabledKey)
+    _dotSendAccess.state = _dotSendAccess.enabled && accessPreference(CRDotSendEnabledKey)
         ? NSControlStateValueOn : NSControlStateValueOff;
     _dotSendAccess.target = self;
     _dotSendAccess.action = @selector(dotAccessChanged:);
     _dotSendAccess.accessibilityLabel = sendTitle;
     _dotSendAccess.accessibilityHelp = sendInfo;
     [_prefs addSubview:_dotSendAccess];
+    NSSwitch *repair = [[NSSwitch alloc] initWithFrame:NSMakeRect(538, sendTop + step + 8, 46, 30)];
+    repair.state = accessPreference(CRRecoveryKey) ? NSControlStateValueOn : NSControlStateValueOff;
+    repair.target = self;
+    repair.action = @selector(recoveryChanged:);
+    repair.accessibilityLabel = repairTitle;
+    repair.accessibilityHelp = repairInfo;
+    [_prefs addSubview:repair];
     label(_prefs, NSMakeRect(0, 521, 394, 22), @"退出后，电脑上的任务会继续运行。",
           13, NSFontWeightRegular, muted());
     [self add:_prefs title:@"退出程序" icon:@"power" style:CRDanger action:@selector(exit:)
@@ -702,6 +714,12 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
         mode == 2 ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : nil;
 }
 
+- (void)recoveryChanged:(NSSwitch *)sender {
+    bool enabled = sender.state == NSControlStateValueOn;
+    saveAccessPreference(CRRecoveryKey, enabled);
+    cr_set_recovery_enabled(enabled);
+}
+
 - (void)dotAccessChanged:(NSSwitch *)sender {
     // 仅主动操作已启用的发送开关才能授予发送权限。再次打开查看时始终从只读开始。
     bool viewing = _dotAccess.state == NSControlStateValueOn;
@@ -711,8 +729,8 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _dotSendAccess.enabled = viewing;
     _dotSendAccess.state = sending ? NSControlStateValueOn : NSControlStateValueOff;
     // 先写发送状态，避免在两次写入间中断时重新打开查看会复用旧的发送授权。
-    saveDotPreference(CRDotSendEnabledKey, sending);
-    saveDotPreference(CRDotEnabledKey, viewing);
+    saveAccessPreference(CRDotSendEnabledKey, sending);
+    saveAccessPreference(CRDotEnabledKey, viewing);
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -825,7 +843,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     // 提示不包含重启授权，也不会阻塞主线程继续接收主机状态。
     NSString *message = _state[@"notice"];
     if (!message.length || _window.attachedSheet) return;
-    [dialog(@"桌面登录提示", message, @"好", nil)
+    [dialog(@"桌面提示", message, @"好", nil)
         beginSheetModalForWindow:_window completionHandler:nil];
 }
 
@@ -894,7 +912,7 @@ typedef NS_ENUM(NSInteger, CRPage) { CRConnection, CRPreferences, CRConfiguratio
     _menuStatus.title = [@"Codex Remote · " stringByAppendingString:_status.stringValue];
     _notice.hidden = !ready || ![state[@"notice"] length];
     if (!_notice.hidden)
-        _menuStatus.title = [_menuStatus.title stringByAppendingString:@" · 有登录提示"];
+        _menuStatus.title = [_menuStatus.title stringByAppendingString:@" · 有桌面提示"];
     _item.button.toolTip = _menuStatus.title;
     _menuToggle.title = ready ? @"停止服务" : initialError ? @"检查连接配置" :
         confirm ? @"查看连接问题" : @"启动服务";

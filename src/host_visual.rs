@@ -228,6 +228,13 @@ pub(super) unsafe fn initialize(w: &mut Window) {
         "能登录主机的所有客户端都能代表你向 Dot 发消息",
         w.font,
     );
+    label(w, 294, RECOVERY_LABEL, w.visual.button_font);
+    label(
+        w,
+        295,
+        "故障时所有登录客户端均可重启桌面，可能中断任务",
+        w.font,
+    );
     label(w, 225, "关于", w.font);
     label(w, 226, "Codex Remote", w.visual.button_font);
     label(
@@ -335,6 +342,10 @@ pub(super) unsafe fn initialize(w: &mut Window) {
     button(w, dot::VIEW, dot::VIEW_LABEL);
     button(w, dot::SEND, dot::SEND_LABEL);
     dot::sync(w);
+    let repair = button(w, RECOVERY, RECOVERY_LABEL);
+    let enabled = restore_recovery(&w.form.directory);
+    codex_remote::set_recovery_enabled(enabled);
+    set_switch(repair, RECOVERY_LABEL, enabled);
     // 配置使用真正的原生输入控件，保留选中、复制、粘贴和键盘导航能力。
     // 口令默认遮挡，页面切换后自动恢复遮挡。
     label(w, 239, "连接配置", w.title_font);
@@ -606,7 +617,7 @@ pub(super) unsafe fn resize_resources(w: &mut Window) {
             219 | 206 | 230 | 232 | 239 | 260 | 270 | 280 => w.title_font,
             204 => w.heading_font,
             202 | 283 => w.visual.section_font,
-            213 | 221 | 223 | 226 | 284 | 286 | 290 | 292 => w.visual.button_font,
+            213 | 221 | 223 | 226 | 284 | 286 | 290 | 292 | 294 => w.visual.button_font,
             209 | 228 | 245 | 246 | 251 | 263 | 264 | 265 | 282 => w.visual.small_font,
             value if value == LINKS as i32 => w.visual.mono_font,
             value
@@ -816,6 +827,7 @@ pub(super) unsafe fn button_icon(id: usize, handle: HWND) -> Option<icons::Icon>
         AUTOSTART => Icon::Power,
         dot::VIEW => Icon::Eye,
         dot::SEND => Icon::Radio,
+        RECOVERY => Icon::Restart,
         form::REVEAL => {
             if text(handle) == "隐藏" {
                 Icon::EyeOff
@@ -985,7 +997,7 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
                 }
                 205 | 207 | 209 | 215 | 218 | 220 | 222 | 224 | 225 | 228 | 229 | 231 | 238
                 | 244 | 245 | 246 | 251 | 261 | 263 | 264 | 265 | 271 | 281 | 282 | 285 | 287
-                | 291 | 293 => p.muted,
+                | 291 | 293 | 295 => p.muted,
                 288 => p.accent,
                 _ => p.text,
             }
@@ -1196,7 +1208,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         COPY | START | form::SAVE | address::SAVE | CONFIRM_REPAIR | ACCEPT
     ) || id == REPAIR && name != "更新连接"
         || id == CONNECTION_SETTINGS && width > 180.;
-    let switch = matches!(id, AUTOSTART | dot::VIEW | dot::SEND);
+    let switch = matches!(id, AUTOSTART | dot::VIEW | dot::SEND | RECOVERY);
     if switch {
         let checked = !GetPropW(hwnd, wide("remote-checked").as_ptr()).is_null();
         let track = if disabled {

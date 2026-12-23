@@ -39,8 +39,10 @@ struct Pending {
     sender: oneshot::Sender<Result<Value>>,
 }
 struct Inner {
-    url: String,
-    token: String,
+    // 地址和内部凭据作为一个整体替换，任何时刻只有 run 任务拥有业务连接。
+    endpoint: watch::Sender<Option<(String, String)>>,
+    // 仅成功握手计数，失败重试不应让手机刚收到的故障确认立即失效。
+    generation: AtomicU64,
     connected: AtomicBool,
     running: AtomicBool,
     epoch: AtomicU64,
@@ -73,12 +75,16 @@ impl Drop for PendingGuard {
 
 impl Rpc {
     pub fn new(url: String, token: String) -> Arc<Self> {
+        Self::with_endpoint(Some((url, token)))
+    }
+
+    pub(crate) fn with_endpoint(endpoint: Option<(String, String)>) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
         let (stop, _) = watch::channel(false);
         Arc::new(Self {
             inner: Arc::new(Inner {
-                url,
-                token,
+                endpoint: watch::channel(endpoint).0,
+                generation: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 running: AtomicBool::new(false),
                 epoch: AtomicU64::new(0),
@@ -93,6 +99,28 @@ impl Rpc {
             }),
         })
     }
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
+    }
+
+    /// 复用既有 Bridge 和操作台账。切换地址只唤醒唯一的连接循环，绝不重放写请求。
+    pub(crate) async fn attach(
+        &self,
+        connection: &crate::desktop::AttachedConnection,
+    ) -> Result<()> {
+        if !self.connected() {
+            let target = (connection.url.clone(), connection.token.clone());
+            self.inner.endpoint.send_if_modified(|current| {
+                if current.as_ref() == Some(&target) {
+                    return false;
+                }
+                *current = Some(target);
+                true
+            });
+        }
+        self.connect().await
+    }
+
     pub fn connected(&self) -> bool {
         // close 可能与握手完成同时发生；停止标记优先，禁止短暂恢复为可写状态。
         !*self.inner.stop.borrow() && self.inner.connected.load(Ordering::SeqCst)
@@ -139,20 +167,28 @@ impl Rpc {
 
     async fn run(&self) {
         let mut stop = self.inner.stop.subscribe();
+        let mut endpoint = self.inner.endpoint.subscribe();
         loop {
             if *stop.borrow() {
                 break;
             }
-            let session = self.session();
+            let target = endpoint.borrow_and_update().clone();
+            let Some((url, token)) = target else {
+                tokio::select! { _ = stop.changed() => {}, _ = endpoint.changed() => {} }
+                continue;
+            };
             tokio::select! {
-                _ = session => {},
+                biased;
                 _ = stop.changed() => {},
+                _ = endpoint.changed() => {},
+                _ = self.session(url, token) => {},
             }
             self.disconnected(self.epoch());
             if *stop.borrow() {
                 break;
             }
             tokio::select! {
+                _ = endpoint.changed() => {},
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {},
                 _ = stop.changed() => {},
             }
@@ -161,17 +197,14 @@ impl Rpc {
         self.inner.changed.notify_waiters();
     }
 
-    async fn session(&self) -> Result<()> {
+    async fn session(&self, url: String, token: String) -> Result<()> {
         // 错误消息使用固定业务文案，底层握手错误可能包含带 Authorization 的请求。
-        let mut request = self
-            .inner
-            .url
-            .clone()
+        let mut request = url
             .into_client_request()
             .map_err(|_| AppError::new(503, "桌面连接地址无效"))?;
         request.headers_mut().insert(
             "Authorization",
-            format!("Bearer {}", self.inner.token)
+            format!("Bearer {token}")
                 .parse()
                 .map_err(|_| AppError::new(503, "桌面连接凭据无效"))?,
         );
@@ -232,6 +265,7 @@ impl Rpc {
         // 每次握手都覆盖旧值，缺失时不能沿用另一个实例的目录。
         *self.inner.codex_home.lock().unwrap() = result["codexHome"].as_str().map(Into::into);
         *self.inner.writer.lock().unwrap() = Some((epoch, sender));
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
         self.inner.connected.store(true, Ordering::SeqCst);
         let _ = self.inner.events.send(RpcEvent::Connected(epoch));
         self.inner.changed.notify_waiters();

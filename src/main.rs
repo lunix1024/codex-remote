@@ -202,35 +202,65 @@ async fn launch(
     // 启动锁与监听端口先取得，再发现/打开桌面；失败时不留下多余桌面实例。
     let _lock = platform::startup_lock(&runtime)?;
     let listener = bind_listener(&values.host, values.port)?;
-    #[cfg(windows)]
-    let preparation =
-        desktop::prepare_with_exit_wait(&runtime, exe, confirm, Some(exit_wait.as_ref()));
-    #[cfg(target_os = "macos")]
-    let preparation = desktop::prepare_with_confirmation(&runtime, exe, confirm);
-    // 初始化阶段也可取消。若退出检测和取消同时就绪，先处理取消，
-    // 让等待流程随本轮服务一起释放，避免用户取消后又重启 ChatGPT。
-    let attached = tokio::select! {
-        biased;
-        _ = wait_for_stop(&mut shutdown) => return Ok(()),
-        connection = preparation => connection?,
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let desktop_runtime = runtime.clone();
+    let exe = exe.to_path_buf();
+    let preparation = async move {
+        // 已开启远程修复时，不让无人值守的本地确认阻塞手机。拒绝仅表示本轮
+        // 不重启；后续必须由客户端基于新诊断明确确认。可选升级保留本机流程。
+        let prompt = move |reason: desktop::RestartPrompt<'_>| {
+            if matches!(reason, desktop::RestartPrompt::Required(_))
+                && codex_remote::recovery_enabled()
+            {
+                return false;
+            }
+            // 原生确认使用同步通道。让 Tokio 在单核主机也能继续处理登录及停止请求。
+            tokio::task::block_in_place(|| confirm(reason))
+        };
+        #[cfg(windows)]
+        return desktop::prepare_with_exit_wait(
+            &desktop_runtime,
+            &exe,
+            prompt,
+            Some(exit_wait.as_ref()),
+        )
+        .await;
+        #[cfg(target_os = "macos")]
+        return desktop::prepare_with_confirmation(&desktop_runtime, &exe, prompt).await;
     };
-    server::run_with_host_ready(
+    server::run_managed(
         server::Config {
             runtime,
             tls,
             password: values.password,
         },
-        attached,
+        preparation,
         listener,
         async move { wait_for_stop(&mut shutdown).await },
         move |links, rpc, uploads| {
             ready(links, uploads);
             tokio::spawn(async move {
-                // 桌面完成共享握手后仍可能在等待工作区路由。此检查不占用二维码的启动路径，
-                // 也不建立额外的后端连接；服务结束后不再向下一轮窗口发送提示。
-                if let Some(message) = desktop::account_notice(&rpc).await {
-                    if rpc.connected() {
-                        notice(message);
+                // 只在连接状态改变时更新提示。桌面掉线不清除登录链接，恢复后
+                // 重新检查账号，不能把上一轮的登录提示带到新的桌面实例。
+                let mut events = rpc.subscribe();
+                let mut previous = None;
+                loop {
+                    let epoch = rpc.connected().then(|| rpc.epoch());
+                    if previous != Some(epoch) {
+                        previous = Some(epoch);
+                        if let Some(epoch) = epoch {
+                            notice("");
+                            if let Some(message) = desktop::account_notice(&rpc).await {
+                                if rpc.connected() && rpc.epoch() == epoch { notice(message); }
+                            }
+                        } else {
+                            notice("主机可连接，Codex 桌面离线。请在手机查看诊断，或在电脑检查安装后重新启动服务。");
+                        }
+                    }
+                    if matches!(events.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
                     }
                 }
             });

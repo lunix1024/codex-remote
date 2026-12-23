@@ -62,12 +62,12 @@ impl Grid {
         self.qr_y + self.qr + 28
     }
 
-    /// 前景控件与背景图标共享五行偏好设置的起点、行高和“关于”区域的起点。
-    /// 最小窗口也给每行双行文字留下 54 个逻辑像素，底部为版本与退出操作预留空间。
+    /// 前景控件与背景图标共享六行偏好设置的起点、行高和“关于”区域的起点。
+    /// 最小窗口也给每行双行文字留下 46 个逻辑像素，底部为版本与退出操作预留空间。
     pub fn preference_rows(&self) -> (i32, i32, i32) {
         let start = self.y + 68;
-        let gap = ((self.height - start - 163) / 5).clamp(54, 82);
-        (start, gap, start + 5 * gap)
+        let gap = ((self.height - start - 159) / 6).clamp(46, 82);
+        (start, gap, start + 6 * gap)
     }
 }
 
@@ -286,6 +286,7 @@ pub(in super::super) unsafe fn layout(w: &Window) {
                 (2, 223, None),
                 (3, 290, Some(dot::VIEW)),
                 (4, 292, Some(dot::SEND)),
+                (5, 294, Some(RECOVERY)),
             ] {
                 let mid = row + num * gap + gap / 2;
                 place(id, a, mid - 23, span - 110, 23);

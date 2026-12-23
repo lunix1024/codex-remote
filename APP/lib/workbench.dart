@@ -127,9 +127,65 @@ class Workbench extends ChangeNotifier {
   int _historyGeneration = 0;
   bool _hasOlderHistory = false;
   Json _status = {};
+  int _statusRevision = 0;
+  String? _submittingTicket;
+
+  // 手机与主机的实时连接必须仍然有效。断网、切换主机或恢复前台时，
+  // 缓存中的旧诊断不能成为启动桌面的依据。旧版主机没有 recovery，沿用旧提示。
+  Json get recovery =>
+      ready && foreground && streamConnected && status['connected'] == false
+      ? object(status['recovery'])
+      : {};
+  bool get repairBusy => _submittingTicket != null;
+
+  Future<void> repairDesktop(
+    String action,
+    String ticket, {
+    bool confirmRestart = false,
+  }) async {
+    final current = recovery;
+    final client = api;
+    if (client == null ||
+        repairBusy ||
+        ticket.isEmpty ||
+        current['phase'] != 'available' ||
+        current['action'] != action ||
+        current['ticket'] != ticket ||
+        !(action == 'start' || action == 'restart' && confirmRestart)) {
+      return;
+    }
+    final session = _session;
+    _submittingTicket = ticket;
+    emit();
+    try {
+      // 只上传诊断票据和既定操作。回执未知时只读状态，绝不重发修复。
+      await client.json(
+        '/api/recovery',
+        body: {
+          'ticket': ticket,
+          'action': action,
+          if (action == 'restart') 'confirmRestart': true,
+        },
+      );
+    } catch (e) {
+      if (session == _session) {
+        notice = e is ApiException ? e.message : '未收到修复回执，请查看主机最新状态。';
+      }
+    } finally {
+      if (session == _session) {
+        await refreshStatus();
+        if (session == _session) {
+          _submittingTicket = null;
+          emit();
+        }
+      }
+    }
+  }
+
   Json get status => _status;
   set status(Json value) {
     final couldSend = object(_status['dot'])['canSend'];
+    _statusRevision++;
     _status = value;
     // 桌面连接中断后可能遗漏账号切换。此时只清除历史预览，独立的 Dot 实时流
     // 仍可继续读取。授权改变时也不复用旧权限下的内容。
@@ -378,6 +434,11 @@ class Workbench extends ChangeNotifier {
         jsonDecode(prefs.getString('${_scope}operations') ?? '[]'),
       );
       ready = true;
+      _submittingTicket = null;
+      // 新主机有可能仅能登录，不能把上台电脑的会话留在离线首页。
+      threads = [];
+      projects = [];
+      threadCursor = null;
       status = {};
       selected = null;
       turns = [];
@@ -609,18 +670,37 @@ class Workbench extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshAll() async {
+  /// 离线登录先拿诊断状态，不让失败的会话读取盖住修复入口。
+  /// SSE 更新优先于在途的 HTTP 快照，防止旧票据在状态改变后重新显示。
+  Future<void> refreshStatus({bool refreshWorkspace = true}) async {
     if (!ready) return;
+    final generation = _session, revision = ++_statusRevision;
+    await guard(() async {
+      final result = await api!.json('/api/status');
+      if (generation != _session || revision != _statusRevision) return;
+      final recovered =
+          status['connected'] == false && result['connected'] == true;
+      status = result;
+      codexInfo.setConnected(result['connected'] == true);
+      if (recovered && streamConnected) {
+        unawaited(refreshDetail());
+        if (refreshWorkspace) unawaited(_refreshWorkspace());
+      }
+      emit();
+    });
+  }
+
+  Future<void> refreshAll() async {
+    final session = _session;
+    await refreshStatus(refreshWorkspace: false);
+    if (session == _session && ready && status['connected'] != false) {
+      await _refreshWorkspace();
+    }
+  }
+
+  Future<void> _refreshWorkspace() async {
     final generation = _session;
     await Future.wait([
-      guard(() async {
-        final result = await api!.json('/api/status');
-        if (generation == _session) {
-          status = result;
-          codexInfo.setConnected(result['connected'] == true);
-          emit();
-        }
-      }),
       guard(() async {
         final revision = ++_projectRevision;
         final result = await api!.json('/api/projects');
@@ -710,7 +790,11 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<void> loadThreads({bool more = false}) async {
-    if (!ready || (more && (loadingThreads || threadCursor == null))) return;
+    if (!ready ||
+        status['connected'] == false ||
+        (more && (loadingThreads || threadCursor == null))) {
+      return;
+    }
     final generation = ++_list, session = _session;
     final revision = _sidebarRevision;
     loadingThreads = true;
@@ -774,7 +858,7 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<void> refreshDetail() async {
-    if (!ready || selected == null) return;
+    if (!ready || selected == null || status['connected'] == false) return;
     if (loadingDetail) {
       _detailQueued = true;
       return;
@@ -1688,6 +1772,7 @@ class Workbench extends ChangeNotifier {
         await for (final event in client.events(timeline: true)) {
           if (generation != _stream || !ready) return;
           final wasConnected = connected;
+          final desktopOffline = status['connected'] == false;
           streamConnected = true;
           final kind = event['kind'];
           if (kind == 'status') {
@@ -1696,8 +1781,14 @@ class Workbench extends ChangeNotifier {
           }
           // 断线期间电脑可能已经答题。恢复连接的这一帧即开始读详情，
           // 让 canCompose 在校准前保持禁用，不给旧面板留下可重复提交的窗口。
-          if (!wasConnected && connected && asyncQuestion != null) {
+          if (!wasConnected &&
+              connected &&
+              (desktopOffline || asyncQuestion != null)) {
             unawaited(refreshDetail());
+          }
+          if (desktopOffline && connected) {
+            // 保留选中会话、筛选条件和草稿，仅重新拉取只读快照。
+            unawaited(_refreshWorkspace());
           }
           if (kind == 'resync') {
             // 这是普通线程的刷新通知，无需重开独立的 Dot 连接。

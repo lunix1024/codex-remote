@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 pub(super) async fn open(state: ApiState, cookie: String) -> Result<Response> {
     let mut account = state.bridge.account_changes();
     let mut view = state
-        .dot
+        .dot()
         .open(&cookie, account.clone(), state.stopping.clone())
         .await?;
     let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(3);

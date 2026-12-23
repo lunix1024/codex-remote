@@ -3,6 +3,7 @@ use crate::{
     bridge::Bridge,
     desktop::AttachedConnection,
     error::{AppError, Result},
+    recovery::Recovery,
     rpc::Rpc,
     storage::OperationStore,
 };
@@ -32,7 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 #[cfg(any(windows, target_os = "macos"))]
 mod dot_events;
 
-/// 网关只持有一条到桌面后端的连接，没有创建/结束 app-server 的权限。
+/// 网关只持有一条到桌面后端的业务连接。仅原生主机入口可以启用桌面恢复。
 /// 监听器由启动入口提前绑定，确保端口冲突在打开桌面前被发现。
 pub struct Config {
     pub runtime: PathBuf,
@@ -44,7 +45,9 @@ pub struct Config {
 #[derive(Clone)]
 struct ApiState {
     #[cfg(any(windows, target_os = "macos"))]
-    dot: Arc<crate::dot::Host>,
+    dot: watch::Receiver<Arc<crate::dot::Host>>,
+    recovery: Arc<Recovery>,
+    managed: bool,
     auth: Arc<Auth>,
     bridge: Arc<Bridge>,
     operations: Arc<OperationStore>,
@@ -57,13 +60,21 @@ struct ApiState {
 }
 
 impl ApiState {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn dot(&self) -> Arc<crate::dot::Host> {
+        self.dot.borrow().clone()
+    }
+
     async fn status(&self) -> Value {
         let mut status = self.bridge.status().await;
+        if self.managed && status["connected"] != true {
+            status["recovery"] = self.recovery.status();
+        }
         status["hostName"] = Value::String(self.host_name.clone());
         status["executionMode"] = Value::String("desktop-shared".into());
         #[cfg(any(windows, target_os = "macos"))]
         {
-            status["dot"] = self.dot.status().await;
+            status["dot"] = self.dot().status().await;
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -173,6 +184,7 @@ fn download_response(body: Body, size: u64, path: &str) -> Result<Response> {
 async fn events(state: ApiState, session_cookie: String, timeline: bool) -> Response {
     let mut incoming = state.bridge.subscribe();
     // 普通事件流只传开关和能力。即使客户端订阅所有代码线程，也看不到 Dot 内容。
+    let mut recovery = state.recovery.subscribe();
     let mut dot_preference = crate::dot::preference();
     let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     tokio::spawn(async move {
@@ -206,6 +218,7 @@ async fn events(state: ApiState, session_cookie: String, timeline: bool) -> Resp
                 _ = stopping.changed() => break,
                 _ = &mut session_changed => continue,
                 _ = heartbeat.tick() => continue,
+                _ = recovery.changed() => json!({"kind":"status","data":state.status().await}),
                 _ = dot_preference.changed() => json!({"kind":"status","data":state.status().await}),
                 message = incoming.recv() => match message {
                     Ok(mut event) => {
@@ -293,6 +306,17 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
             .insert("set-cookie", HeaderValue::from_str(&value).unwrap());
         return Ok(response);
     }
+    if path == "/api/recovery" && method == "POST" {
+        if !state.managed {
+            return Err(AppError::new(403, "当前主机不支持远程修复。"));
+        }
+        let data = body(request).await?;
+        state
+            .recovery
+            .request(data, state.auth, session_cookie)
+            .await?;
+        return Ok(json_response(json!({"accepted":true})));
+    }
     if path == "/api/status" && method == "GET" {
         return Ok(json_response(state.status().await));
     }
@@ -312,7 +336,7 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
         let runtime = tokio::runtime::Handle::current();
         return Ok(json_response(
             state
-                .dot
+                .dot()
                 .send(
                     &session_cookie,
                     field(&data, "lease")?,
@@ -327,7 +351,7 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
     #[cfg(any(windows, target_os = "macos"))]
     if path == "/api/dot/keepalive" && method == "POST" {
         let id = field(&body(request).await?, "lease")?;
-        state.dot.renew(&session_cookie, &id)?;
+        state.dot().renew(&session_cookie, &id)?;
         return Ok(json_response(json!({"ok":true})));
     }
     if path == "/api/codex-info" && method == "GET" {
@@ -851,6 +875,40 @@ pub async fn run_with_host_ready(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ready: impl FnOnce(Vec<String>, Arc<Rpc>, crate::uploads::UploadManager) + Send,
 ) -> Result<()> {
+    serve(config, Source::Fixed(attached), listener, shutdown, ready).await
+}
+
+enum Source {
+    Fixed(AttachedConnection),
+    Desktop(std::pin::Pin<Box<dyn Future<Output = Result<AttachedConnection>> + Send>>),
+}
+
+/// 原生主机在桌面准备期间即可认证和报告状态。已有的固定附加入口保持原契约，
+/// 不扫描当前用户的安装，也绝不接受针对本机应用的恢复命令。
+pub async fn run_managed(
+    config: Config,
+    preparation: impl Future<Output = Result<AttachedConnection>> + Send + 'static,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    ready: impl FnOnce(Vec<String>, Arc<Rpc>, crate::uploads::UploadManager) + Send,
+) -> Result<()> {
+    serve(
+        config,
+        Source::Desktop(Box::pin(preparation)),
+        listener,
+        shutdown,
+        ready,
+    )
+    .await
+}
+
+async fn serve(
+    config: Config,
+    source: Source,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    ready: impl FnOnce(Vec<String>, Arc<Rpc>, crate::uploads::UploadManager) + Send,
+) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = if let Some((certificate, key)) = &config.tls {
         Some(
@@ -887,18 +945,27 @@ pub async fn run_with_host_ready(
     drop(password);
     let operations = OperationStore::open(config.runtime.join("operations.json")).await?;
     let uploads = crate::uploads::UploadStore::open(config.runtime.clone()).await?;
-    let rpc = Rpc::new(attached.url.clone(), attached.token.clone());
+    let rpc = Rpc::with_endpoint(None);
     let bridge = Bridge::new(rpc.clone());
-    if let Err(error) = rpc.connect().await {
-        rpc.close();
-        return Err(error);
-    }
     let (stopping_tx, stopping_rx) = watch::channel(false);
+    let recovery = Recovery::new(config.runtime, rpc.clone(), stopping_rx.clone());
+    let preparation = match source {
+        Source::Fixed(target) => {
+            if let Err(error) = recovery.attach(&target).await {
+                rpc.close();
+                return Err(error);
+            }
+            None
+        }
+        Source::Desktop(prepare) => Some(prepare),
+    };
     let (manager, maintenance) =
         crate::uploads::UploadManager::start(uploads.clone(), bridge.clone());
     let state = ApiState {
         #[cfg(any(windows, target_os = "macos"))]
-        dot: crate::dot::Host::new(attached.binary),
+        dot: recovery.dot.subscribe(),
+        managed: preparation.is_some(),
+        recovery: recovery.clone(),
         auth,
         bridge: bridge.clone(),
         operations,
@@ -922,6 +989,7 @@ pub async fn run_with_host_ready(
         shutdown_rpc.close();
         shutdown_handle.graceful_shutdown(Some(Duration::from_secs(3)));
     });
+    let mut stopping = stopping_rx.clone();
     let polling = tokio::spawn(async move {
         let mut stopping = stopping_rx;
         let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -932,20 +1000,60 @@ pub async fn run_with_host_ready(
             }
         }
     });
-    // 将带口令的链接直接移交给主机窗口，不在网关长期运行的任务中保留副本。
-    ready(addresses, rpc.clone(), manager);
-    let service = app.into_make_service_with_connect_info::<SocketAddr>();
-    let result = if let Some(tls) = tls {
-        axum_server::from_tcp_rustls(listener, tls)
-            .handle(handle)
-            .serve(service)
-            .await
-    } else {
-        axum_server::from_tcp(listener)
-            .handle(handle)
-            .serve(service)
-            .await
+    // 本地确认可能阻塞等待 UI，放到独立任务上，不能堵住 HTTP 登录和停止信号。
+    let mut desktop = preparation.map(|prepare| {
+        let controller = recovery.clone();
+        let mut cancel = stopping.clone();
+        tokio::spawn(async move {
+            // 停止时立即取消准备，不能在 HTTP 等待旧连接退出期间继续启动桌面。
+            if *cancel.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => {}
+                result = prepare => {
+                    if let Ok(target) = result {
+                        let _ = controller.attach(&target).await;
+                    }
+                }
+            }
+        })
+    });
+    let lifecycle = async {
+        if let Some(task) = desktop.as_mut() {
+            let _ = task.await;
+        }
+        ready(addresses, rpc.clone(), manager);
+        if desktop.is_some() {
+            recovery.monitor().await;
+        }
+        std::future::pending::<()>().await
     };
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let serving = async move {
+        if let Some(tls) = tls {
+            axum_server::from_tcp_rustls(listener, tls)
+                .handle(handle)
+                .serve(service)
+                .await
+        } else {
+            axum_server::from_tcp(listener)
+                .handle(handle)
+                .serve(service)
+                .await
+        }
+    };
+    tokio::pin!(serving);
+    let result = tokio::select! {
+        biased;
+        _ = stopping.changed() => serving.await,
+        result = &mut serving => result,
+        _ = lifecycle => unreachable!(),
+    };
+    if let Some(task) = desktop {
+        task.abort();
+    }
     rpc.close();
     maintenance.abort();
     polling.abort();

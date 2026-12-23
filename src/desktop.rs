@@ -28,7 +28,7 @@ mod windows_network;
 pub use windows_account::account_notice;
 
 /// 仅对可以通过重建桌面共享连接恢复的状态提供重启确认；安装和文件权限错误直接报告。
-const DESKTOP_RESTART_REQUIRED: &str = "DESKTOP_RESTART_REQUIRED";
+pub(crate) const DESKTOP_RESTART_REQUIRED: &str = "DESKTOP_RESTART_REQUIRED";
 
 /// 区分断线恢复与可选的桥接升级：前者拒绝后结束启动，后者拒绝后继续复用健康连接。
 /// 确认界面据此给出准确文案；两种情况都必须得到明确同意，才能关闭 Codex。
@@ -338,7 +338,7 @@ fn valid_pointer(runtime: &Path, file: &Path) -> bool {
     suffix.len() == 20 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-async fn reusable(runtime: &Path) -> Result<Option<AttachedConnection>> {
+pub(crate) async fn reusable(runtime: &Path) -> Result<Option<AttachedConnection>> {
     let file = runtime.join("desktop-current.json");
     let metadata = match tokio::fs::metadata(&file).await {
         Ok(value) => value,
@@ -759,11 +759,27 @@ async fn restart(
 ) -> Result<AttachedConnection> {
     let installation = check().await?;
     crate::desktop_process::stop(&installation.executable, exit_wait).await?;
+    reopen(runtime, exe, &installation).await
+}
+
+/// 本地与远程都必须先正常退出，再走相同的指针清理、冷启动与握手。
+/// 拆开两个阶段后，手机能区分“正在退出”和“正在启动”，不会重复请求关闭。
+pub(crate) async fn reopen(
+    runtime: &Path,
+    exe: &Path,
+    installation: &DesktopInstallation,
+) -> Result<AttachedConnection> {
     // 等待手动退出期间，Microsoft Store 可能已经切换到新的安装目录。
     // 重新解析当前包并只读检查是否已有新实例，不能沿用旧路径或再次请求关闭。
     #[cfg(windows)]
-    let installation = check().await?;
-    assert_desktop_stopped(&installation)?;
+    let refreshed = check().await?;
+    #[cfg(windows)]
+    let installation = if same_path(&refreshed.executable, &installation.executable) {
+        installation
+    } else {
+        &refreshed
+    };
+    assert_desktop_stopped(installation)?;
     match tokio::fs::remove_file(runtime.join("desktop-current.json")).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -773,11 +789,11 @@ async fn restart(
             ))
         }
     }
-    start_desktop(runtime, exe, &installation).await
+    start_desktop(runtime, exe, installation).await
 }
 
 /// 首次启动与确认重启共用相同入口，确保新桌面带上共享后端配置并通过真实握手校验。
-async fn start_desktop(
+pub(crate) async fn start_desktop(
     runtime: &Path,
     exe: &Path,
     installation: &DesktopInstallation,

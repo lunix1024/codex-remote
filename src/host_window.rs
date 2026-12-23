@@ -58,6 +58,37 @@ const START: usize = 101;
 const STOP: usize = 102;
 const COPY: usize = 103;
 const HIDE: usize = 104;
+const RECOVERY: usize = 151;
+const RECOVERY_LABEL: &str = "允许远程修复 Codex";
+const RECOVERY_FILE: &str = "remote-recovery";
+
+/// 两种权限使用独立记录。仅完整匹配授权内容才能启用，读取异常按关闭处理。
+fn restore_recovery(directory: &Path) -> bool {
+    let mut bytes = [0; 6];
+    let mut input = match std::fs::File::open(directory.join(RECOVERY_FILE)) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    use std::io::Read;
+    input.read_exact(&mut bytes[..5]).is_ok()
+        && &bytes[..5] == b"v1:on"
+        && matches!(input.read(&mut bytes[5..]), Ok(0))
+}
+
+fn save_access(directory: &Path, name: &str, record: &[u8]) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    // 写在用户设置目录内的私有临时文件中，完整写入并落盘后再替换旧记录。
+    // 不在权限文件中保存连接口令、账号或对话内容。
+    // tempfile 最后会直接调用 MoveFileExW，使用 Windows 扩展路径兼容长用户目录。
+    let directory = directory.canonicalize()?;
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    codex_remote::platform::private_directory(file.path()).map_err(io::Error::other)?;
+    file.write_all(record)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(name))?;
+    Ok(())
+}
+
 const AUTOSTART: usize = 105;
 const CONFIG: usize = 106;
 const LINKS: usize = 107;
@@ -556,7 +587,7 @@ impl Window {
                     if self.closing || self.stopping || service.is_closed() || *service.borrow() {
                         continue;
                     }
-                    self.account_notice = Some(message);
+                    self.account_notice = (!message.is_empty()).then_some(message);
                     // 不切换页面、不唤起托盘、不更新二维码或修改可选更新的确认状态。
                     if matches!(
                         self.connection.phase,
@@ -624,7 +655,11 @@ impl Window {
                         let _ = reply.send(false);
                         continue;
                     }
-                    connection::require_restart(self, reason, reply);
+                    if codex_remote::recovery_enabled() {
+                        let _ = reply.send(false);
+                    } else {
+                        connection::require_restart(self, reason, reply);
+                    }
                 }
             }
         }
@@ -891,6 +926,36 @@ impl Window {
                 form::load(self, false)
             }
             FOLLOW | LIGHT | DARK => theme::select(self, command),
+            RECOVERY
+                if !self.closing
+                    && self.visual.page == visual::Page::Preferences
+                    && IsWindowVisible(self.hwnd) != 0 =>
+            {
+                let enable = !codex_remote::recovery_enabled();
+                // 撤权先行。新增授权必须等落盘成功，以免界面与实际权限不一致。
+                if !enable {
+                    codex_remote::set_recovery_enabled(false);
+                }
+                let record: &[u8] = if enable { b"v1:on" } else { b"v1:off" };
+                if save_access(&self.form.directory, RECOVERY_FILE, record).is_ok() {
+                    codex_remote::set_recovery_enabled(enable);
+                    if enable {
+                        // 本机尚未确认重启时改为远程诊断。释放本地等待不代表授权重启。
+                        self.connection.cancel_pending();
+                    }
+                } else {
+                    show_error(if enable {
+                        "未能保存远程修复设置，未开启权限。"
+                    } else {
+                        "本次已关闭远程修复，保存失败，下次启动时请重新检查。"
+                    });
+                }
+                visual::set_switch(
+                    GetDlgItem(self.hwnd, RECOVERY as i32),
+                    RECOVERY_LABEL,
+                    codex_remote::recovery_enabled(),
+                );
+            }
             dot::VIEW | dot::SEND => dot::command(self, command),
             attachments::NAV if !self.form.busy() && !self.connection.busy() => {
                 form::conceal(self);
@@ -1173,8 +1238,10 @@ unsafe extern "system" fn window_proc(
                 let id = wparam & 0xffff;
                 let notification = wparam >> 16;
                 // 自绘按钮还可能发出双击通知。只处理实际点击，避免刚闭眼又响应第二条通知。
-                if matches!(id, QR_TOGGLE | QR_ZOOM | QR | dot::VIEW | dot::SEND)
-                    && notification != BN_CLICKED as usize
+                if matches!(
+                    id,
+                    QR_TOGGLE | QR_ZOOM | QR | dot::VIEW | dot::SEND | RECOVERY
+                ) && notification != BN_CLICKED as usize
                 {
                     return 0;
                 }
@@ -2315,13 +2382,21 @@ mod tests {
         run_isolated(false, |window| unsafe {
             let view = GetDlgItem(window.hwnd, dot::VIEW as i32);
             let send = GetDlgItem(window.hwnd, dot::SEND as i32);
+            let repair = GetDlgItem(window.hwnd, RECOVERY as i32);
             let checked = |control| !GetPropW(control, wide("remote-checked").as_ptr()).is_null();
             // 首页隐藏开关，即使有迟到的点击命令也不能授予访问权限。
             window.command(dot::VIEW);
+            window.command(RECOVERY);
+            assert!(!checked(repair));
             assert_eq!(IsWindowVisible(view), 0);
             window.command(SETTINGS);
             assert_ne!(IsWindowVisible(view), 0);
             assert_ne!(IsWindowVisible(send), 0);
+            assert_ne!(IsWindowVisible(repair), 0);
+            window.command(RECOVERY);
+            assert!(checked(repair) && restore_recovery(&window.form.directory));
+            window.command(RECOVERY);
+            assert!(!checked(repair) && !restore_recovery(&window.form.directory));
             assert!(!checked(view) && !checked(send));
             assert_eq!(IsWindowEnabled(send), 0);
             window.command(dot::SEND);
@@ -2349,7 +2424,7 @@ mod tests {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             window.layout();
-            for (id, button) in [(291, view), (293, send)] {
+            for (id, button) in [(291, view), (293, send), (295, repair)] {
                 let label = GetDlgItem(window.hwnd, id);
                 let mut bounds: RECT = std::mem::zeroed();
                 let mut toggle: RECT = std::mem::zeroed();

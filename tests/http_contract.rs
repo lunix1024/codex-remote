@@ -2744,3 +2744,137 @@ async fn dot_flutter_local_fixture() {
     app.shutdown().await;
     assert!(status.success());
 }
+
+/// 使用临时目录、两个独立回环后端和一份没有执行能力的文件头，验证准备期间的
+/// 登录、掉线后更换端口和复用原 Cookie。不读取真实安装或启动任何桌面应用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_host_survives_desktop_loss_and_discovers_new_endpoint() {
+    let slot = AUTH_SETUP.acquire().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel();
+    let (attach, initial) = oneshot::channel();
+    let (ready, started) = oneshot::channel();
+    let task = tokio::spawn(server::run_managed(
+        server::Config {
+            runtime: root.clone(),
+            tls: None,
+            password: Some(PASSWORD.into()),
+        },
+        async move { Ok(initial.await.unwrap()) },
+        listener,
+        async move {
+            let _ = stopped.await;
+        },
+        move |_, _, _| {
+            let _ = ready.send(());
+        },
+    ));
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    // 故意不完成准备：此时手机已能认证，但无法申请启动或重启。
+    let login = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"password":PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    drop(slot);
+    let status = || async {
+        ok_json(
+            client
+                .get(format!("{base}/api/status"))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    };
+    assert_eq!(status().await["recovery"]["phase"], "starting");
+    for (session, expected) in [("", 401), (cookie, 403)] {
+        let response = client
+            .post(format!("{base}/api/recovery"))
+            .header("cookie", session)
+            .json(&json!({"action":"restart","confirmRestart":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+
+    let first = Backend::start().await;
+    let second = Backend::start().await;
+    let record = root.join("desktop-session-0123456789abcdef0123/connection.json");
+    #[cfg(target_os = "macos")]
+    let (exe, binary) = (
+        root.join("Test.app/Contents/MacOS/Test"),
+        root.join("Test.app/Contents/Resources/codex"),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (exe, binary) = (root.join("Test.exe"), root.join("resources/codex.exe"));
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&binary, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::write(&binary, b"MZxx").unwrap();
+    let pid = std::process::id();
+    std::fs::write(
+        &record,
+        json!({"kind":"desktop-shared","url":second.url,"token":TOKEN,
+        "binary":binary,"pid":pid,"enginePid":pid})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("desktop-current.json"),
+        json!({"connectionFile":record,"desktopExe":exe}).to_string(),
+    )
+    .unwrap();
+    assert!(attach
+        .send(AttachedConnection {
+            url: first.url.clone(),
+            token: TOKEN.into(),
+            binary,
+            owner_pid: pid,
+            engine_pid: pid,
+            record_path: record
+        })
+        .is_ok());
+    timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status().await["connected"], true);
+    drop(first);
+    timeout(Duration::from_secs(18), async {
+        loop {
+            if second.count("initialize") >= 2 && status().await["connected"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("未从新端口经探测和业务握手恢复连接");
+    assert_eq!(second.count("turn/start"), 0);
+    assert!(status().await.get("recovery").is_none());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

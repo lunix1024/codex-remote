@@ -208,13 +208,21 @@ Matching adapter compatibility fingerprints reuse the shared connection. If an o
 
 Migrating from early versions that still lock the main EXE requires exiting both the old host and Codex once. See [Updating the EXE while keeping Codex running](docs/EXE更新不退出Codex.md) for cache, fingerprint, and migration details.
 
+### Recover Codex from a phone
+
+Update both apps and enable **设置 → 偏好设置 → 允许远程修复 Codex** on the Mac or Windows host. This setting is off by default. It takes effect immediately and applies to **all authenticated clients**. Keep the password and QR code private.
+
+The host accepts logins while the desktop is offline and tries to rediscover the shared connection. After two consistent checks, select **启动 Codex** if the app has exited or **一键修复** if the running app has lost its shared connection. Restarting requires confirmation and may interrupt tasks or close all of ChatGPT. If the app cannot quit normally, finish the repair on the computer.
+
+The host rechecks the fault before acting and handles one repair at a time. The client keeps the login, conversation and draft without resending messages or approvals. Recovery requires an awake, reachable computer and a running Codex Remote service.
+
 ### Connection states
 
 **macOS** looks for `Codex.app` or a Codex-enabled `ChatGPT.app` in `/Applications` and `~/Applications`. The app must have the bundle identifier `com.openai.codex` and include the bundled backend. For a custom location, see [Advanced deployment](#advanced-deployment).
 
 Before opening a new desktop app, the host sends an HTTPS HEAD request to `https://chatgpt.com/` without account information or cookies. If the check fails, it waits briefly and retries once. macOS opens the app even if the service remains unavailable. Reusing a shared connection skips this check.
 
-Once the service is ready, the host checks desktop sign-in once in the background over the existing connection. **查看登录提示** (View sign-in notice) leaves pairing available. If account lookup times out or workspace routing fails, check your network and try **File → New Window** in ChatGPT. For a full restart, wait for tasks to finish, stop the service, quit ChatGPT with `⌘Q`, then start the service again. Restarting only the service reuses the shared desktop.
+Once the service is ready, the host checks desktop sign-in once in the background over the existing connection. **查看桌面提示** (View desktop notice) leaves pairing available. If account lookup times out or workspace routing fails, check your network and try **File → New Window** in ChatGPT. For a full restart, wait for tasks to finish, stop the service, quit ChatGPT with `⌘Q`, then start the service again. Restarting only the service reuses the shared desktop.
 
 If the desktop app needs a restart, macOS displays a confirmation dialog. The default action keeps the current app running. Confirming requests a normal quit. If the app is unresponsive, wait until tasks finish, quit the desktop app manually, and click **启动服务** (Start service).
 

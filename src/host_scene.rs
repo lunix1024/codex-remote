@@ -216,6 +216,7 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
                 Icon::Tray,
                 Icon::Eye,
                 Icon::Radio,
+                Icon::Restart,
             ]
             .into_iter()
             .enumerate()

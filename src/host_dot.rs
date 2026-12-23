@@ -2,7 +2,7 @@
 //! 一条记录同时表达查看和发送，避免两个独立文件只成功保存其一而恢复错误权限。
 
 use super::*;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 pub(super) const VIEW: usize = 149;
 pub(super) const SEND: usize = 150;
@@ -42,16 +42,7 @@ impl Access {
             Self::View => READ_ONLY,
             Self::Send => READ_WRITE,
         };
-        // 写在用户设置目录内的私有临时文件中，完整写入并落盘后再替换旧记录。
-        // 不在权限文件中保存连接口令、账号或对话内容。
-        // tempfile 最后会直接调用 MoveFileExW，使用 Windows 扩展路径兼容长用户目录。
-        let directory = directory.canonicalize()?;
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        codex_remote::platform::private_directory(file.path()).map_err(io::Error::other)?;
-        file.write_all(record)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join(FILE_NAME))?;
-        Ok(())
+        save_access(directory, FILE_NAME, record)
     }
 
     fn publish(self) {

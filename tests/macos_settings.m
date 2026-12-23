@@ -3,7 +3,8 @@
 
 static NSDictionary *pollReply;
 // 记录本地开关发给服务的值，不连接 Codex，也不访问任何真实对话。
-static bool dotEnabled, dotSendEnabled;
+static bool dotEnabled, dotSendEnabled, recoveryEnabled;
+void cr_set_recovery_enabled(bool enabled) { recoveryEnabled = enabled; }
 void cr_set_dot_enabled(bool enabled) {
     NSCAssert(enabled || !dotSendEnabled, @"关闭查看前必须先撤销发送权限");
     dotEnabled = enabled;
@@ -47,29 +48,46 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
     self.version = @"test";
     // Rust 测试为每次执行生成独立的程序名，其偏好域与正式应用及并发测试隔离。
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:@"YES" forKey:CRRecoveryKey];
     [defaults removeObjectForKey:CRDotEnabledKey];
     [defaults removeObjectForKey:CRDotSendEnabledKey];
-    cr_restore_dot_permissions();
+    cr_restore_host_permissions();
     NSAssert(!dotEnabled && !dotSendEnabled, @"新安装后 Dot 不应默认开放");
     [defaults setBool:YES forKey:CRDotEnabledKey];
-    cr_restore_dot_permissions();
+    cr_restore_host_permissions();
     NSAssert(dotEnabled && !dotSendEnabled, @"升级时原有的查看权限不能扩大发送权限");
     [defaults setObject:@1 forKey:CRDotSendEnabledKey];
-    cr_restore_dot_permissions();
+    cr_restore_host_permissions();
     NSAssert(dotEnabled && !dotSendEnabled, @"数字不应被当成发送授权");
     // 模拟上次明确开启过两项权限后的冷启动。回调会检查每一步的授权顺序。
     dotEnabled = false;
     [defaults removeObjectForKey:CRDotSendEnabledKey];
     [defaults setBool:YES forKey:CRDotSendEnabledKey];
-    cr_restore_dot_permissions();
+    cr_restore_host_permissions();
     NSAssert(dotEnabled && dotSendEnabled, @"有效的发送授权未恢复");
     [defaults setObject:@"YES" forKey:CRDotEnabledKey];
-    cr_restore_dot_permissions();
-    NSAssert(!dotEnabled && !dotSendEnabled && !dotPreference(CRDotSendEnabledKey),
+    cr_restore_host_permissions();
+    NSAssert(!dotEnabled && !dotSendEnabled && !accessPreference(CRDotSendEnabledKey),
              @"查看授权无效时还应清除旧的发送授权");
     [self buildWindow];
     [self checkQrVisibility];
     [self checkDotAccess];
+    NSAssert(!recoveryEnabled, @"无效偏好不能授予远程重启权限");
+    NSSwitch *repair = nil;
+    for (NSView *control in _prefs.subviews) {
+        if ([control isKindOfClass:NSSwitch.class] && [control.accessibilityLabel isEqual:@"允许远程修复 Codex"])
+            repair = (NSSwitch *)control;
+    }
+    NSAssert(repair && repair.state == NSControlStateValueOff, @"缺少默认关闭的修复开关");
+    [self checkDotLabel:repair];
+    toggleDot(repair, YES);
+    NSAssert(recoveryEnabled && !dotEnabled && !dotSendEnabled, @"修复权限必须独立生效");
+    recoveryEnabled = false;
+    cr_restore_host_permissions();
+    NSAssert(recoveryEnabled, @"修复授权未恢复");
+    toggleDot(repair, NO);
+    NSAssert(!recoveryEnabled && !accessPreference(CRRecoveryKey), @"撤销未生效");
+    [defaults removeObjectForKey:CRRecoveryKey];
     NSView *root = _window.contentView;
     NSArray *sizes = @[[NSValue valueWithSize:root.bounds.size],
                        [NSValue valueWithSize:_window.contentMinSize],
@@ -129,7 +147,7 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
 
 - (void)checkViewing:(BOOL)viewing sending:(BOOL)sending {
     NSAssert(dotEnabled == viewing && dotSendEnabled == sending &&
-             dotPreference(CRDotEnabledKey) == viewing && dotPreference(CRDotSendEnabledKey) == sending,
+             accessPreference(CRDotEnabledKey) == viewing && accessPreference(CRDotSendEnabledKey) == sending,
              @"运行时与保存的 Dot 权限不一致");
     NSAssert((_dotAccess.state == NSControlStateValueOn) == viewing &&
              (_dotSendAccess.state == NSControlStateValueOn) == sending && _dotSendAccess.enabled == viewing,
@@ -159,7 +177,7 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
     [self checkViewing:YES sending:NO];
     [NSUserDefaults.standardUserDefaults setObject:@1 forKey:CRDotSendEnabledKey];
     toggleDot(_dotSendAccess, YES);
-    cr_restore_dot_permissions();
+    cr_restore_host_permissions();
     [self checkViewing:YES sending:YES];
     toggleDot(_dotSendAccess, NO);
     [self checkViewing:YES sending:NO];
@@ -167,7 +185,7 @@ const uint8_t *cr_artwork(uint8_t index, size_t *length) {
     toggleDot(_dotAccess, NO);
     [self checkViewing:NO sending:NO];
     toggleDot(_dotAccess, YES);
-    cr_restore_dot_permissions();
+    cr_restore_host_permissions();
     [self checkViewing:YES sending:NO];
     toggleDot(_dotAccess, NO);
     NSAssert(_state == previous && _page == CRPreferences, @"变更 Dot 权限不应重启服务或切换页面");

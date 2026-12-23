@@ -31,6 +31,8 @@ void main() {
   var detailDelay = false;
   var detailFails = false;
   var cookieSeen = false;
+  Json? desktopStatus;
+  final repairs = <Json>[];
   var operationId = '';
   var loginCount = 0;
   var rejectLogin = false, rejectNextStatus = false;
@@ -82,6 +84,8 @@ void main() {
     detailDelay = false;
     detailFails = false;
     cookieSeen = false;
+    desktopStatus = null;
+    repairs.clear();
     loginCount = 0;
     rejectLogin = false;
     rejectNextStatus = false;
@@ -148,7 +152,7 @@ void main() {
         request.response.write(
           ': 心跳\n\ndata: ${jsonEncode({
             'kind': 'status',
-            'data': {'connected': true},
+            'data': desktopStatus ?? {'connected': true},
           })}\n\n',
         );
         await request.response.flush();
@@ -161,7 +165,15 @@ void main() {
           await request.response.close();
           return;
         }
-        result = {'connected': true, 'hostName': '测试电脑'};
+        result = desktopStatus ?? {'connected': true, 'hostName': '测试电脑'};
+      } else if (path == '/api/recovery') {
+        expect(cookieSeen, isTrue);
+        repairs.add(body);
+        desktopStatus = {
+          'connected': false,
+          'recovery': {'phase': 'restarting'},
+        };
+        result = {'accepted': true};
       } else if (path == '/api/codex-info') {
         quotaReads++;
         if (quotaFails) {
@@ -449,6 +461,68 @@ void main() {
       'data': {'connected': true},
     });
     await waitFor(() => w.codexInfo.remaining == 42);
+  });
+
+  test('桌面已经离线时也能登录主机，只展示本轮允许的启动操作', () async {
+    // 断开旧会话，模拟手机重新打开时桌面已经退出。
+    w.changeConnection();
+    desktopStatus = {
+      'connected': false,
+      'recovery': {'phase': 'available', 'action': 'start', 'ticket': 'cold'},
+    };
+    await w.login('http://127.0.0.1:${server.port}/', 'secret');
+    await waitFor(() => w.streamConnected);
+    expect(w.ready, isTrue);
+    expect(w.connected, isFalse);
+    expect(w.error, isEmpty);
+    expect(w.projects, isEmpty);
+    expect(w.threads, isEmpty);
+    expect(w.recovery['ticket'], 'cold');
+    await w.repairDesktop('restart', 'cold', confirmRestart: true);
+    expect(repairs, isEmpty);
+    await w.repairDesktop('start', 'cold');
+    expect(repairs.single, {'ticket': 'cold', 'action': 'start'});
+  });
+
+  test('故障票据只提交一次，恢复后自动读回当前对话，保留草稿且不重发消息', () async {
+    await w.select('thread-a');
+    w.setDraft('断线前草稿');
+    desktopStatus = {
+      'connected': false,
+      'recovery': {
+        'phase': 'available',
+        'ticket': 'only-once',
+        'action': 'restart',
+      },
+    };
+    await event({'kind': 'status', 'data': desktopStatus});
+    await waitFor(() => !w.connected);
+    expect(w.ready && w.streamConnected, isTrue);
+    await w.repairDesktop('restart', 'only-once');
+    await w.repairDesktop('restart', 'old', confirmRestart: true);
+    await w.repairDesktop('start', 'only-once');
+    expect(repairs, isEmpty);
+    await Future.wait([
+      w.repairDesktop('restart', 'only-once', confirmRestart: true),
+      w.repairDesktop('restart', 'only-once', confirmRestart: true),
+    ]);
+    expect(repairs.single, {
+      'ticket': 'only-once',
+      'action': 'restart',
+      'confirmRestart': true,
+    });
+    expect(w.recovery['phase'], 'restarting');
+    planTurns = [
+      {'id': 'after', 'items': []},
+    ];
+    desktopStatus = {'connected': true};
+    await event({'kind': 'status', 'data': desktopStatus});
+    await waitFor(() => w.connected && w.turns.lastOrNull?['id'] == 'after');
+    expect(w.selected?['id'], 'thread-a');
+    expect(w.draft, '断线前草稿');
+    expect(writes, isEmpty);
+    expect(loginCount, 1);
+    expect(w.recovery, isEmpty);
   });
 
   test('普通设置只保存地址；后续 HTTP 和 SSE 使用登录 Cookie', () async {

@@ -16,6 +16,7 @@ import 'ui/dot_conversation.dart';
 import 'ui/components/new_thread_sheet.dart';
 import 'ui/components/workspace_header.dart';
 import 'ui/components/brand_mark.dart';
+import 'ui/components/desktop_recovery.dart';
 import 'ui/workspace_home.dart';
 import 'ui/motion/remote_motion.dart';
 import 'ui/components/selection_controls.dart';
@@ -409,7 +410,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            if (!w.connected)
+            if (w.recovery.isNotEmpty)
+              DesktopRecovery(w: w)
+            else if (!w.connected)
               Padding(
                 padding: const EdgeInsets.all(10),
                 child: Text(

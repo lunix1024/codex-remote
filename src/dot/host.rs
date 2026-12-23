@@ -43,6 +43,10 @@ pub(crate) struct View {
 }
 
 impl Host {
+    pub(crate) fn uses_binary(&self, path: &std::path::Path) -> bool {
+        self.binary == path
+    }
+
     pub(crate) fn new(binary: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             binary,
