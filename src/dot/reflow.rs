@@ -19,6 +19,29 @@ impl Review {
         self.due.is_some_and(|at| now >= at)
     }
 
+    /// ConPTY 改变缓冲区时会先重放上个尺寸的内容，页脚和光标也可能完整。
+    /// 对照调宽前的物理行，不能仅凭看到了 Dot 标题就认定 CLI 已完成重绘。
+    #[cfg(windows)]
+    pub fn wide_ready(&self, blocks: &[Block]) -> bool {
+        self.pending != blocks && self.aligned_tail(blocks).is_some()
+    }
+
+    /// 原屏完整恢复或末尾新增回复时可以立即继续。若遇到流式更新、滚屏等，
+    /// 给 CLI 留足时间重绘，且不能放行整份宽屏副本或其中独有的旧记录。
+    #[cfg(windows)]
+    pub fn restored(&self, blocks: &[Block], wide: &[Block], expired: bool) -> bool {
+        if blocks.starts_with(&self.pending) {
+            return true;
+        }
+        if !expired || blocks == wide {
+            return false;
+        }
+        let extra = wide.len().saturating_sub(self.pending.len());
+        !wide[..extra]
+            .iter()
+            .any(|item| !self.pending.contains(item) && blocks.contains(item))
+    }
+
     /// 核对结果只作用于下发的正文。终端驱动核对发送回显时仍使用正常宽度下的
     /// 原始解析结果，绝不对本人消息做二次排版。
     pub fn present(
@@ -49,17 +72,14 @@ impl Review {
         self.due(now)
     }
 
-    /// 宽屏会多露出若干较早的消息，只按尾部逐条核对。期间有新消息、内容变化、
-    /// 重复块无法区分或重绘超时，则沿用已经展示的结果，不在同一批内容上反复重试。
-    pub fn finish(&mut self, wide: &[Block]) {
-        self.due = None;
-        let normal = std::mem::take(&mut self.pending);
-        let tail = wide
-            .len()
-            .checked_sub(normal.len())
+    /// 宽屏会多露出若干较早的消息，只按尾部逐条核对。判断重绘完成与
+    /// 最终采信宽屏时使用同一规则，避免把分批到达的残缺画面视作完整回复。
+    fn aligned_tail<'a>(&self, wide: &'a [Block]) -> Option<&'a [Block]> {
+        wide.len()
+            .checked_sub(self.pending.len())
             .map(|start| &wide[start..])
             .filter(|tail| {
-                normal.iter().zip(*tail).all(|(a, b)| {
+                self.pending.iter().zip(*tail).all(|(a, b)| {
                     a.raw.time == b.raw.time
                         && a.raw.speaker == b.raw.speaker
                         && a.raw
@@ -68,7 +88,15 @@ impl Review {
                             .filter(visible)
                             .eq(b.raw.text.chars().filter(visible))
                 })
-            });
+            })
+    }
+
+    /// 期间有新消息、内容变化、重复块无法区分或重绘超时，则沿用已经展示的
+    /// 结果，不在同一批内容上反复重试。
+    pub fn finish(&mut self, wide: &[Block]) {
+        self.due = None;
+        let tail = self.aligned_tail(wide);
+        let normal = std::mem::take(&mut self.pending);
         for (i, item) in normal.iter().enumerate() {
             let (fallback, uncertain) = item.display();
             if uncertain.is_empty() || self.checked.iter().any(|(key, _)| key == item) {
@@ -157,6 +185,32 @@ mod tests {
             .map(str::to_owned),
         );
         screen::blocks(&lines)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn restoring_accepts_new_replies_but_never_a_wide_only_prefix() {
+        // 两种尺寸的首条消息都很短，完全相同。新增回复不能让首条相等
+        // 被误判成仍停在宽屏，也不能只看数量就把上一屏多露出的历史放行。
+        let first = sample("共同首条", "短句");
+        let mut normal = first.clone();
+        normal.extend(sample(&"x".repeat(120), "段落"));
+        let mut review = Review::default();
+        let mut messages: Vec<_> = normal.iter().map(|block| block.display().0).collect();
+        review.present(normal.clone(), &mut messages, &[1], Instant::now());
+        let mut wide = first;
+        wide.extend(sample(&"x".repeat(119), "x段落"));
+        assert!(!review.wide_ready(&normal));
+        assert!(!review.wide_ready(&wide[..1]));
+        assert!(review.wide_ready(&wide));
+        let mut appended = normal.clone();
+        appended.extend(sample("新回复", "后续"));
+        assert!(review.restored(&appended, &wide, false));
+        assert!(!review.restored(&wide, &wide, false));
+        let mut older = sample("仅宽屏可见的旧消息", "不能发布");
+        older.extend(wide);
+        assert!(!review.restored(&older, &older, true));
+        assert!(review.restored(&normal, &older, false));
     }
 
     #[test]

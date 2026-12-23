@@ -40,7 +40,7 @@ pub(crate) fn preference() -> watch::Receiver<Access> {
 mod host;
 #[cfg(any(windows, target_os = "macos"))]
 mod outbound;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod reflow;
 #[cfg(any(windows, target_os = "macos"))]
 mod screen;
