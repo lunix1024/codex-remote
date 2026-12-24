@@ -132,9 +132,6 @@ fn open_window(tray: bool) -> Result<()> {
 struct HostUi {
     ready: Box<dyn FnOnce(Vec<String>, codex_remote::uploads::UploadManager) + Send>,
     confirm: Box<dyn Fn(desktop::RestartPrompt<'_>) -> bool + Send>,
-    /// 只有 Windows 托盘驻留需要此进度通知。取消仍使用当前服务的停止信号。
-    #[cfg(windows)]
-    exit_wait: Box<dyn Fn(bool) + Send + Sync>,
     /// 登录状态与本地连接独立。界面只接收固定提示，不转交账号信息或上游错误正文。
     notice: Box<dyn Fn(&'static str) + Send + Sync>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -176,8 +173,6 @@ async fn launch(
     let HostUi {
         ready,
         confirm,
-        #[cfg(windows)]
-        exit_wait,
         notice,
         mut shutdown,
     } = ui;
@@ -219,16 +214,7 @@ async fn launch(
             // 原生确认使用同步通道。让 Tokio 在单核主机也能继续处理登录及停止请求。
             tokio::task::block_in_place(|| confirm(reason))
         };
-        #[cfg(windows)]
-        return desktop::prepare_with_exit_wait(
-            &desktop_runtime,
-            &exe,
-            prompt,
-            Some(exit_wait.as_ref()),
-        )
-        .await;
-        #[cfg(target_os = "macos")]
-        return desktop::prepare_with_confirmation(&desktop_runtime, &exe, prompt).await;
+        desktop::prepare_with_confirmation(&desktop_runtime, &exe, prompt).await
     };
     server::run_managed(
         server::Config {

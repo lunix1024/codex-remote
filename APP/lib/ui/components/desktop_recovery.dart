@@ -16,15 +16,19 @@ class DesktopRecovery extends StatelessWidget {
     final client = w.api;
     final restart = action == 'restart';
     if (restart) {
+      // 结束方式由目标主机决定，不能从手机或客户端的操作系统推断。
+      // 旧主机没有 forceStop，保留原来的正常重启提示。
+      final forceStop = w.recovery['forceStop'] == true;
       final accepted = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('确认重启桌面应用？'),
           scrollable: true,
           content: Text(
-            '将关闭并重新打开「${w.hostLabel}」上的 Codex。'
+            '将${forceStop ? "立即强制结束" : "关闭"}并重新打开「${w.hostLabel}」上的 Codex。'
             '如果 Codex 集成在 ChatGPT 中，整个 ChatGPT 应用都会退出。\n\n'
-            '当前无法确认任务状态，重启可能中断正在执行的任务。',
+            '当前无法确认任务状态，重启可能中断正在执行的任务。'
+            '${forceStop ? "未保存的内容可能丢失。" : ""}',
           ),
           actions: [
             TextButton(

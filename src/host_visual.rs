@@ -229,12 +229,7 @@ pub(super) unsafe fn initialize(w: &mut Window) {
         w.font,
     );
     label(w, 294, RECOVERY_LABEL, w.visual.button_font);
-    label(
-        w,
-        295,
-        "故障时所有登录客户端均可重启桌面，可能中断任务",
-        w.font,
-    );
+    label(w, 295, "所有登录客户端都能在故障时强制重启桌面", w.font);
     label(w, 225, "关于", w.font);
     label(w, 226, "Codex Remote", w.visual.button_font);
     label(

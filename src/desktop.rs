@@ -687,18 +687,8 @@ pub async fn prepare_with_confirmation(
     exe: &Path,
     confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
 ) -> Result<AttachedConnection> {
-    prepare_with_exit_wait(runtime, exe, confirm, None).await
-}
-
-/// Windows 主机可在确认重启后展示手动退出提示。只有宽限期过后仍有进程
-/// 驻留才通知 true，全部正常退出后通知 false。未提供界面的调用仍有限时保护。
-pub async fn prepare_with_exit_wait(
-    runtime: &Path,
-    exe: &Path,
-    confirm: impl FnOnce(RestartPrompt<'_>) -> bool,
-    exit_wait: Option<&(dyn Fn(bool) + Sync)>,
-) -> Result<AttachedConnection> {
-    let restart = || restart(runtime, exe, exit_wait);
+    // 只有故障修复或可选桥接更新得到明确确认后才能执行，普通启动和自动重连只做检查。
+    let restart = || restart(runtime, exe);
     match prepare(runtime, exe).await {
         Ok(connection) => {
             let record = read_record(&connection.record_path).await?;
@@ -752,24 +742,20 @@ async fn recover_connection<T, F: std::future::Future<Output = Result<T>>>(
 
 /// 确认后重新发现当前安装并核验目标；不使用连接文件中的 PID 来结束任何进程。
 /// 只有桌面退出后才删除当前指针，历史会话目录保留，随后仍走正常共享启动与握手流程。
-async fn restart(
-    runtime: &Path,
-    exe: &Path,
-    exit_wait: Option<&(dyn Fn(bool) + Sync)>,
-) -> Result<AttachedConnection> {
+async fn restart(runtime: &Path, exe: &Path) -> Result<AttachedConnection> {
     let installation = check().await?;
-    crate::desktop_process::stop(&installation.executable, exit_wait).await?;
+    crate::desktop_process::stop(&installation.executable).await?;
     reopen(runtime, exe, &installation).await
 }
 
-/// 本地与远程都必须先正常退出，再走相同的指针清理、冷启动与握手。
+/// 本地与远程都必须确认旧进程已结束，再走相同的指针清理、冷启动与握手。
 /// 拆开两个阶段后，手机能区分“正在退出”和“正在启动”，不会重复请求关闭。
 pub(crate) async fn reopen(
     runtime: &Path,
     exe: &Path,
     installation: &DesktopInstallation,
 ) -> Result<AttachedConnection> {
-    // 等待手动退出期间，Microsoft Store 可能已经切换到新的安装目录。
+    // 结束进程期间，Microsoft Store 可能已经切换到新的安装目录。
     // 重新解析当前包并只读检查是否已有新实例，不能沿用旧路径或再次请求关闭。
     #[cfg(windows)]
     let refreshed = check().await?;

@@ -128,7 +128,7 @@ On **macOS**, closing the window or selecting **收起到菜单栏** (Hide to me
 | **停止服务** (Stop service) | Disconnects the phone; keeps the desktop window so the service can be started again | Codex App and tasks continue |
 | **退出程序** (Exit) or **退出 Codex Remote** (Quit Codex Remote) | Quits the host program and removes the tray or menu bar icon | Codex App and tasks continue |
 | **保存并重启服务** (Save and restart service) | Saves settings and restarts the host service; the phone disconnects briefly | Codex App and tasks continue |
-| **确认重启** (Confirm restart) during repair or update | Closes and reopens Codex App | **May interrupt tasks; confirm when idle** |
+| **确认重启** (Confirm restart) during repair or update | Windows force-quits the desktop app immediately. macOS requests a normal quit. Both reopen the app. | **Save your work first. Restarting can interrupt tasks and discard unsaved changes.** |
 
 ### Send and receive Dot messages on Windows and macOS hosts (experimental)
 
@@ -212,7 +212,7 @@ Migrating from early versions that still lock the main EXE requires exiting both
 
 Update both apps and enable **设置 → 偏好设置 → 允许远程修复 Codex** on the Mac or Windows host. This setting is off by default. It takes effect immediately and applies to **all authenticated clients**. Keep the password and QR code private.
 
-The host accepts logins while the desktop is offline and tries to rediscover the shared connection. After two consistent checks, select **启动 Codex** if the app has exited or **一键修复** if the running app has lost its shared connection. Restarting requires confirmation and may interrupt tasks or close all of ChatGPT. If the app cannot quit normally, finish the repair on the computer.
+The host accepts logins while the desktop is offline and tries to rediscover the shared connection. After two consistent checks, select **启动 Codex** if the app has exited or **一键修复** if the running app has lost its shared connection. A restart requires confirmation. Windows immediately force-quits the desktop app. macOS requests a normal quit. This can close all of ChatGPT, interrupt tasks, or discard unsaved work.
 
 The host rechecks the fault before acting and handles one repair at a time. The client keeps the login, conversation and draft without resending messages or approvals. Recovery requires an awake, reachable computer and a running Codex Remote service.
 
@@ -228,7 +228,7 @@ If the desktop app needs a restart, macOS displays a confirmation dialog. The de
 
 **Windows** shows connection progress in the main window. When opening a new desktop, the host prefers the verified Microsoft Store package’s own execution alias to preserve ChatGPT’s package identity and the local shared connection. If no matching alias is available, it uses the verified desktop EXE.
 
-When you confirm a restart, the host requests a normal close. Closing the ChatGPT window may leave it running in the tray. If you see “等待 ChatGPT 退出”, wait for tasks to finish, then press `Ctrl+Q` in ChatGPT or right-click the **ChatGPT** tray icon and select **退出** (Quit). The host reopens the desktop and reconnects automatically.
+Save your work before selecting **确认重启** (Confirm restart) for a local repair, a bridge update, or a remote repair. Windows immediately terminates the verified Codex or ChatGPT desktop processes in the current sign-in session. The host checks the full executable path and process identity. It reopens the app as soon as Windows confirms those processes have exited. The restart stops if permissions prevent verification, a process remains, or a new instance appears.
 
 Before a cold start, the host sends an anonymous HEAD request to `https://chatgpt.com/` using Windows proxy settings. It retries once on failure and waits up to about 5.8 seconds in total. The app still opens offline. Reusing a shared desktop skips this check. Once ready, the host checks sign-in once in the background over the existing connection. If a sign-in, timeout, or workspace routing notice appears above the QR code, check sign-in, network and proxy settings, then open a new ChatGPT window. Phone pairing stays available.
 
@@ -239,7 +239,6 @@ Before a cold start, the host sends an anonymous HEAD request to `https://chatgp
 | 连接需要修复 — Needs repair | Read the reason and select **一键修复** (Repair). Listener errors can be addressed in **连接配置** (Connection settings) |
 | 修复前请确认 — Confirm before repair | Select **确认重启** when tasks can be interrupted, or **取消** (Cancel) to keep the desktop |
 | 正在修复连接 — Repairing | Wait for checks or restart to finish |
-| 等待 ChatGPT 退出 — Waiting for ChatGPT to quit | Quit ChatGPT to reconnect automatically. Select **取消等待** (Cancel wait) or press Esc to stop this repair |
 | 服务已停止 — Service stopped | Select **启动服务** (Start service) to reconnect the phone |
 
 If the host cannot verify the process path or permissions, select **查看问题详情** (View details) in the main window. Check the installation path and permissions before trying again. See the [startup compatibility fix](docs/Codex更新后启动失败修复.md) for older launch conflicts.

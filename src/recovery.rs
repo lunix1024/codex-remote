@@ -148,8 +148,10 @@ impl Recovery {
         let current = self.state.borrow();
         if let Some(offer) = &current.offer {
             if offer.valid(&self.rpc) {
+                // 由主机声明本轮重启行为。客户端只展示风险，不能通过请求选择结束方式或传入 PID。
                 return json!({"phase":"available","message":current.message,
-                    "action":offer.action,"ticket":offer.ticket});
+                    "action":offer.action,"ticket":offer.ticket,
+                    "forceStop":cfg!(windows) && offer.action == Action::Restart});
             }
         } else if current.phase != "connected" {
             return json!({"phase":current.phase,"message":current.message});
@@ -267,6 +269,10 @@ impl Recovery {
             }
             let message = match action {
                 Action::Start => "主机已连接，Codex 桌面已退出。",
+                // 旧客户端也会展示主机下发的消息，在用户点修复前说明 Windows 的实际行为。
+                Action::Restart if cfg!(windows) => {
+                    "共享连接已失效。确认后将立即强制结束并重启 Codex，未保存的内容可能丢失。"
+                }
                 Action::Restart => "主机已连接，Codex 桌面的共享连接已失效。",
             };
             *current = Snapshot {
@@ -359,11 +365,20 @@ impl Recovery {
                         desktop::start_desktop(&self.runtime, &exe, &installation).await
                     }
                     Action::Restart => {
-                        self.publish("restarting", "正在等待桌面应用正常退出…");
-                        desktop_process::stop(&installation.executable, None)
+                        // 只在重启票据、确认、登录态和安装路径全部复核通过后结束桌面。
+                        // 重新打开前仍会检查是否已有新实例，失败时保留原共享连接记录。
+                        self.publish(
+                            "restarting",
+                            if cfg!(windows) {
+                                "正在强制结束已核验的桌面进程…"
+                            } else {
+                                "正在等待桌面应用正常退出…"
+                            },
+                        );
+                        desktop_process::stop(&installation.executable)
                             .await
                             .map_err(|_| {
-                                "桌面未能正常退出，请在电脑上完全退出 Codex 或 ChatGPT 后重试。"
+                                "无法确认桌面已退出，请在电脑上检查 Codex 或 ChatGPT 的进程和权限后重试。"
                             })?;
                         self.publish("launching", "正在重新打开 Codex 桌面并等待共享连接…");
                         desktop::reopen(&self.runtime, &exe, &installation).await
@@ -396,6 +411,8 @@ mod tests {
         let target = root.path().join("fixture");
         assert_eq!(submit(json!({})).await.unwrap_err().status, 403);
         set_enabled(true);
+        recovery.offer(Action::Start, target.clone(), 0);
+        assert_eq!(recovery.status()["forceStop"], false);
         let issue = || {
             recovery.offer(Action::Restart, target.clone(), 0);
             json!({"ticket":recovery.status()["ticket"],"action":"restart","confirmRestart":true})
@@ -405,10 +422,18 @@ mod tests {
         set_enabled(true);
         assert_eq!(submit(stale).await.unwrap_err().status, 409);
         let current = issue();
+        assert_eq!(recovery.status()["forceStop"], cfg!(windows));
+        #[cfg(windows)]
+        assert!(recovery.status()["message"]
+            .as_str()
+            .unwrap()
+            .contains("强制结束"));
         for (key, value, code) in [
             ("ticket", json!("wrong"), 409),
             ("action", json!("start"), 409),
             ("confirmRestart", json!(false), 409),
+            ("forceStop", json!(true), 400),
+            ("pid", json!(1234), 400),
             ("command", json!("anything"), 400),
         ] {
             let mut request = current.clone();

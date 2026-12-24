@@ -27,7 +27,7 @@ void main() {
       ..streamConnected = true
       ..address = 'http://example.test';
     addTearDown(w.dispose);
-    Future<void> show(String phase, [String? action]) async {
+    Future<void> show(String phase, [String? action, bool? forceStop]) async {
       w.status = {
         'connected': false,
         'recovery': {
@@ -35,6 +35,7 @@ void main() {
           'message': '主机在线，正在检查桌面连接。',
           'ticket': 'issued',
           'action': action,
+          'forceStop': ?forceStop,
         },
       };
       await tester.pumpWidget(
@@ -54,11 +55,16 @@ void main() {
     await tester.tap(find.text('一键修复'));
     await tester.pumpAndSettle();
     expect(find.textContaining('整个 ChatGPT'), findsOneWidget);
+    expect(find.textContaining('强制结束'), findsNothing);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(w.actions, isEmpty);
+    // 同一个客户端切换到新版 Windows 主机后，二次确认必须显示即时结束及数据丢失风险。
+    await show('available', 'restart', true);
     await tester.tap(find.text('一键修复'));
     await tester.pumpAndSettle();
+    expect(find.textContaining('立即强制结束'), findsOneWidget);
+    expect(find.textContaining('未保存的内容可能丢失'), findsOneWidget);
     await tester.tap(find.text('确认重启'));
     await tester.pumpAndSettle();
     await show('available', 'start');

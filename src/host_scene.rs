@@ -171,7 +171,7 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
         let top = (height * 15 / 100).clamp(72, 112);
         let dot = match w.connection.phase {
             Phase::Ready | Phase::UpdateAvailable => 0x11b889,
-            Phase::Fault | Phase::ConfirmRestart | Phase::WaitingForExit => 0xea972e,
+            Phase::Fault | Phase::ConfirmRestart => 0xea972e,
             Phase::Stopped => 0x9193ac,
             _ => p.accent,
         };
@@ -325,7 +325,7 @@ pub(in super::super) unsafe fn paint(w: &Window, target: HDC) {
                 match w.connection.phase {
                     Phase::Stopped => Icon::Radio,
                     Phase::Fault => Icon::Unplug,
-                    Phase::ConfirmRestart | Phase::WaitingForExit => Icon::Alert,
+                    Phase::ConfirmRestart => Icon::Alert,
                     _ => Icon::Loading,
                 }
             };
