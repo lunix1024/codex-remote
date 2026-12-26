@@ -1,0 +1,84 @@
+name: 构建鸿蒙未签名 HAP
+
+# 主流程在版本校验后调用。也可单独手动验证鸿蒙，不使用其他平台的签名凭据或发布权限。
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hap:
+    name: HarmonyOS Release HAP（未签名）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: 配置测试用 Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: 配置 Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 准备 Linux 构建依赖
+        # build.sh 使用 zsh，资源编译工具在无桌面的构建机上仍需要 libGL。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh libgl1
+
+      - name: 校验版本并运行鸿蒙单测
+        run: |
+          python3 scripts/version.py --check
+          ./HarmonyOS/build.sh check
+
+      - name: 安装 HarmonyOS 6.0.0 Release SDK（API 20）
+        # Linux 命令行工具由社区镜像分卷提供。摘要固定在仓库中，先校验再解压，
+        # 避免跟随 latest 或执行远端安装脚本。SDK 只在当前只读作业的临时目录使用。
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/harmonyos.XXXXXXXX")"
+          cd "$work"
+          base='https://github.com/ErBWs/ohos-sdk/releases/download/6.0.0.858/ohos-sdk-linux-amd64.tar.gz'
+          for part in aa ab; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 3 --connect-timeout 30 --max-time 480 "$base.$part" -o "sdk.$part"
+          done
+          sha256sum --check <<'SUMS'
+          ce8e66b9b4a8c0f492e348595173cbccd685ed029e33eab4097d6affc184b4de  sdk.aa
+          785590e57b730333fdc9b71167dd7a32cb9341d88a7625704960b52c6dc33a35  sdk.ab
+          SUMS
+          cat sdk.aa sdk.ab | tar -xzf -
+          home="$work/command-line-tools"
+          test -x "$home/bin/hvigorw"
+          test -x "$home/bin/ohpm"
+          jq -e '.data.version == "6.0.0.47" and (.data.apiVersion | tostring) == "20"' "$home/sdk/default/sdk-pkg.json"
+          echo "DEVECO_HOME=$home" >> "$GITHUB_ENV"
+
+      - name: 构建并核对未签名发行包
+        # 只取 entry 的 release 输出，不扫描本机 dist 或真机签名目录。
+        run: |
+          ./HarmonyOS/build.sh release
+          hap=HarmonyOS/entry/build/default/outputs/default/entry-default-unsigned.hap
+          python3 scripts/verify_hap.py "$hap" HarmonyOS/AppScope/app.json5
+          install -Dm644 "$hap" dist/codex-remote-client-harmonyos-unsigned.hap
+
+      - name: 保存鸿蒙客户端 HAP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codex-remote-harmonyos
+          path: dist/codex-remote-client-harmonyos-unsigned.hap
+          if-no-files-found: error
+          retention-days: 30

@@ -42,7 +42,7 @@ Download the host for the computer running Codex and a matching client for your 
 
 Sign in to a compatible Codex App on your computer. The Android client requires **Android 7.0 (API 24) or later with ARM64 (arm64-v8a) support**. The host uses the backend included with Codex App, so you can run it without a separate Codex CLI installation.
 
-For **HarmonyOS phones and tablets**, the [native ArkTS and ArkUI client](HarmonyOS/README.md) is available as source for HarmonyOS 5.0.5 (API 17) or later. Follow the project guide to build and sign it locally.
+The [native HarmonyOS client](HarmonyOS/README.md) runs on phones and tablets with HarmonyOS 5.0.5 (API 17) or later. Sign the unsigned Release HAP before installing it on a device. The [initial standalone build, 1.0.0 (10002)](https://github.com/lunix1024/codex-remote/releases/tag/harmonyos-v1.0.0-10002), remains available.
 
 | Host | Installation | Configuration and data directory |
 | --- | --- | --- |
@@ -53,7 +53,7 @@ For **HarmonyOS phones and tablets**, the [native ArkTS and ArkUI client](Harmon
 | --- | --- |
 | Windows x64 | Extract the entire `codex-remote-client-windows-x64.zip` archive, run `codex_remote_client.exe`, and paste the host link. |
 | Android 7.0+ ARM64 | Install `codex-remote-client.apk`, then scan the QR code or paste the host link. |
-| HarmonyOS 5.0.5+ | [Build and sign the client](HarmonyOS/README.md), then scan the QR code or connect manually. |
+| HarmonyOS 5.0.5+ | Download `codex-remote-client-harmonyos-unsigned.hap`, [sign and install it](HarmonyOS/README.md#安装和签名), then scan the QR code or connect manually. |
 
 The universal Mac package includes Apple silicon and Intel builds. Testing so far covers Apple silicon. GitHub downloads are ad hoc signed and have not been notarized by Apple. macOS may ask for file access again after an update. For frequent local updates, [build with a consistent signing certificate](#macos).
 
@@ -361,9 +361,9 @@ Host settings and runtime data can contain passwords, connection tokens, and log
 
 ## Building from source
 
-GitHub Actions builds the Windows host EXE, universal macOS host ZIP, portable Windows client ZIP, and signed Android APK only when you run the workflow manually or push a version tag beginning with `v`. Download manual builds from Actions. Tag pushes publish a GitHub Release with a download guide once all four builds succeed. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
+Download manual builds from GitHub Actions. Pushing a version tag starting with `v` publishes the Windows host EXE, universal macOS host ZIP, portable Windows client ZIP, signed Android APK and unsigned HarmonyOS HAP in one GitHub Release once all five builds succeed. See [GitHub build automation](docs/GitHub自动打包.md) for configuration and signing instructions.
 
-The root `VERSION` file manages versions across all components. With Python 3.11+, run `python scripts/version.py <new-version>` (replace the placeholder with the intended version) to update the host, Android app, and Cargo lockfile while maintaining Android's internal build number. Run `python scripts/version.py --check` before a release.
+The root `VERSION` file manages versions across all components. With Python 3.11+, run `python scripts/version.py <new-version>` to update the host, Flutter and HarmonyOS manifests and the Cargo lockfile. This increments the Android and HarmonyOS build numbers independently. Run `python scripts/version.py --check` before a release.
 
 ### macOS
 

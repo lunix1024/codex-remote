@@ -42,7 +42,7 @@
 
 电脑需要安装并登录兼容的 Codex App。安卓客户端需要 **Android 7.0（API 24）及以上，支持 ARM64（arm64-v8a）**。主机使用 Codex App 自带的后端，无需单独安装 Codex CLI。
 
-**鸿蒙手机和平板**可使用 [HarmonyOS 原生客户端](HarmonyOS/README.md)。当前提供 ArkTS 和 ArkUI 源码，最低支持 HarmonyOS 5.0.5（API 17）。请按工程说明自行构建并签名。
+**鸿蒙手机和平板**可使用 [HarmonyOS 原生客户端](HarmonyOS/README.md)，最低支持 HarmonyOS 5.0.5（API 17）。GitHub 提供未签名的 Release HAP，真机安装前需要自行签名。首次单独发布的 [鸿蒙 1.0.0（10002）](https://github.com/lunix1024/codex-remote/releases/tag/harmonyos-v1.0.0-10002) 仍可下载。
 
 | 主机 | 安装方式 | 配置与数据目录 |
 | --- | --- | --- |
@@ -53,7 +53,7 @@
 | --- | --- |
 | Windows x64 | 完整解压 `codex-remote-client-windows-x64.zip`，运行 `codex_remote_client.exe`，粘贴主机连接链接 |
 | Android 7.0+ ARM64 | 安装 `codex-remote-client.apk`，扫码或粘贴主机连接链接 |
-| HarmonyOS 5.0.5+ | [从源码构建并签名](HarmonyOS/README.md)，扫码或手动连接主机 |
+| HarmonyOS 5.0.5+ | 下载 `codex-remote-client-harmonyos-unsigned.hap`，[签名并安装](HarmonyOS/README.md#安装和签名)后扫码或手动连接 |
 
 Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 上验证。GitHub 下载包采用临时签名（ad hoc），未经 Apple 公证，升级后可能再次询问文件访问权限。经常在本机更新时，建议[用固定证书从源码构建](#macos)。
 
@@ -362,9 +362,9 @@ Codex Remote
 
 ## 源码构建
 
-GitHub Actions 仅在手动运行或推送 `v` 开头的版本标签时构建 Windows 主机 EXE、macOS 通用主机 ZIP、Windows 便携客户端 ZIP 和正式签名 APK。手动构建的安装包可在 Actions 下载。推送版本标签后，四项构建全部成功才会发布 GitHub Release，发布说明顶部提供下载对照表。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
+GitHub Actions 支持手动构建和版本标签发布。手动构建的安装包可在 Actions 下载。推送 `v` 开头的版本标签后，Windows 主机 EXE、macOS 通用主机 ZIP、Windows 便携客户端 ZIP、正式签名 APK 和未签名鸿蒙 HAP 五项构建全部成功才会发布到同一个 GitHub Release。配置和签名说明见 [GitHub 自动打包](docs/GitHub自动打包.md)。
 
-各端版本统一由根目录 `VERSION` 管理。更新版本时使用 Python 3.11+ 执行 `python scripts/version.py <新版本号>`（将占位符替换为目标版本），脚本会同步主机、安卓及 Cargo 锁文件，并自动维护安卓内部构建编号；发布前执行 `python scripts/version.py --check`。
+各端版本统一由根目录 `VERSION` 管理。更新版本时使用 Python 3.11+ 执行 `python scripts/version.py <新版本号>`（将占位符替换为目标版本），脚本会同步主机、Flutter、鸿蒙清单及 Cargo 锁文件，分别递增安卓和鸿蒙的内部构建编号。发布前执行 `python scripts/version.py --check`。
 
 ### macOS
 

@@ -1,9 +1,11 @@
-"""从 dist 发布四个程序包。下载链接、校验文件和上传列表共用一份清单。"""
+"""从 dist 发布五个程序包。下载链接、校验文件和上传列表共用一份清单。"""
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+
+from verify_hap import HAP_NAME, verify_hap
 
 
 PACKAGES = {
@@ -13,6 +15,7 @@ PACKAGES = {
     "codex-remote-client-windows-x64.zip": (
         "客户端", "Windows x64 便携版", "完整解压，运行 `codex_remote_client.exe`，粘贴连接链接"),
     "codex-remote-client.apk": ("客户端", "Android 7.0+（ARM64）", "安装后扫码或粘贴连接链接"),
+    HAP_NAME: ("客户端", "HarmonyOS 5.0.5+（手机、平板）", "**未签名 HAP**，真机安装前须自行签名"),
 }
 CHECKSUMS = "SHA256SUMS.txt"
 START = "<!-- codex-remote:downloads -->"
@@ -39,6 +42,9 @@ def notes(repo, tag, previous=""):
         "",
         "Mac 主机已在 M 系列上验证，Intel 尚未实机联调。主机需要兼容的 Codex App。",
         "",
+        "鸿蒙真机安装请使用自己的调试证书和包含目标设备的调试 Profile，覆盖升级时沿用原签名密钥。"
+        f"[查看鸿蒙安装说明](https://github.com/{repo}/blob/{tag}/HarmonyOS/README.md#安装和签名)",
+        "",
         f"[下载 SHA-256 校验文件]({base}/{CHECKSUMS})（可选）",
         END,
     ]
@@ -51,6 +57,8 @@ def notes(repo, tag, previous=""):
 
 
 def publish(repo, tag):
+    # 收集产物后再次检查最终分发包。文件损坏、误签名或标签不符时，不修改现有 Release。
+    verify_hap(Path(HAP_NAME), tag)
     checksums = []
     for name in PACKAGES:
         with Path(name).open("rb") as src:

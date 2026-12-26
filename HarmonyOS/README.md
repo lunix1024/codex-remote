@@ -2,7 +2,9 @@
 
 用 ArkTS 和 ArkUI 实现的独立 Stage 工程，面向手机和平板，直接连接仓库中的 Rust 主机。应用运行和构建均不依赖 Flutter、Dart 或 WebView。
 
-**当前为 1.0.0 候选版。** 已用华为 HarmonyOS 6.0.0 Release SDK 编译 Debug HAP、Release HAP 和发布用 APP。在 API 20 手机模拟器内运行 Debug HAP，使用 RemoteCommunicationKit 连接本机 Rust 主机，验证了中文消息推送、自动重连和覆盖安装后的草稿恢复。Debug HAP 已通过华为调试签名，在 API 26 鸿蒙手机上完成首次安装和覆盖升级，已验证会话列表、会话设置、Dot 和进入设置时自动读取额度。扫码识别和其他系统服务仍待真机联调。
+版本号跟随仓库根目录的 [VERSION](../VERSION)。[GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 提供未签名的 Release HAP，真机安装请先阅读[安装和签名](#安装和签名)。
+
+已用华为 HarmonyOS 6.0.0 Release SDK 编译 Debug HAP、Release HAP 和发布用 APP。在 API 20 手机模拟器内运行 Debug HAP，使用 RemoteCommunicationKit 连接本机 Rust 主机，验证了中文消息推送、自动重连和覆盖安装后的草稿恢复。Debug HAP 已通过华为调试签名，在 API 26 鸿蒙手机上完成首次安装和覆盖升级，已验证会话列表、会话设置、Dot 和进入设置时自动读取额度。扫码识别和其他系统服务仍待真机联调。
 
 <p>
   <img src="docs/preview/home.jpg" width="30%" alt="原生预览中的浅色会话列表">
@@ -48,7 +50,7 @@
 macOS 可用已安装的 DevEco Studio 或[华为命令行工具](https://developer.huawei.com/consumer/cn/download/command-line-tools-for-hmos)。已在 Apple Silicon 上使用 Command Line Tools 6.0.0.878、Hvigor 6.20.2、ohpm 5.3.2 与 JDK 17 验证。脚本优先读取 `DEVECO_HOME`，随后查找 `~/.local/share/harmonyos/command-line-tools` 与常见 Studio 安装位置。手动配置时，将 `DEVECO_HOME` 设为 Studio 的 Contents 或解压后同时包含 bin、sdk 的工具目录。
 
 ```sh
-./build.sh all         # 依次生成并校验三种产物，输出到 ../dist/HarmonyOS-1.0.0/
+./build.sh all         # 依次生成并校验三种产物，输出到 ../dist/HarmonyOS-<版本号>/
 ./build.sh debug       # entry 调试 HAP
 ./build.sh release     # entry 发布 HAP
 ./build.sh app         # 应用级 APP 包
@@ -58,13 +60,19 @@ macOS 可用已安装的 DevEco Studio 或[华为命令行工具](https://develo
 
 ### 安装和签名
 
+1. 在对应版本的 Releases 下载 `codex-remote-client-harmonyos-unsigned.hap`，核对同一页面 `SHA256SUMS.txt` 中的 SHA-256。也可从 [鸿蒙构建任务](https://github.com/lunix1024/codex-remote/actions/workflows/harmonyos.yml) 下载并解压 `codex-remote-harmonyos`。
+2. 真机安装前，请使用自己的开发者账号为 `dev.codexremote.client` 配置调试证书和包含目标设备的[调试 Profile](https://developer.huawei.com/consumer/cn/doc/app/agc-help-add-debugprofile-0000001914423102/)，签名后再安装。覆盖升级应沿用原有签名密钥。
+3. 启动电脑上的同版本主机程序，打开客户端扫码或手动连接。GitHub 自动构建不会签名，也不会自动提交华为应用市场。
+
+本地开发可选择下列产物。
+
 - 模拟器可用 `debug-unsigned.hap`。使用 `hdc list targets` 确认目标，多个设备同时在线时须用 `hdc -t` 指定模拟器。
-- 真机调试需提供当前包名对应的调试证书和包含目标设备 UDID 的 Profile。可在 DevEco Studio 的 Signing Configs 中配置后重新构建。请勿提交证书、密钥、口令以及本机签名配置。
+- 真机调试可在 DevEco Studio 的 Signing Configs 中配置后重新构建。请勿提交证书、密钥、口令以及本机签名配置。
 - `release-unsigned.app` 是应用发布归档，不能直接安装。发布时需要匹配的发布签名。详见[华为调试说明](https://developer.huawei.com/consumer/cn/doc/app/agc-help-debug-overview-0000001955332054/)和[打包发布常见问题](https://developer.huawei.com/consumer/cn/doc/app/agc-help-releasefaq-0000001110342644/)。
 
 ### 在本机为已登记的手机重新签名
 
-使用 macOS 钥匙串和现有华为调试材料时，在本目录运行 `./build.sh all`，再运行 `node tools/sign-device.mjs`。脚本会检查应用版本、证书、Profile 时限及目标手机的设备标识。通过签名校验后，文件位于 `../dist/HarmonyOS-1.0.0/device/`，并附单独的 SHA-256 校验文件。该调试包内含设备白名单，请勿公开分发。
+使用 macOS 钥匙串和现有华为调试材料时，在本目录运行 `./build.sh all`，再运行 `node tools/sign-device.mjs`。脚本只处理本地构建的 Debug HAP，会检查应用版本、证书、Profile 时限及目标手机的设备标识。通过签名校验后，文件位于 `../dist/HarmonyOS-<版本号>/device/`，并附单独的 SHA-256 校验文件。该调试包内含设备白名单，请勿公开分发。
 
 签名材料保存在工程外的 `~/.local/share/harmonyos/signing/dev.codexremote.client/`，包括密钥库 `debug.p12`、华为证书链 `debug.cer`、调试 Profile `debug.p7b` 和目标设备标识 `device.udid`。口令保存在当前用户的 macOS 钥匙串。更换手机后，需要在华为开发者中心登记设备并更新调试 Profile。脚本不会替换开发者账号中的证书或修改设备列表。
 

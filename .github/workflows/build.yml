@@ -1,4 +1,4 @@
-name: 构建 Windows、macOS 和 Android
+name: 构建 Windows、macOS、Android 和 HarmonyOS
 
 # 仅推送版本标签或手动运行时打包。普通分支推送不触发，手动打包不发布 Release。
 on:
@@ -231,10 +231,15 @@ jobs:
         if: always()
         run: rm -f -- APP/android/key.properties APP/android/codex-remote-release.jks
 
+  # 和单独手动构建共用同一条流水线，确保验证过的未签名 HAP 就是发布附件。
+  harmonyos:
+    needs: versions
+    uses: ./.github/workflows/harmonyos.yml
+
   release:
     name: 发布版本安装包
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, windows_client, macos, android]
+    needs: [windows, windows_client, macos, android, harmonyos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
