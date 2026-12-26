@@ -54,6 +54,27 @@ test('主动上翻后消息增量和键盘伸缩不带动阅读位置，回到�
   assert.equal(view.scroll.offset, 3220)
 })
 
+test('短对话拖动回弹、长对话从越界位置回拉时，只有翻入历史才暂停跟随', () => {
+  const view = new MessagePosition()
+  view.measure(500, false)
+  view.measure(200, true)
+  // 短对话虽无历史可翻，原生弹簧仍会先收到手指拖动事件，再收到回弹动画事件。
+  assert.equal(view.reading(-24, 'scroll', 'drag'), false)
+  assert.equal(view.reading(-6, 'fling', 'edge'), false)
+  view.measure(650, true)
+  assert.equal(view.scroll.offset, 150)
+
+  // 从底部多拖出 20vp，再手动往回拉。回到末尾之前不应亮起「回到最新消息」。
+  view.scroll.offset = 170
+  assert.equal(view.reading(-20, 'scroll', 'drag'), false)
+  view.measure(700, true)
+  assert.equal(view.scroll.offset, 200)
+  view.scroll.offset = 210
+  assert.equal(view.reading(-12, 'scroll', 'drag'), true)
+  view.measure(730, true)
+  assert.equal(view.scroll.offset, 210)
+})
+
 test('只有加载更早的消息并实际插到头部才补偿高度，失败时不扰动后续阅读', () => {
   const view = new MessagePosition()
   view.measure(500, false)

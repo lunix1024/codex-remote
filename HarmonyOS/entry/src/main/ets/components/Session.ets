@@ -10,6 +10,7 @@ import { ProjectSelector } from './ProjectSelector';
 import { Directory } from './Directory';
 import { Access } from './Access';
 import { uiText } from './Typography';
+import { pageFade } from './Motion';
 
 // 新建和编辑复用同一个设置面板。主机、项目、设置均只展示摘要，展开选择后再回填。
 // 从目录选择器返回前不登记任何项目，退出表单不改变项目筛选或下次新建的默认偏好。
@@ -180,6 +181,7 @@ export struct Session {
         }.alignItems(HorizontalAlign.Start).width('100%').constraintSize({ maxWidth: 640 })
         .padding({ left: 24, right: 24, bottom: 16 })
       }.layoutWeight(1).width('100%').align(Alignment.Top).enabled(!this.w.writing)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         // 只在主动拖动表单时收起键盘。键盘避让本身带来的滚动不能让输入框失焦。
         .onWillScroll((_x: number, _y: number, _state: ScrollState, source: ScrollSource) => {
           if (source === ScrollSource.DRAG) this.getUIContext().getFocusController().clearFocus();
@@ -200,13 +202,13 @@ export struct Session {
       if (this.w.page === 'directory') {
         Directory({ w: this.w, dark: this.dark,
           initial: this.path || parentDirectory(str(this.selected(), 'path')),
-          onChoose: (path: string) => { this.choosePath(path); } })
+          onChoose: (path: string) => { this.choosePath(path); } }).transition(pageFade())
       } else if (this.w.page === 'new-settings' || this.w.page === 'new-models' ||
         this.w.page === 'settings' || this.w.page === 'models') {
         // 离开表单时外层工作区也会重建。只在明确的设置层级挂载，
         // 避免切回会话的同一帧又创建一个已经准备销毁的设置面板。
         PreferenceSheet({ w: this.w, dark: this.dark, creating: this.creating, initial: this.value,
-          onSaved: (updated: Data) => { this.value = updated; } })
+          onSaved: (updated: Data) => { this.value = updated; } }).transition(pageFade())
       }
     }.width('100%').height('100%')
   }

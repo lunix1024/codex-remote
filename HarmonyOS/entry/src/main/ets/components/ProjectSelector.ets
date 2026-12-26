@@ -103,6 +103,7 @@ export struct ProjectSelector {
           ListItem() { this.option(project, str(project, 'id') === this.selected) }
         }, (project: Data) => JSON.stringify([str(project, 'id'), projectLabel(project), str(project, 'path')]))
       }.width('100%').layoutWeight(1).padding({ left: 16, right: 16, bottom: 24 }).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     }.width('100%').height('100%')
   }
 }

@@ -119,6 +119,7 @@ export struct SettingsTab {
       Scroll() {
         Quota({ w: this.w, dark: this.dark })
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       Row({ space: 12 }) {
         Button('关闭', { type: ButtonType.Normal }).height(44).borderRadius(14)
           .fontSize(uiText(14)).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
@@ -180,6 +181,7 @@ export struct SettingsTab {
           }, (mode: string) => mode)
         }.width('100%').padding({ left: 16, right: 16, bottom: 24 })
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     }.width('100%').height('100%')
   }
 
@@ -211,7 +213,10 @@ export struct SettingsTab {
           })
         MenuItemRow({ caption: '归档会话', icon: $r('app.media.ic_archive'),
           dark: this.dark, neutral: true, onTap: this.onArchive })
+        MenuItemRow({ caption: '隐私政策', icon: $r('app.media.ic_file'),
+          dark: this.dark, neutral: true, onTap: () => { this.w.privacyOpen = true; } })
       }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 22, top: 18, right: 22, bottom: 20 })
     }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 }

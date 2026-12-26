@@ -105,6 +105,7 @@ export struct Chat {
           onTap: () => this.menuAction('new') }).enabled(this.canCreate())
       }.width('100%').padding({ left: 20, right: 20, bottom: 24 })
     }.width('100%').height('100%').align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   @Builder
@@ -117,6 +118,7 @@ export struct Chat {
           dark: this.dark, onTap: () => this.chooseSource(false) })
       }.width('100%').padding({ left: 20, right: 20, bottom: 24 })
     }.width('100%').height('100%').align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   private firstTurn(): string {
@@ -266,6 +268,7 @@ export struct Chat {
       }.width('100%').constraintSize({ maxWidth: 720 }).padding({ left: 20, right: 20, top: 16, bottom: 8 })
         .onSizeChange((_before: SizeOptions, now: SizeOptions) => this.measure(now, true))
     }.height('100%').width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     .opacity(this.positioned ? 1 : 0)
     .onSizeChange((_before: SizeOptions, now: SizeOptions) => this.measure(now, false))
     .onWillScroll((_x: number, y: number, state: ScrollState, source: ScrollSource) => {
@@ -338,14 +341,19 @@ export struct Chat {
       Button({ type: ButtonType.Normal }) {
         Row({ space: 8 }) {
           Glyph({ icon: $r('app.media.ic_sparkles'), side: 17, colorValue: accent(this.dark) })
-          Text(str(expected, 'text')).layoutWeight(1).fontSize(uiText(14)).fontColor(ink(this.dark))
+          // 来源只在预览中展示，填入和编辑仍使用桌面传来的原文。和建议共用一段，
+          // 避免键盘弹出时多占一行，右侧「填入」始终有独立空间。
+          Text() {
+            Span('AI 生成建议  ').fontSize(uiText(13)).fontColor(muted(this.dark))
+            Span(str(expected, 'text'))
+          }.layoutWeight(1).fontSize(uiText(14)).fontColor(ink(this.dark))
             .lineHeight(uiText(14) * 1.45).letterSpacing(0.1)
             .maxLines(this.compact() ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text('填入').fontColor(accent(this.dark)).fontSize(uiText(14)).fontWeight(FontWeight.Medium)
         }.width('100%')
       }.width('100%').constraintSize({ minHeight: 48 }).borderRadius(15)
         .backgroundColor(tint(this.dark)).padding({ left: 12, right: 12, top: 8, bottom: 8 })
-        .accessibilityText('填入桌面建议，' + str(expected, 'text'))
+        .accessibilityText('填入桌面 AI 生成建议，' + str(expected, 'text'))
         .onClick(() => { this.fillHint(expected); })
     }, (_expected: Data) => this.w.hintRevision.toString())
   }
@@ -367,6 +375,7 @@ export struct Chat {
           }, (request: Data, i: number) => i.toString() + ':' + str(request,'id') + ':' + str(request,'method'))
         }.width('100%')
       }.width('100%').constraintSize({ maxHeight: Math.max(46, this.availableHeight * 0.35) })
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
     } else if (str(this.w.question(),'id')) {
       this.requestCard(this.w.question(), false)
     }
@@ -408,6 +417,7 @@ export struct Chat {
                 }, (file: Data) => str(file,'id'))
               }.padding({ top: 8, left: 10, right: 10 })
             }.width('100%').align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+              .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
           }
           if (!this.composing && this.w.suggestionText()) {
             Column() { this.hint() }.width('100%').padding({ top: 6, left: 6, right: 6 })

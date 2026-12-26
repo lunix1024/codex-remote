@@ -4,6 +4,7 @@ import { projectLabel } from '../services/Projects';
 import { timeLabel } from '../services/Timeline';
 import { paper, ink, muted, fill, line, accent, action, tint, bad, good, stateIcon, stateColor, Glyph, MenuItemRow, TabHeading } from './Palette';
 import { uiText } from './Typography';
+import { pageFade } from './Motion';
 import { SettingsTab } from './SettingsTab';
 import { Access } from './Access';
 import { ProjectSelector } from './ProjectSelector';
@@ -33,6 +34,13 @@ export struct Home {
 
   private listKey(): string {
     return JSON.stringify([this.w.address(), this.w.project, this.w.archived, this.w.search.trim(), this.w.filter]);
+  }
+
+  // 转场只跟随页面身份。搜索词、项目和状态筛选只更新列表，
+  // 不能反复让整页淡入，也不能在打字时重建正在输入的搜索框。
+  private inboxMode(): string {
+    if (this.w.searching || this.w.search) return 'search';
+    return this.w.archived ? 'archive' : 'inbox';
   }
 
   private firstRow(key: string): number {
@@ -315,6 +323,7 @@ export struct Home {
           } })
       }.width('100%').padding({ left: 20, right: 20, bottom: 24 }).alignItems(HorizontalAlign.Start)
     }.width('100%').height('100%').align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   @Builder
@@ -348,6 +357,7 @@ export struct Home {
           }, (title: string) => title)
         }.constraintSize({ minWidth: '100%' }).justifyContent(FlexAlign.SpaceEvenly)
       }.layoutWeight(1).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
       Button({ type: ButtonType.Circle }) {
         Glyph({ icon: $r('app.media.ic_sliders'), side: 18, colorValue: muted(this.dark) })
       }.width(48).height(48).backgroundColor(Color.Transparent).accessibilityText('项目筛选与归档')
@@ -414,6 +424,8 @@ export struct Home {
 
   @Builder
   private threadList(key: string) {
+    // List 默认会关闭不足一屏时的回弹。短列表也交给系统处理触边反馈，
+    // 顶部的下拉刷新仍由外层 Refresh 接管，避免重复注册拖动手势。
     Refresh({ refreshing: this.refreshing }) {
       List({ initialIndex: this.firstRow(key) }) {
         ForEach(this.filtered(this.w.filter), (item: Data) => {
@@ -439,6 +451,7 @@ export struct Home {
           }.width('100%').padding(18)
         }
       }.width('100%').height('100%').scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .onScrollIndex((start: number) => this.rememberRow(key, start))
     }.layoutWeight(1).onRefreshing(() => {
       this.refreshing = true;
@@ -470,7 +483,7 @@ export struct Home {
       ForEach([this.listKey()], (key: string) => {
         this.threadList(key)
       }, (key: string) => key)
-    }.layoutWeight(1).width('100%')
+    }.layoutWeight(1).width('100%').transition(pageFade())
       .bindSheet(this.showingProjects, this.projectMenu(), {
         height: '78%', preferType: SheetType.BOTTOM, showClose: false, backgroundColor: paper(this.dark),
         keyboardAvoidMode: SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
@@ -511,7 +524,8 @@ export struct Home {
         }
       }.width('100%').height('100%').padding({ top: 18, left: 22, right: 22, bottom: 20 })
         .scrollBar(BarState.Auto)
-    }.layoutWeight(1).onRefreshing(() => {
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    }.layoutWeight(1).transition(pageFade()).onRefreshing(() => {
       this.refreshingProjects = true;
       this.w.refresh().finally(() => { this.refreshingProjects = false; });
     })
@@ -553,11 +567,17 @@ export struct Home {
 
   build() {
     Column() {
-      if (this.w.tab === 0) { this.inbox() }
-      else if (this.w.tab === 1) { this.projects() }
-      else if (this.w.tab === 2) { Access({ w: this.w, dark: this.dark, managing: true }).layoutWeight(1) }
-      else {
+      if (this.w.tab === 0) {
+        ForEach([this.inboxMode()], (_mode: string) => {
+          this.inbox()
+        }, (mode: string) => mode)
+      } else if (this.w.tab === 1) {
+        this.projects()
+      } else if (this.w.tab === 2) {
+        Access({ w: this.w, dark: this.dark, managing: true }).layoutWeight(1).transition(pageFade())
+      } else {
         SettingsTab({ w: this.w, dark: this.dark, onArchive: () => this.selectProject('', true) }).layoutWeight(1)
+          .transition(pageFade())
       }
       // 新建会话或添加项目的回执丢失时，新建按钮已禁用，必须保留单独的
       // 核对入口。底部表单本身有同一入口，打开期间不在背后重复展示。

@@ -7,6 +7,7 @@ import { changedSettings, changeModel, displayModel, effortLabel, effortOptions,
 import { accent, action, fill, Glyph, ink, line, muted, paper, tint } from './Palette';
 import { PendingPanel } from './Panel';
 import { uiText } from './Typography';
+import { pageFade } from './Motion';
 
 // 对话内和新建页共用一个底部表单。选择器只是表单的下一层，不直接写主机。
 // 只有保存时才分流：已有会话提交给主机，新建会话只回填本地草稿。
@@ -221,6 +222,7 @@ export struct PreferenceSheet {
       Scroll() {
         this.fields()
       }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Off).enabled(!this.w.writing)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       if (!this.creating && str(this.w.currentOp(this.w.id()), 'id') && !this.w.writing) {
         PendingPanel({ w: this.w, dark: this.dark, op: this.w.currentOp(this.w.id()) })
       }
@@ -234,7 +236,7 @@ export struct PreferenceSheet {
           .width(this.creating ? '100%' : 126).backgroundColor(action(this.dark)).enabled(this.canSave())
           .opacity(this.canSave() ? 1 : 0.52).onClick(() => this.save())
       }.width('100%').justifyContent(FlexAlign.End).padding({ left: 24, right: 24, top: 9, bottom: 16 })
-    }.width('100%').layoutWeight(1)
+    }.width('100%').layoutWeight(1).transition(pageFade())
   }
 
   @Builder
@@ -273,7 +275,8 @@ export struct PreferenceSheet {
           }
         }, (item: Data) => JSON.stringify(item))
       }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).padding({ left: 16, right: 16, bottom: 24 })
-    }.width('100%').layoutWeight(1)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    }.width('100%').layoutWeight(1).transition(pageFade())
   }
 
   build() {

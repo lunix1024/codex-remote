@@ -239,10 +239,13 @@ export struct ToolRecord {
             .fontColor(ink(this.dark)).copyOption(CopyOptions.LocalDevice)
         }
         if (this.output) {
+          // 工具输出在会话内嵌套。短输出不抢外层的竖向滑动，长输出先滚到自身边界，
+          // 再由 SELF_FIRST 把剩余位移交给会话，避免两个滚动区同时位移。
           Scroll() {
             Text(this.output).fontFamily('monospace').fontSize(12).lineHeight(19)
               .fontColor(ink(this.dark)).copyOption(CopyOptions.LocalDevice).padding(10).width('100%')
           }
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
           .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
           .constraintSize({ maxHeight: 340 }).backgroundColor(fill(this.dark)).borderRadius(11)
         }
@@ -361,16 +364,26 @@ export struct TurnCard {
   }
 
   @Builder
+  private generatedTitle(title: string, asynchronous: boolean) {
+    // 只在模型文字和计划的标题中标明来源，不把真实命令、执行结果或用户输入标成生成内容。
+    // 留出复制按钮的完整热区，窄屏或大字模式下让整段标识换行，不写入可复制的原文。
+    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+      Text(title).fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark))
+        .letterSpacing(title === 'Codex' ? -0.35 : 0).margin({ right: 9 })
+      Text('AI 生成').fontSize(uiText(13)).lineHeight(uiText(13) * 1.45).fontColor(muted(this.dark))
+      if (asynchronous) {
+        Text('异步消息').fontSize(uiText(12)).fontColor(muted(this.dark)).margin({ left: 9 })
+      }
+    }.layoutWeight(1)
+  }
+
+  @Builder
   private response(index: number) {
     Column({ space: 8 }) {
       Row({ space: 9 }) {
         Image($r('app.media.bot')).width(30).height(27).objectFit(ImageFit.Contain)
           .interpolation(ImageInterpolation.None).accessibilityLevel('no')
-        Text('Codex').fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark)).letterSpacing(-0.35)
-        if (str(this.parts[index].item, 'delivery') === 'async') {
-          Text('异步消息').fontSize(uiText(12)).fontColor(muted(this.dark))
-        }
-        Blank()
+        this.generatedTitle('Codex', str(this.parts[index].item, 'delivery') === 'async')
         CopyAction({ value: this.parts[index].text, color: muted(this.dark) })
       }.width('100%')
       this.prose(index, -1)
@@ -382,9 +395,8 @@ export struct TurnCard {
   private plan(index: number) {
     Column({ space: 10 }) {
       Row() {
-        Text(str(this.turn, 'status') === 'completed' ? '计划' : this.active ? '正在制定计划…' : '未完成的计划')
-          .fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark))
-        Blank()
+        this.generatedTitle(str(this.turn, 'status') === 'completed' ? '计划' :
+          this.active ? '正在制定计划…' : '未完成的计划', false)
         CopyAction({ value: this.parts[index].text, color: accent(this.dark), label: '复制计划' })
       }.width('100%')
       this.prose(index, -1)
@@ -417,8 +429,8 @@ export struct TurnCard {
             Row({ space: 9 }) {
               Image($r('app.media.bot')).width(30).height(27).objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.None).accessibilityLevel('no')
-              Text('Codex').fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark)).letterSpacing(-0.35)
-            }
+              this.generatedTitle('Codex', false)
+            }.width('100%')
             this.prose(index, j)
           }.alignItems(HorizontalAlign.Start).width('100%').margin({ bottom: 14 })
         } else {

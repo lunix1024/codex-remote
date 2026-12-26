@@ -430,6 +430,7 @@ export struct FilePreview {
       if (this.waiting >= 0 || (!this.picture && !this.text)) {
         // 短屏与大字体仍然可以滚动到确认按钮，错误文案和重试入口紧邻显示。
         Scroll() { this.status() }.layoutWeight(1).width('100%').align(Alignment.Center)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       } else {
         if (this.picture) {
           this.pictureTools()
@@ -449,6 +450,7 @@ export struct FilePreview {
             Text(this.text).width('100%').padding(20).fontFamily('monospace').fontSize(uiText(13))
               .lineHeight(uiText(13) * 1.5).fontColor(ink(this.dark)).copyOption(CopyOptions.LocalDevice)
           }.align(Alignment.TopStart).width('100%').layoutWeight(1)
+            .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         }
         if (this.busy || this.notice) {
           this.status()

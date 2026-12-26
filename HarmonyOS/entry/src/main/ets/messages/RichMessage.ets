@@ -149,6 +149,7 @@ export struct RichMessage {
           .padding({ top: 10, bottom: 13, left: 13, right: 13 })
       }
       .width('100%').align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
     }
     .width('100%').backgroundColor('#20202B').borderRadius(12).clip(true)
   }
@@ -174,6 +175,7 @@ export struct RichMessage {
       }
     }
     .align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
     .constraintSize({ maxWidth: '100%' }).borderRadius(10).clip(true)
   }
 

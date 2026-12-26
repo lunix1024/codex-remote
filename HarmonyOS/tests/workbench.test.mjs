@@ -73,7 +73,10 @@ function laboratory() {
   class Vault {
     async open() {}
     setting(name) { return settings.get(name) ?? '' }
-    async configure(name, value) { settings.set(name, value) }
+    async configure(name, value) {
+      if (hooks.has('configure:' + name)) await hooks.get('configure:' + name)(value)
+      settings.set(name, value)
+    }
     async remember(host, token) { tokens.set(host.id, token) }
     async token(host) { return tokens.get(host.id) ?? '' }
     async forget(host) { tokens.delete(host.id) }
@@ -217,6 +220,78 @@ test('迟到的详情和旧主机事件不会跨会话展示，切换失败保�
   assert.equal(w.id(), '')
   stale({ kind: 'status', data: { connected: true } })
   assert.equal(w.connected(), false)
+})
+
+test('冷启动读取已保存主机时切后台，只在重回前台后恢复登录一次', async () => {
+  const env = laboratory()
+  await env.connect()
+  const restarted = new env.Workbench()
+  const waiting = delayed()
+  env.hooks.set('read:hosts', () => waiting.promise)
+  const loading = restarted.init({})
+  await flush()
+  restarted.foreground(false)
+  waiting.resolve()
+  await loading
+  assert.equal(env.calls('/api/login').length, 1)
+  assert.equal(restarted.api, undefined)
+  assert.equal(restarted.starting, true)
+  restarted.foreground(true)
+  restarted.foreground(true)
+  await flush()
+  assert.equal(env.calls('/api/login').length, 2)
+  assert.equal(restarted.address(), A)
+  assert.equal(restarted.starting, false)
+})
+
+test('撤回同意立即断网，不发注销、不再自动登录，保留本机主机、口令和草稿', async () => {
+  const env = laboratory()
+  const w = await env.connect()
+  const client = w.api
+  const host = w.host
+  const calls = env.requests.length
+  w.changeText('撤回前尚未发送的内容')
+  const saved = w.withdrawPrivacy()
+  assert.equal(client.closed, true)
+  assert.equal(client.receive, undefined)
+  assert.equal(w.api, undefined)
+  assert.equal(w.visible, false)
+  await saved
+  w.foreground(true)
+  await w.switchHost(host)
+  await env.advance(10000)
+  assert.equal(env.settings.get('last'), '')
+  assert.equal(env.stored(A, 'draft/one').text, '撤回前尚未发送的内容')
+  assert.equal(env.tokens.get(host.id), 'fake-token')
+  const next = new env.Workbench()
+  await next.init({})
+  assert.deepEqual(next.hosts, [host])
+  assert.equal(next.api, undefined)
+  assert.equal(env.requests.length, calls)
+})
+
+test('撤回时关闭在途登录，关闭自动连接写入失败仍保持断网并可重试', async () => {
+  const env = laboratory()
+  const w = await env.connect()
+  const client = w.api
+  const deferred = delayed()
+  env.hooks.set('/api/login', () => deferred.promise)
+  const pending = w.login(B, 'token-B', '测试主机')
+  const candidate = env.clients.at(-1)
+  const calls = env.requests.length
+  env.hooks.set('configure:last', () => { throw new Error('存储失败') })
+  await assert.rejects(w.withdrawPrivacy(), /存储失败/)
+  assert.equal(client.closed, true)
+  assert.equal(candidate.closed, true)
+  w.foreground(true)
+  deferred.resolve({ ok: true })
+  await pending
+  env.hooks.delete('configure:last')
+  await w.withdrawPrivacy()
+  await env.advance(10000)
+  assert.equal(w.api, undefined)
+  assert.equal(env.settings.get('last'), '')
+  assert.equal(env.requests.length, calls)
 })
 
 test('草稿按主机与会话隔离，退出禁用自动登录但保留主机，删除仅清除对应凭据', async () => {

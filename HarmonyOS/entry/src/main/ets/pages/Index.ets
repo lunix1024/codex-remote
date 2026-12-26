@@ -2,7 +2,10 @@ import { common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { Row as Data, str, flag, obj } from '../network/Remote';
 import { uiText } from '../components/Typography';
+import { pageFade } from '../components/Motion';
 import { Workbench } from '../services/Workbench';
+import { PrivacyConsent } from '../storage/PrivacyConsent';
+import { PrivacyPanel } from '../components/PrivacyPanel';
 import { Access } from '../components/Access';
 import { Home } from '../components/Home';
 import { Chat } from '../components/Chat';
@@ -13,7 +16,7 @@ import { DotPanel } from '../components/DotPanel';
 import { questionRequest } from '../components/AnswerForm';
 import { RequestPanel } from '../components/RequestPanel';
 import { FilePreview } from '../files/FilePreview';
-import { paper, ink, muted, accent } from '../components/Palette';
+import { paper, ink, muted, accent, Primary } from '../components/Palette';
 
 // 默认安全区跟随系统亮度，单独切换应用主题时会在屏幕上下留下两条白边。
 // 只将底色延伸到状态栏和手势区，输入框、标题和触控目标仍遵守系统避让。
@@ -67,15 +70,109 @@ struct Index {
   @State wide: boolean = false;
   @State compact: boolean = false;
   @StorageProp('systemDark') systemDark: boolean = false;
-  @StorageProp('remoteForeground') @Watch('visibilityChanged') inForeground: boolean = true;
-  private pageVisible: boolean = true;
+  @StorageProp('remoteForeground') @Watch('visibilityChanged') inForeground: boolean = false;
+  @State private privacyStage: string = 'loading';
+  @State private privacyBusy: boolean = false;
+  @State private privacyError: string = '';
+  private consent: PrivacyConsent = new PrivacyConsent();
+  private pageVisible: boolean = false;
+  private started: boolean = false;
 
   aboutToAppear(): void {
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    this.w.init(context);
+    this.loadConsent();
   }
 
-  private visibilityChanged(): void { this.w.foreground(this.pageVisible && this.inForeground); }
+  private ability(): common.UIAbilityContext {
+    return this.getUIContext().getHostContext() as common.UIAbilityContext;
+  }
+
+  private async loadConsent(): Promise<void> {
+    if (this.privacyBusy) return;
+    this.privacyBusy = true;
+    this.privacyError = '';
+    try {
+      const accepted = await this.consent.load(this.ability());
+      if (!this.consent.policy.trim()) throw new Error('无法读取隐私政策');
+      this.privacyStage = accepted ? 'ready' : 'welcome';
+      this.visibilityChanged();
+    } catch (_) {
+      // 存储异常和首次使用分开处理，无法核实政策正文时不显示可同意的按钮。
+      this.privacyStage = 'failed';
+      this.privacyError = '无法读取隐私政策或本机记录，请重试。';
+    } finally {
+      this.privacyBusy = false;
+    }
+  }
+
+  private async acceptPrivacy(): Promise<void> {
+    if (this.privacyBusy || this.privacyStage !== 'welcome' || !this.consent.policy.trim()) return;
+    this.privacyBusy = true;
+    this.privacyError = '';
+    try {
+      await this.consent.setAccepted(true);
+      this.privacyStage = 'ready';
+      this.visibilityChanged();
+    } catch (_) {
+      this.privacyError = '无法保存同意记录，请检查本机存储后重试。';
+    } finally {
+      this.privacyBusy = false;
+    }
+  }
+
+  private async exitApp(): Promise<void> {
+    if (this.privacyBusy) return;
+    this.privacyBusy = true;
+    try {
+      await this.ability().terminateSelf();
+    } catch (_) {
+      this.privacyError = '未能退出，请再试一次。';
+    } finally {
+      this.privacyBusy = false;
+    }
+  }
+
+  private confirmWithdrawal(): void {
+    if (this.privacyBusy || this.privacyStage !== 'ready') return;
+    this.getUIContext().showAlertDialog({
+      title: '撤回同意并退出？',
+      message: '将断开主机并关闭自动连接。已保存的主机、访问口令和草稿会保留在本机，下次打开需要重新同意隐私政策。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '撤回并退出', action: () => { this.withdrawPrivacy(); } }
+    });
+  }
+
+  private async withdrawPrivacy(): Promise<void> {
+    if (this.privacyBusy) return;
+    this.privacyBusy = true;
+    this.privacyStage = 'withdrawing';
+    this.privacyError = '';
+    try {
+      // 先断开所有连接，即使关闭自动连接的本地写入失败，也要尝试清除同意记录。
+      // 任一环节失败都留在离线重试页，不能通过系统返回或切到前台重新接入。
+      try {
+        await this.w.withdrawPrivacy();
+      } finally {
+        await this.consent.setAccepted(false);
+      }
+      await this.ability().terminateSelf();
+    } catch (_) {
+      this.privacyError = '已断开连接，未能完成撤回并退出。请检查本机存储后重试。';
+    } finally {
+      this.privacyBusy = false;
+    }
+  }
+
+  private visibilityChanged(): void {
+    // 页面和 Ability 的前台通知可能早于政策读取，也可能先后晚到。
+    // 只有三项条件都满足后才允许初始化凭据库、读取上次登录并恢复网络。
+    if (this.privacyStage !== 'ready') return;
+    const visible = this.pageVisible && this.inForeground;
+    if (this.started) this.w.foreground(visible);
+    else if (visible) {
+      this.started = true;
+      this.w.init(this.ability());
+    }
+  }
   onPageShow(): void { this.pageVisible = true; this.visibilityChanged(); }
   onPageHide(): void { this.pageVisible = false; this.visibilityChanged(); }
 
@@ -84,6 +181,15 @@ struct Index {
   }
 
   private back(): boolean {
+    if (this.privacyBusy || this.privacyStage === 'withdrawing') return true;
+    if (this.w.privacyOpen) {
+      this.w.privacyOpen = false;
+      return true;
+    }
+    if (this.privacyStage !== 'ready') {
+      this.exitApp();
+      return true;
+    }
     if (this.w.page === 'file') {
       this.w.preview = {};
       this.w.page = 'chat';
@@ -110,6 +216,35 @@ struct Index {
   onBackPress(): boolean { return this.back(); }
 
   @Builder
+  private privacyPage() {
+    if (this.privacyStage === 'failed' || this.privacyStage === 'withdrawing') {
+      Column({ space: 16 }) {
+        if (this.privacyBusy) {
+          LoadingProgress().width(24).height(24).color(accent(this.dark()))
+        } else {
+          Text(this.privacyError).fontSize(uiText(16)).lineHeight(uiText(16) * 1.5)
+            .textAlign(TextAlign.Center).fontColor(ink(this.dark()))
+          Primary({ caption: '重试', dark: this.dark(), onTap: () => {
+            if (this.privacyStage === 'withdrawing') this.withdrawPrivacy();
+            else this.loadConsent();
+          } })
+          if (this.privacyStage === 'failed') {
+            Primary({ caption: '退出', ghost: true, dark: this.dark(), onTap: () => { this.exitApp(); } })
+          }
+        }
+      }.width('100%').constraintSize({ maxWidth: 460 }).height('100%').padding(24).justifyContent(FlexAlign.Center)
+        .transition(pageFade())
+    } else {
+      PrivacyPanel({ dark: this.dark(), firstUse: this.privacyStage === 'welcome',
+        fullText: this.w.privacyOpen, policy: this.consent.policy, busy: this.privacyBusy, error: this.privacyError,
+        onOpen: () => { this.w.privacyOpen = true; }, onBack: () => { this.back(); },
+        onAccept: () => { this.acceptPrivacy(); }, onDecline: () => { this.exitApp(); },
+        onWithdraw: () => this.confirmWithdrawal() })
+        .transition(pageFade())
+    }
+  }
+
+  @Builder
   emptyChat() {
     Column({ space: 14 }) {
       Image($r('app.media.bot')).width(52).height(46).interpolation(ImageInterpolation.None)
@@ -123,7 +258,7 @@ struct Index {
     Row() {
       if (this.wide || !this.w.id()) {
         Home({ w: this.w, dark: this.dark(), compact: this.compact })
-          .width(this.wide ? 370 : '100%')
+          .width(this.wide ? 370 : '100%').transition(pageFade())
       }
       if (this.wide) {
         Divider().vertical(true).height('100%').strokeWidth(0.5).color(this.dark() ? '#414150' : '#DEDEE9')
@@ -132,10 +267,10 @@ struct Index {
         // 宽屏切换会话时工作区一直存在。每个会话独立持有滚动位置、首次定位状态
         // 和翻页锚点，上一条会话的异步回调不能改变新会话的可见内容。
         ForEach([JSON.stringify([this.w.address(), this.w.id()])], (_key: string) => {
-          Chat({ w: this.w, dark: this.dark(), wide: this.wide }).layoutWeight(1)
+          Chat({ w: this.w, dark: this.dark(), wide: this.wide }).layoutWeight(1).transition(pageFade())
         }, (key: string) => key)
       } else if (this.wide) {
-        Column() { this.emptyChat() }.layoutWeight(1)
+        Column() { this.emptyChat() }.layoutWeight(1).transition(pageFade())
       }
     }.width('100%').height('100%')
   }
@@ -168,17 +303,20 @@ struct Index {
   overlays() {
     if (sessionPage(this.w.page)) {
       ForEach([this.w.connectionVersion], (version: number) => {
-        Session({ w: this.w, dark: this.dark() })
+        Session({ w: this.w, dark: this.dark() }).transition(pageFade())
       }, (version: number) => version.toString())
     } else if ((this.w.page === 'request' || this.w.page === 'request-details') &&
       !questionRequest(this.w.activeRequest)) {
       // 核对会话详情时保留下面的审批页。关闭详情后只回到该请求，不能自动提交。
-      this.answerPanel()
+      // 全屏审批在这里淡入。问答共用同一个 Builder，但由 bindSheet 做原生转场。
+      Stack() { this.answerPanel() }.width('100%').height('100%').transition(pageFade())
     } else if (this.w.page === 'file') {
       FilePreview({ dark: this.dark(), api: this.w.api, source: this.w.preview, onClose: () => { this.back(); } })
+        .transition(pageFade())
     } else if (this.w.page === 'dot' && this.w.dotAllowed()) {
       DotPanel({ api: this.w.api, host: this.w.label(), dark: this.dark(),
         allowed: flag(obj(this.w.status,'dot'), 'canSend'), onClose: () => { this.back(); } })
+        .transition(pageFade())
     }
   }
 
@@ -186,7 +324,9 @@ struct Index {
     Stack({ alignContent: Alignment.Top }) {
       WindowSurface({ dark: this.dark(), banner: !!this.w.api && !this.wide && !this.compact && this.w.page === 'home' &&
         this.w.tab === 0 && !this.w.id() && !this.w.searching && !this.w.archived && !this.w.search })
-      if (this.w.starting && !this.w.api) {
+      if (this.privacyStage !== 'loading' && this.privacyStage !== 'ready') {
+        this.privacyPage()
+      } else if (this.privacyStage === 'loading' || (this.w.starting && !this.w.api)) {
         Column({ space: 18 }) {
           Image($r('app.media.mark')).width(70).height(70).borderRadius(18)
           LoadingProgress().width(24).height(24).color(accent(this.dark()))
@@ -195,13 +335,15 @@ struct Index {
               .onClick(() => this.w.cancelLogin())
           }
         }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+          .transition(pageFade())
       } else if (!this.w.api) {
-        Access({ w: this.w, dark: this.dark() })
+        Access({ w: this.w, dark: this.dark() }).transition(pageFade())
       } else {
         Stack() {
           this.workspace()
           this.overlays()
         }.width('100%').height('100%')
+        .transition(pageFade())
         .bindSheet(this.w.page === 'details' || this.w.page === 'request-details', this.detailPanel(), {
           height: '86%', preferType: SheetType.BOTTOM, showClose: false, backgroundColor: paper(this.dark()),
           onWillDisappear: () => this.dismissDetails()
@@ -216,7 +358,10 @@ struct Index {
             onWillDisappear: () => this.dismissQuestion()
           })
       }
-      if (this.w.notice) {
+      // 阅读页作为覆盖层，不重建登录表单或设置页，也不会触发额度重复刷新。
+      if (this.privacyStage === 'ready' && this.w.privacyOpen) {
+        this.privacyPage()
+      } else if (this.privacyStage === 'ready' && this.w.notice) {
         Text(this.w.notice).fontColor(paper(this.dark())).backgroundColor(ink(this.dark()))
           .fontSize(uiText(14)).lineHeight(uiText(14) * 1.5).letterSpacing(0.25).padding({ top: 12, bottom: 12, left: 17, right: 17 })
           .constraintSize({ maxWidth: '92%' }).borderRadius(15).margin({ top: 12 })

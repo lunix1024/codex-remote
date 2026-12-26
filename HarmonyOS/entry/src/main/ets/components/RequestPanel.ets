@@ -465,6 +465,7 @@ export struct RequestPanel {
         }.width('100%').constraintSize({ maxWidth: 720 })
           .padding({ left: 24, right: 24, bottom: this.pinActions() ? 0 : 12 })
       }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       if (this.pinActions()) {
         Column() {
           Divider().color(line(this.dark))

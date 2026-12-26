@@ -38,6 +38,8 @@ export class Workbench {
   pending: Row[] = [];
   unread: Row = {};
   theme: string = 'system';
+  // 登录页和设置页把阅读请求交给入口页，避免在两个页面分别管理同意记录。
+  privacyOpen: boolean = false;
   page: string = 'home';
   tab: number = 0;
   project: string = '';
@@ -90,6 +92,8 @@ export class Workbench {
   private renewing: boolean = false;
   private sessionToken: string = '';
   private probe?: Remote;
+  private withdrawn: boolean = false;
+  private deferredLogin?: Row;
 
   address(): string { return str(this.host, 'address'); }
   id(): string { return str(this.selected, 'id'); }
@@ -144,18 +148,32 @@ export class Workbench {
   }
 
   async init(context: common.UIAbilityContext): Promise<void> {
+    if (this.withdrawn) return;
     this.files = new Attachments(context);
     try {
       await this.vault.open(context);
       this.theme = this.vault.setting('theme') || 'system';
       this.hosts = rows(await this.vault.read('device', 'hosts'), 'data');
       const last = find(this.hosts, this.vault.setting('last'));
-      if (str(last, 'id')) await this.switchHost(last);
+      if (str(last, 'id')) await this.restoreHost(last);
     } catch (_) {
       this.show('无法读取本机设置或登录信息，请重新连接主机。');
     } finally {
-      this.starting = false;
+      this.starting = !!this.deferredLogin;
     }
+  }
+
+  // 启动期间读取数据库或系统资产时用户可能切到后台。只保留待恢复的主机引用，
+  // 不缓存刚取出的口令；下一次回到前台再取一次并走完整的身份检查。
+  private async restoreHost(host: Row): Promise<void> {
+    if (this.withdrawn) return;
+    if (!this.visible) {
+      this.deferredLogin = host;
+      return;
+    }
+    this.deferredLogin = undefined;
+    await this.switchHost(host);
+    this.starting = !!this.deferredLogin;
   }
 
   setTheme(mode: string): void {
@@ -196,11 +214,15 @@ export class Workbench {
   }
 
   async switchHost(host: Row): Promise<void> {
-    if (this.busy || this.writing) return;
+    if (this.withdrawn || this.busy || this.writing) return;
     const rev = this.authRevision;
     try {
       const token = await this.vault.token(host);
       if (rev !== this.authRevision) return;
+      if (!this.visible) {
+        if (this.starting) this.deferredLogin = host;
+        return;
+      }
       if (!token) throw new Error();
       await this.login(str(host, 'address'), token, str(host, 'name'));
     } catch (_) {
@@ -216,7 +238,7 @@ export class Workbench {
   }
 
   async login(input: string, password: string, name: string): Promise<void> {
-    if (this.busy || this.writing || this.picking) return;
+    if (this.withdrawn || this.busy || this.writing || this.picking) return;
     this.busy = true;
     const rev = ++this.authRevision;
     let candidate: Remote | undefined = undefined;
@@ -228,6 +250,7 @@ export class Workbench {
       candidate = new Remote(address);
       this.probe = candidate;
       await candidate.json('/api/login', { 'password': token });
+      if (rev !== this.authRevision) return;
       const status = await candidate.json('/api/status');
       const saved = this.hosts.find((row: Row) => str(row, 'address') === address) ?? {};
       const host: Row = { 'id': str(saved, 'id') || util.generateRandomUUID(), 'address': address,
@@ -256,6 +279,8 @@ export class Workbench {
       try {
         await this.vault.remember(host, token);
         await this.vault.write('device', 'hosts', { 'data': this.hosts });
+        // 撤回同意可能与本机写入交错，不能让仍在收尾的旧登录重新开启自动连接。
+        if (rev !== this.authRevision) return;
         await this.vault.configure('last', str(host, 'id'));
       } catch (_) {
         this.show('已连接，无法安全保留口令。下次启动请重新登录。');
@@ -318,6 +343,18 @@ export class Workbench {
     } catch (_) { this.show('已断开，未能关闭自动登录。'); }
   }
 
+  // 撤回后立即关闭当前订阅和未完成的登录，断开前不发送 /api/logout 等额外请求。
+  // 不删除用户的口令、主机或草稿。磁盘写入失败交给入口页提示重试，重试也不恢复网络。
+  async withdrawPrivacy(): Promise<void> {
+    this.withdrawn = true;
+    this.deferredLogin = undefined;
+    this.visible = false;
+    this.authRevision++;
+    if (this.probe !== this.api) this.probe?.close();
+    this.disconnect();
+    await this.vault.configure('last', '');
+  }
+
   async remove(host: Row): Promise<void> {
     if (this.busy || this.writing) return;
     try {
@@ -352,7 +389,7 @@ export class Workbench {
   }
 
   foreground(value: boolean): void {
-    if (this.visible === value) return;
+    if (this.withdrawn || this.visible === value) return;
     this.visible = value;
     if (!value) {
       this.flushDraft();
@@ -361,6 +398,8 @@ export class Workbench {
     } else if (this.api) {
       this.stream();
       this.refresh();
+    } else if (this.deferredLogin) {
+      this.restoreHost(this.deferredLogin);
     }
   }
 

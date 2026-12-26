@@ -1,7 +1,7 @@
 // 本文件只由离线预览脚本使用。虚拟入口直接加载编译后的 ArkUI 组件，
 // 对网络、凭据库、附件和系统 Kit 不提供运行能力，虚拟输入不会写入 entry。
 const pages = {
-  login: 'Access', home: 'Home', projects: 'Home', hosts: 'Home', settings: 'Home',
+  login: 'Access', privacy: 'Index', home: 'Home', projects: 'Home', hosts: 'Home', settings: 'Home',
   chat: 'Chat', prediction: 'Chat', dot: 'DotPanel', approval: 'RequestPanel', question: 'RequestPanel',
   new: 'Session', preferences: 'Index', plan: 'Chat', attachments: 'Chat', tablet: 'Index', 'dot-preview': 'DotPanel'
 }
@@ -44,7 +44,7 @@ function mount(load, page, name, dark) {
     { id: 'four', title: '整理版本更新说明', projectId: 'b', activity: { pendingRequests: [{ kind: 'input' }] }, updatedAt: now - 5400000 },
     { id: 'five', title: '修复构建失败问题', projectId: 'b', status: 'failed', updatedAt: now - 7000000 }
   ]
-  if (name === 'login') {
+  if (name === 'login' || name === 'privacy') {
     w.hosts = []
     w.host = {}
   } else {
@@ -127,6 +127,8 @@ function mount(load, page, name, dark) {
     if (current) current.status = w.selected.status
     w.init = () => {}
     w.foreground = () => {}
+    // 离线入口没有 UIAbility 生命周期，只在预览器中提供前台状态。
+    AppStorage.setOrCreate('remoteForeground', true)
     load('pages/Index', index => {
       index.w = w
       loadDocument(index)
@@ -144,6 +146,12 @@ function mount(load, page, name, dark) {
 function start(factories, boot, page, name, dark) {
   const loaded = {
     'storage/Vault': { Vault: class Vault {} },
+    // 仅预览器会装载这个内存替身，不访问正式包的用户记录或系统存储。
+    'storage/PrivacyConsent': { PrivacyConsent: class PrivacyConsent {
+      constructor() { this.policy = '隐私政策预览' }
+      async load() { return name !== 'privacy' }
+      async setAccepted() {}
+    } },
     'files/Attachments': {},
     'files/FilePreview': {},
     // 仅模拟换行布局用的 vp 长度（LengthUnit.VP = 1），预览器不操作真实系统栏。

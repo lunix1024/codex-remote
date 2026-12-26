@@ -1,5 +1,6 @@
 import { Row as Data, str, parseConnection, RemoteError } from '../network/Remote';
 import { uiText } from './Typography';
+import { pageFade } from './Motion';
 import { Workbench } from '../services/Workbench';
 import { accent, ink, muted, fill, line, paper, bad, good, tint, action, Glyph, Primary, TabHeading } from './Palette';
 
@@ -332,6 +333,7 @@ export struct Access {
       }.width('100%').constraintSize({ maxWidth: 760 }).alignItems(HorizontalAlign.Start)
         .padding({ left: 22, top: 18, right: 22, bottom: 20 })
     }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   @Builder
@@ -358,6 +360,7 @@ export struct Access {
       Scroll() {
         this.savedHosts()
       }.width('100%').align(Alignment.Top).layoutWeight(1).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       Row() {
         if (this.w.api) {
           this.quickAction('退出登录', $r('app.media.ic_power'), () => { this.onClose(); this.w.logout(); })
@@ -475,9 +478,16 @@ export struct Access {
         .fontColor(ink(this.dark)).fontSize(uiText(22)).fontWeight(600)
         .lineHeight(uiText(22) * 1.3).margin({ top: 8, bottom: 20 })
       Scroll() {
-        if (this.editing) { this.fields() }
-        else { this.hostActions() }
+        // 保留原生底部面板和键盘避让，只有主机详情和编辑内容互换时淡入淡出。
+        Stack({ alignContent: Alignment.TopStart }) {
+          if (this.editing) {
+            Column() { this.fields() }.width('100%').transition(pageFade())
+          } else {
+            Column() { this.hostActions() }.width('100%').transition(pageFade())
+          }
+        }.width('100%')
       }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       Row({ space: 10 }) {
         if (this.editing) {
           Blank()
@@ -524,19 +534,26 @@ export struct Access {
           Primary({ caption: this.w.busy ? '正在连接…' : '连接主机', ready: !this.busy(),
             dark: this.dark, onTap: () => { this.submit(); } }).margin({ top: 22 })
         }.width('100%').padding(18).border({ radius: 20, width: 1, color: line(this.dark) })
-        Button('主机管理').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
-          .fontSize(uiText(14)).fontWeight(FontWeight.Medium).margin({ top: 20 })
-          .enabled(!this.busy()).onClick(() => { this.quickOpen = true; })
-          .bindSheet(this.quickOpen, this.loginHosts(), {
-            height: 470, detents: [470, '88%'], preferType: SheetType.BOTTOM, backgroundColor: paper(this.dark),
-            showClose: false, keyboardAvoidMode: SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
-            onWillDisappear: () => { this.quickOpen = false; }
-          })
+        // 无需先登录或提供主机地址就可以查阅政策。放大字号时两个入口允许换行。
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          Button('主机管理').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+            .fontSize(uiText(14)).fontWeight(FontWeight.Medium)
+            .enabled(!this.busy()).onClick(() => { this.quickOpen = true; })
+            .bindSheet(this.quickOpen, this.loginHosts(), {
+              height: 470, detents: [470, '88%'], preferType: SheetType.BOTTOM, backgroundColor: paper(this.dark),
+              showClose: false, keyboardAvoidMode: SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
+              onWillDisappear: () => { this.quickOpen = false; }
+            })
+          Button('隐私政策').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+            .fontSize(uiText(14)).fontWeight(FontWeight.Medium)
+            .enabled(!this.busy()).onClick(() => { this.w.privacyOpen = true; })
+        }.width('100%').margin({ top: 20 })
         Text('请先在电脑上运行 Codex Remote。公网连接请使用 HTTPS 或加密 VPN。')
           .fontSize(uiText(12)).fontColor(muted(this.dark)).lineHeight(uiText(12) * 1.4).letterSpacing(0.25)
       }.width('100%').constraintSize({ maxWidth: 496 }).alignItems(HorizontalAlign.Start)
         .padding({ left: 28, right: 28, top: 28, bottom: 28 })
     }.width('100%').height('100%').align(Alignment.Center).scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   build() {

@@ -146,12 +146,19 @@ export struct DotPanel {
       Column({ space: 8 }) {
         Row({ space: 8 }) {
           Glyph({ icon: $r('app.media.ic_chat'), colorValue: accent(this.dark), side: 20 })
-          Text(str(item, 'speaker').toLowerCase() === 'dot' ? 'Dot' : (str(item, 'speaker') || 'Dot'))
-            .fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-          Text(str(item, 'time')).fontSize(uiText(13)).letterSpacing(0.25).fontColor(muted(this.dark))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '46%' })
-        }
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+            Text(str(item, 'speaker').toLowerCase() === 'dot' ? 'Dot' : (str(item, 'speaker') || 'Dot'))
+              .fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ right: 8 })
+            // 仅在主机明确识别出 Dot 回信时标注。未知发言人不靠消息内容或显示名推断。
+            if (str(item, 'speaker').toLowerCase() === 'dot') {
+              Text('AI 生成').fontSize(uiText(13)).lineHeight(uiText(13) * 1.45)
+                .fontColor(muted(this.dark)).margin({ right: 8 })
+            }
+            Text(str(item, 'time')).fontSize(uiText(13)).letterSpacing(0.25).fontColor(muted(this.dark))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.layoutWeight(1)
+        }.width('100%')
         Text(str(item, 'text')).fontSize(uiText(16)).letterSpacing(0.25).lineHeight(uiText(16) * 1.65)
           .fontColor(ink(this.dark)).wordBreak(WordBreak.BREAK_WORD)
           .copyOption(CopyOptions.LocalDevice)
@@ -195,6 +202,7 @@ export struct DotPanel {
       .onSizeChange((_before: SizeOptions, now: SizeOptions) => this.measure(now, true))
     }
     .width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     .opacity(this.positioned ? 1 : 0)
     .onSizeChange((_before: SizeOptions, now: SizeOptions) => this.measure(now, false))
     .onWillScroll((_x: number, y: number, state: ScrollState, source: ScrollSource) => {

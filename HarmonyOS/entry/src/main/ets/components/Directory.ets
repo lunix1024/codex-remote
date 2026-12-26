@@ -155,6 +155,7 @@ export struct Directory {
               }
             }, (name: string) => this.child(name))
           }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
+            .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           if (this.current) {
             Text(this.current).fontSize(uiText(12)).lineHeight(uiText(12) * 1.33).letterSpacing(0.25)
               .fontColor(muted(this.dark)).maxLines(2).wordBreak(WordBreak.BREAK_ALL)

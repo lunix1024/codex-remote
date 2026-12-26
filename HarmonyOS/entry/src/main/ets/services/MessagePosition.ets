@@ -44,6 +44,11 @@ export class MessagePosition {
   reading(delta: number, state: ScrollState, source: ScrollSource): boolean {
     if (delta >= 0 || state === ScrollState.Idle || source === ScrollSource.SCROLLER ||
       source === ScrollSource.EDGE_EFFECT) return false;
+    // 弹簧允许手指把内容拖出可滚范围，松手前这些事件仍是 DRAG。
+    // 不足一屏没有历史可翻，长对话从底部越界处往回拉也可能尚未离开末尾。
+    // 只有下一帧会真正翻入历史时才停止跟随，避免回弹后误显示「回到最新消息」。
+    const end = this.content - this.viewport;
+    if (end <= 0 || (this.following && this.scroll.currentOffset().yOffset + delta >= end)) return false;
     this.following = false;
     return true;
   }

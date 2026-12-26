@@ -128,6 +128,7 @@ export struct ThreadDetails {
         }.alignItems(HorizontalAlign.Start).width('100%').constraintSize({ maxWidth: 640 })
           .padding({ left: 24, right: 24, bottom: 16 })
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       Row() {
         Button('关闭').height(48).fontSize(uiText(14)).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
           .onClick(this.onClose)

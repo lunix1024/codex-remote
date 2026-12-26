@@ -3,6 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
 import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -12,6 +13,46 @@ const ets = join(main, 'ets')
 const sources = readdirSync(ets, { recursive: true }).filter(name => name.endsWith('.ets'))
 const read = file => readFileSync(file, 'utf8')
 const config = read(join(main, 'module.json5'))
+
+test('应用和桌面入口共用分层图标，两张高清图层分别为实色背景和透明前景', () => {
+  const app = JSON.parse(read(join(root, 'AppScope/app.json5'))).app
+  const entry = JSON.parse(config).module
+  const ability = entry.abilities.find(item => item.name === entry.mainElement)
+  assert.equal(ability.icon, app.icon)
+  // 沿实际引用读取，避免只检查资源是否存在，漏掉入口退回旧版单张 mark 图片的情况。
+  const media = (ref, ext) => {
+    assert.match(ref, /^\$media:\w+$/)
+    return join(root, 'AppScope/resources/base/media', ref.slice(7) + ext)
+  }
+  const layers = JSON.parse(read(media(app.icon, '.json')))['layered-image']
+  for (const [name, type] of [['background', 2], ['foreground', 6]]) {
+    const png = readFileSync(media(layers[name], '.png'))
+    // PNG 的 IHDR 记录宽高和颜色类型。RGB 不带透明通道，RGBA 允许天线外侧透出背景。
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+    assert.equal(png.readUInt32BE(16), 1024, name)
+    assert.equal(png.readUInt32BE(20), 1024, name)
+    assert.equal(png[25], type, name)
+  }
+})
+
+test('全屏转场双向淡化，进入和退出都覆盖大屏所需时长', () => {
+  // 直接执行 ArkTS 工厂，记录交给 ArkUI 的动画参数。中间帧和实际手势在模拟器验证。
+  const source = read(join(ets, 'components/Motion.ets')).replace('export function', 'function')
+  const effect = {
+    opacity: value => ({ animation: options => ({ value, ...options }) }),
+    asymmetric: (enter, leave) => [enter, leave]
+  }
+  const fade = new Function('TransitionEffect', 'Curve',
+    stripTypeScriptTypes(source) + '\nreturn pageFade'
+  )(effect, { EaseIn: 'in', EaseOut: 'out' })
+  const [enter, leave] = fade()
+  for (const transition of [enter, leave]) {
+    assert.equal(transition.value, 0)
+    assert.ok(transition.duration >= 300)
+  }
+  assert.equal(enter.curve, 'in')
+  assert.equal(leave.curve, 'out')
+})
 
 test('会话、Dot 和问答的多行输入只限制显示高度，不截去后续文字', () => {
   // ArkUI 普通 TextArea 的单参数 maxLines 会裁掉超出的行。只检查编辑框本身，

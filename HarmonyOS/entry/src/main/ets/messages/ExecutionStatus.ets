@@ -153,6 +153,7 @@ export struct ExecutionStatus {
         }
       }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 36 }).alignItems(HorizontalAlign.Start)
     }.width('100%').height('100%').align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   build() {

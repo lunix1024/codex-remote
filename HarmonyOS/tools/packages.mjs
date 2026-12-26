@@ -19,6 +19,33 @@ function readMember(file, entry) {
   return execFileSync('unzip', ['-p', file, entry], { maxBuffer: 64 * 1024 * 1024 })
 }
 
+function inspectLauncher(file, app, ability) {
+  // 入口可覆盖应用图标。检查实际 HAP 的两处引用，防止桌面仍使用启动页的单张 mark。
+  assert.equal(app.icon, '$media:app_layered_image')
+  assert.equal(ability.icon, app.icon)
+  assert.equal(ability.iconId, app.iconId)
+  const media = 'resources/base/media/'
+  const layers = JSON.parse(readMember(file, media + 'app_layered_image.json'))['layered-image']
+  // restool 将源文件名替换成数字资源 ID。用本次编译的映射核对，避免前背景指到同一张图。
+  const table = readFileSync(join(root, 'entry/build/default/intermediates/res/default/ResourceTable.txt'), 'utf8')
+  const ids = new Map(Array.from(table.matchAll(/^media\s+(\w+)\s+(0x[\da-f]+)/gim), m => [m[1], Number(m[2])]))
+  assert.equal(app.iconId, ids.get('app_layered_image'))
+  let side
+  for (const role of ['background', 'foreground']) {
+    const key = 'launcher_' + role
+    assert.equal(layers[role], '$media:' + ids.get(key))
+    // 工程原稿由 project.test.mjs 检查为 1024²。HarmonyOS 6 的资源编译器会把
+    // 桌面图标缩放到 512²，两层必须等大，其他图片或非正方形资源不能混进来。
+    const png = readMember(file, media + key + '.png')
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+    side ??= png.readUInt32BE(16)
+    assert.ok(side === 512 || side === 1024, '桌面图标尺寸异常')
+    assert.equal(png.readUInt32BE(16), side)
+    assert.equal(png.readUInt32BE(20), side)
+    if (role === 'foreground') assert.equal(png[25], 6, '桌面图标前景丢失透明通道')
+  }
+}
+
 function inspectHap(file, mode) {
   const { app, module } = JSON.parse(readMember(file, 'module.json').toString('utf8'))
   assert.equal(app.compileSdkType, 'HarmonyOS')
@@ -26,7 +53,9 @@ function inspectHap(file, mode) {
   assert.equal(app.debug, mode === 'debug')
   assert.equal(module.type, 'entry')
   assert.equal(module.mainElement, 'EntryAbility')
-  assert.ok(module.abilities.some(a => a.name === module.mainElement))
+  const entry = module.abilities.find(a => a.name === module.mainElement)
+  assert.ok(entry)
+  inspectLauncher(file, app, entry)
   assert.ok(readMember(file, 'resources.index').length > 0, '缺少资源索引')
   const code = readMember(file, 'ets/modules.abc')
   assert.ok(code.length > 0, '缺少 ArkTS 字节码')
