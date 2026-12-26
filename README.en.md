@@ -9,7 +9,7 @@
 <h1 align="center">Codex Remote</h1>
 
 <p align="center">
-  <strong>Continue a Codex conversation on Android or another Windows PC.</strong><br>
+  <strong>Continue a Codex conversation on HarmonyOS, Android, or another Windows PC.</strong><br>
   Connect to the PC or Mac running Codex to follow progress, review file changes, and approve commands.
 </p>
 
@@ -40,7 +40,9 @@
 
 Download the host for the computer running Codex and a matching client for your phone or second Windows PC from [GitHub Releases](https://github.com/lunix1024/codex-remote/releases). Development builds are available from [GitHub Actions](https://github.com/lunix1024/codex-remote/actions), or you can [build from source](#building-from-source).
 
-Sign in to a compatible Codex App on your computer. Your phone needs **Android 7.0 (API 24) or later with ARM64 (arm64-v8a) support**. The host uses the backend included with Codex App, so you can run it without a separate Codex CLI installation.
+Sign in to a compatible Codex App on your computer. The Android client requires **Android 7.0 (API 24) or later with ARM64 (arm64-v8a) support**. The host uses the backend included with Codex App, so you can run it without a separate Codex CLI installation.
+
+For **HarmonyOS phones and tablets**, the [native ArkTS and ArkUI client](HarmonyOS/README.md) is available as source for HarmonyOS 5.0.5 (API 17) or later. Follow the project guide to build and sign it locally.
 
 | Host | Installation | Configuration and data directory |
 | --- | --- | --- |
@@ -51,6 +53,7 @@ Sign in to a compatible Codex App on your computer. Your phone needs **Android 7
 | --- | --- |
 | Windows x64 | Extract the entire `codex-remote-client-windows-x64.zip` archive, run `codex_remote_client.exe`, and paste the host link. |
 | Android 7.0+ ARM64 | Install `codex-remote-client.apk`, then scan the QR code or paste the host link. |
+| HarmonyOS 5.0.5+ | [Build and sign the client](HarmonyOS/README.md), then scan the QR code or connect manually. |
 
 The universal Mac package includes Apple silicon and Intel builds. Testing so far covers Apple silicon. GitHub downloads are ad hoc signed and have not been notarized by Apple. macOS may ask for file access again after an update. For frequent local updates, [build with a consistent signing certificate](#macos).
 
@@ -63,7 +66,7 @@ To add another computer, go to **主机 → 扫码添加** (Hosts → Scan to ad
 
 Alternatively, select **复制连接链接** (Copy connection link) on the computer and paste it into **主机地址** (Host address) in the app. It extracts the address and access password. For manual entry, find the current password in `.runtime/access.txt`. New installations keep `.runtime/` in the user directory listed above. [Upgrades](#update-the-program) reuse the existing runtime directory.
 
-The host listens on all IPv4 interfaces on port `3210` by default. It serves the API used by the Android and Windows clients.
+The host listens on all IPv4 interfaces on port `3210` by default. It serves the API used by HarmonyOS, Android, and Windows clients.
 
 <a id="what-you-can-do"></a>
 
@@ -91,6 +94,7 @@ Open a conversation on your phone to see what Codex is doing on your computer. Y
 **Inside a conversation**
 
 - **Follow progress.** Expand tool activity and file changes, add instructions while a task runs, or stop it. Completion markers are stored on your phone for each host and conversation.
+- **Use a suggested reply.** When desktop Codex generates a follow-up for this conversation, tap **填入** (Insert) or press Tab in the empty message box. Edit the draft before sending. This reuses the desktop result without another model request. Update the host, desktop adapter, and client together.
 - **Answer questions.** In **待处理** (Needs attention), open a conversation marked **待回复** (Awaiting reply). Tap **回答问题** (Answer questions) above the message box to type a reply or choose an option. Update both the host and the mobile app to use this feature.
 - **Review requests.** Check the command, reason, and working directory before deciding. Going back leaves the request pending. The app also handles file and permission approvals and follow-up questions.
 - **Set preferences.** Tap the model summary by the message box to choose a model, reasoning effort, and review permissions. Select Plan to review a proposed plan before starting work in the same conversation.

@@ -28,6 +28,12 @@ String statusLabel(dynamic value) {
       '状态未知';
 }
 
+/// 桌面已经生成的下一句建议。保留对象身份，过期按钮即使碰上同名会话也不能采纳新建议。
+class PromptSuggestion {
+  const PromptSuggestion._(this.threadId, this.sourceTurnId, this.text);
+  final String threadId, sourceTurnId, text;
+}
+
 /// 原生界面的唯一业务状态源：读请求使用世代号隔离，写请求使用持久化操作编号去重。
 /// 登录 Token 保存在系统安全存储；普通本地设置仅记录地址、草稿和待确认操作。
 class Workbench extends ChangeNotifier {
@@ -187,6 +193,7 @@ class Workbench extends ChangeNotifier {
     final couldSend = object(_status['dot'])['canSend'];
     _statusRevision++;
     _status = value;
+    if (value['connected'] != true) _clearSuggestion();
     // 桌面连接中断后可能遗漏账号切换。此时只清除历史预览，独立的 Dot 实时流
     // 仍可继续读取。授权改变时也不复用旧权限下的内容。
     if (!connected || couldSend != object(value['dot'])['canSend']) {
@@ -335,6 +342,95 @@ class Workbench extends ChangeNotifier {
       !preparingSend;
   bool get canSend =>
       canCompose && (draft.trim().isNotEmpty || draftAttachments.isNotEmpty);
+
+  PromptSuggestion? _suggestion;
+  int _suggestionRevision = 0;
+  Timer? _suggestionExpiry;
+  // 仅记住当前登录期间各会话最近采纳的轮次。切回会话、清空草稿或重连后，
+  // 同一轮的缓存不再打扰用户，未采纳的建议正文从不写入偏好。
+  final _acceptedSuggestions = <String, String>{};
+
+  PromptSuggestion? get promptSuggestion {
+    final suggestion = _suggestion;
+    final last = turns.lastOrNull;
+    // 桌面可能先通知线程已活跃，稍后才发带轮次编号的 turn/started。
+    final status = selected?['status'];
+    if (suggestion == null ||
+        suggestion.threadId != selected?['id'] ||
+        suggestion.sourceTurnId != last?['id'] ||
+        last?['status'] != 'completed' ||
+        !canCompose ||
+        active ||
+        (status is Map ? status['type'] : status) == 'active' ||
+        draft.isNotEmpty ||
+        draftAttachments.isNotEmpty ||
+        requests.any((request) => request['status'] != 'resolved') ||
+        asyncQuestion != null) {
+      return null;
+    }
+    return suggestion;
+  }
+
+  void _clearSuggestion({bool clearAccepted = false}) {
+    // 即便此刻没有建议，也必须让断线或换号前发出的详情读取失效。
+    _suggestionRevision++;
+    _suggestionExpiry?.cancel();
+    _suggestion = null;
+    if (clearAccepted) _acceptedSuggestions.clear();
+  }
+
+  void _readSuggestion(dynamic data, {bool live = false}) {
+    final row = object(data);
+    final threadId = row['threadId'];
+    final source = row['sourceTurnId'];
+    final text = row['text'];
+    final latest = selected?['activeTurnId'] ?? turns.lastOrNull?['id'];
+    // 初次打开时 SSE 可能比历史先到，此时只暂存当前会话的建议，展示时仍核验完成轮次。
+    // 其他会话、旧轮次或异常事件不能冲掉已经收到的有效建议。旧版主机详情缺字段即无建议。
+    if (threadId is! String ||
+        threadId.isEmpty ||
+        threadId != selected?['id'] ||
+        source is! String ||
+        source.isEmpty ||
+        (source != latest && !(live && loadingDetail && latest == null)) ||
+        _acceptedSuggestions[threadId] == source ||
+        text is! String ||
+        // 与桌面适配器的 UTF-8 上限一致，先排除超长输入，避免为异常消息分配大缓冲区。
+        text.length > 8192 ||
+        utf8.encode(text).length > 8192 ||
+        text.trim().isEmpty) {
+      if (!live) _clearSuggestion();
+      return;
+    }
+    if (live) _suggestionRevision++;
+    // 相同快照不续期，用户按住按钮时也不替换其对应的对象。
+    if (_suggestion?.threadId == threadId &&
+        _suggestion?.sourceTurnId == source &&
+        _suggestion?.text == text) {
+      return;
+    }
+    _suggestion = PromptSuggestion._(threadId, source, text);
+    _suggestionExpiry?.cancel();
+    _suggestionExpiry = Timer(const Duration(minutes: 10), () {
+      _clearSuggestion();
+      emit();
+    });
+  }
+
+  bool acceptPromptSuggestion(PromptSuggestion expected) {
+    // 点击与键盘快捷键共用最后一次检查。任何手写字符（包括空格）都优先于建议。
+    if (!identical(expected, promptSuggestion)) return false;
+    // 长时间运行也只保留最近使用的编号，不随历史会话数量无限增长。
+    _acceptedSuggestions.remove(expected.threadId);
+    _acceptedSuggestions[expected.threadId] = expected.sourceTurnId;
+    if (_acceptedSuggestions.length > 128) {
+      _acceptedSuggestions.remove(_acceptedSuggestions.keys.first);
+    }
+    _clearSuggestion();
+    setDraft(expected.text);
+    return true;
+  }
+
   void emit() {
     if (!_disposed) notifyListeners();
   }
@@ -387,6 +483,7 @@ class Workbench extends ChangeNotifier {
     restoring = automatic;
     loginBusy = true;
     _releaseDot();
+    _clearSuggestion(clearAccepted: true);
     error = '';
     notice = '';
     emit();
@@ -480,6 +577,7 @@ class Workbench extends ChangeNotifier {
 
   void _expire() {
     _releaseDot();
+    _clearSuggestion(clearAccepted: true);
     codexInfo.attach(null);
     // 主机或认证会话变更时清理目录和偏好；下一次按新的主机地址恢复独立设置。
     sessionOptions = {};
@@ -833,6 +931,7 @@ class Workbench extends ChangeNotifier {
 
   Future<void> select(String id) async {
     _releaseDot(keepPreview: true);
+    _clearSuggestion();
     _historyGeneration++;
     _hasOlderHistory = false;
     turnHistory.clear();
@@ -867,6 +966,7 @@ class Workbench extends ChangeNotifier {
     final revision = _liveRevision;
     final turnRevision = _turnRevision;
     final settingsRevision = _settingsRevision;
+    final suggestionRevision = _suggestionRevision;
     loadingDetail = true;
     emit();
     try {
@@ -894,6 +994,17 @@ class Workbench extends ChangeNotifier {
         };
       }
       requests = objects(result['requests']);
+      // 在途详情可能早于桌面预测返回。建议独立校验，不能让旧快照覆盖 SSE，
+      // 也不能反过来让一条建议阻断正常的历史同步。
+      // 若首屏暂存的事件属于旧轮次，仍以当前快照的最新轮次为准。
+      final staleEvent =
+          _suggestion != null &&
+          _suggestion!.sourceTurnId != turns.lastOrNull?['id'];
+      if ((suggestionRevision == _suggestionRevision || staleEvent) &&
+          selected?['id'] == id &&
+          connected) {
+        _readSuggestion(result['promptSuggestion']);
+      }
       if (settingsRevision != _settingsRevision) {
         selected = {...selected!, 'settings': liveSettings};
       }
@@ -1744,6 +1855,7 @@ class Workbench extends ChangeNotifier {
 
   void _stopEvents() {
     _dotCache.clear();
+    _clearSuggestion();
     _stream++;
     _reconnect?.cancel();
     api?.closeEvents();
@@ -1756,9 +1868,10 @@ class Workbench extends ChangeNotifier {
     if (!value) {
       _stopEvents();
     } else if (ready) {
+      // 先使后台前的连接世代失效，再发起新详情，避免误丢本次恢复前台的快照。
+      _openEvents();
       unawaited(refreshAll());
       unawaited(refreshDetail());
-      _openEvents();
     }
     emit();
   }
@@ -1792,13 +1905,20 @@ class Workbench extends ChangeNotifier {
           }
           if (kind == 'resync') {
             // 这是普通线程的刷新通知，无需重开独立的 Dot 连接。
+            _clearSuggestion();
             codexInfo.invalidate(clear: true);
             _scheduleDetail();
             _scheduleList();
           }
           if (kind == 'codex-info-invalidated') {
-            if (event['clear'] == true) _releaseDot();
+            if (event['clear'] == true) {
+              _releaseDot();
+              _clearSuggestion(clearAccepted: true);
+            }
             codexInfo.invalidate(clear: event['clear'] == true);
+          }
+          if (kind == 'prompt-suggestion' && connected) {
+            _readSuggestion(event, live: true);
           }
           if (kind == 'request' || kind == 'request-resolved') {
             _sidebarRevision++;
@@ -1823,6 +1943,7 @@ class Workbench extends ChangeNotifier {
         if (generation == _stream && ready && foreground) {
           streamConnected = false;
           _dotCache.clear();
+          _clearSuggestion();
           codexInfo.setConnected(false);
           emit();
           _reconnect = Timer(const Duration(seconds: 3), _openEvents);
@@ -1932,6 +2053,9 @@ class Workbench extends ChangeNotifier {
       }
     }
     if (selected == null || selected!['id'] != threadId) return;
+    if (method == 'thread/archived' || method == 'thread/closed') {
+      _clearSuggestion();
+    }
     if (method == 'thread/settings/updated') {
       _settingsRevision++;
       // 服务端通知也可能来自桌面端的修改，界面持续以实际保存值为准。
@@ -1965,6 +2089,7 @@ class Workbench extends ChangeNotifier {
       final turn = object(params['turn']);
       final id = turn['id'] ?? params['turnId'];
       if (id == null) return;
+      if (method == 'turn/started') _clearSuggestion();
       // 已完成快照与实时执行阶段不能共享旧详情；正在展开的界面会按需重新读取。
       turnHistory.remove(id);
       itemDetails.removeWhere((key, _) => key.startsWith('$id/'));

@@ -6,6 +6,8 @@ use std::io;
 
 pub(crate) const SOURCE_FILES: &[&str] = &[
     "src/adapter.rs",
+    "src/adapter_prediction.rs",
+    "src/prediction.rs",
     "src/adapter_snapshot.rs",
     "src/desktop.rs",
     "src/desktop/windows.rs",
@@ -117,6 +119,8 @@ mod tests {
         let original = calculate(&files());
         for path in [
             "src/adapter.rs",
+            "src/adapter_prediction.rs",
+            "src/prediction.rs",
             "src/desktop.rs",
             "src/desktop/windows.rs",
             "src/desktop/windows_network.rs",

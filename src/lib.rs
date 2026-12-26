@@ -1,6 +1,7 @@
 pub mod adapter;
 #[cfg(test)]
 mod adapter_build;
+mod adapter_prediction;
 mod adapter_snapshot;
 pub mod attachments;
 pub mod auth;
@@ -16,6 +17,7 @@ pub use dot::{set_enabled as set_dot_enabled, set_send_enabled as set_dot_send_e
 pub mod error;
 pub mod image_preview;
 pub mod platform;
+mod prediction;
 mod project_directories;
 mod project_roots;
 mod recovery;

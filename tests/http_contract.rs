@@ -1,7 +1,10 @@
 //! 使用独立本机 WebSocket 模拟 app-server，穿过真实 HTTP、SSE、鉴权、台账与 Bridge。
 //! 所有项目、会话和审批都是内存 fixture；不启动桌面、不读取用户运行目录、不请求模型。
 use base64::{engine::general_purpose::STANDARD, Engine};
-use codex_remote::{desktop::AttachedConnection, server};
+use codex_remote::{
+    desktop::{AttachedConnection, PredictionEndpoint},
+    server,
+};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
@@ -51,6 +54,122 @@ async fn mobile_open_resumes_only_selected_history_and_allows_sending() {
     })).await).await;
     assert_eq!(app.backend.count("turn/start"), 1);
     assert_eq!(app.backend.count("thread/resume"), 1);
+    app.shutdown().await;
+}
+
+/// 模拟适配器被动转发桌面已经生成的建议。用真实 TCP、SSE 和详情刷新验证轮次与账号隔离。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_prompt_suggestion_follows_only_the_latest_completed_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 两段凭据刻意不同，避免把主机发来的前半段原样回显也能通过握手。
+    const KEY: &str = "0123456789abcdef0123456789abcdefabcdef0123456789abcdef0123456789";
+    let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = serde_json::from_value(json!({
+        "port":listener.local_addr().unwrap().port(), "token":KEY
+    }))
+    .unwrap();
+    let adapter = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut proof = [0; 32];
+        socket.read_exact(&mut proof).await.unwrap();
+        assert_eq!(proof.as_slice(), &KEY.as_bytes()[..32]);
+        socket.write_all(&KEY.as_bytes()[32..]).await.unwrap();
+        socket
+    });
+    let mut app = Harness::start_with_desktop(None, Some(endpoint)).await;
+    let mut socket = timeout(Duration::from_secs(4), adapter)
+        .await
+        .expect("主机未连接预测适配器")
+        .unwrap();
+    let cookie = app.login().await;
+    let mut stream = app.sse_at(&cookie, "/api/events?view=timeline").await;
+    stream.matching(|v| v["kind"] == "resync").await;
+    let path = "/api/threads/history-00?view=timeline";
+    app.backend
+        .state
+        .lock()
+        .unwrap()
+        .loaded
+        .insert("history-00".into());
+    let initial = ok_json(app.get(path, &cookie).await).await;
+    assert_eq!(initial["turns"][0]["status"], "completed");
+    assert_eq!(initial.get("promptSuggestion"), Some(&Value::Null));
+
+    for (turn, old, text) in [
+        ("historic-turn", "old-turn", "请补充测试"),
+        ("next-turn", "historic-turn", "帮我看一下结果"),
+    ] {
+        // 在同一字节流中先发旧轮次，再发当前轮次。首条 SSE 必须合法，无需休眠猜测旧帧何时处理完。
+        let suggestion = json!({"threadId":"history-00","sourceTurnId":turn,"text":text});
+        let stale = json!({"threadId":"history-00","sourceTurnId":old,"text":"已过期"});
+        for frame in [&stale, &suggestion] {
+            let bytes = serde_json::to_vec(frame).unwrap();
+            socket.write_u32(bytes.len() as u32).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        }
+        let event = stream.matching(|v| v["kind"] == "prompt-suggestion").await;
+        let mut expected = suggestion.clone();
+        expected["kind"] = json!("prompt-suggestion");
+        assert_eq!(event, expected);
+        let detail = ok_json(app.get(path, &cookie).await).await;
+        assert_eq!(detail["promptSuggestion"], suggestion);
+        let list = ok_json(app.get("/api/threads?activity=1", &cookie).await).await;
+        assert!(list["data"][0].get("promptSuggestion").is_none());
+        assert!(!list.to_string().contains(text));
+
+        if turn == "historic-turn" {
+            // 桌面开启下一轮。同步替换持久化快照，避免详情读取时又把旧轮次当成最新轮。
+            for (method, status) in [
+                ("turn/started", "inProgress"),
+                ("turn/completed", "completed"),
+            ] {
+                let next = json!({"id":"next-turn","status":status,"items":[]});
+                app.backend
+                    .state
+                    .lock()
+                    .unwrap()
+                    .turns
+                    .insert("history-00".into(), vec![next.clone()]);
+                app.backend
+                    .events
+                    .send(json!({"method":method,"params":{"threadId":"history-00","turn":next}}))
+                    .unwrap();
+                stream.matching(|v| v["method"] == method).await;
+                let detail = ok_json(app.get(path, &cookie).await).await;
+                assert_eq!(detail.get("promptSuggestion"), Some(&Value::Null));
+            }
+        }
+    }
+
+    // 账号变化时保留同一会话和轮次编号，确保清理不依赖轮次刚好发生变化。
+    app.backend
+        .events
+        .send(json!({"method":"account/updated","params":{}}))
+        .unwrap();
+    stream
+        .matching(|v| v["kind"] == "codex-info-invalidated" && v["clear"] == true)
+        .await;
+    // 仅清空缓存仍可能读到旧 TCP 流中排队的数据，切换身份必须释放整个旧连接。
+    assert_eq!(
+        timeout(Duration::from_secs(3), socket.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let detail = ok_json(app.get(path, &cookie).await).await;
+    assert_eq!(detail.get("promptSuggestion"), Some(&Value::Null));
+    for method in [
+        "thread/sample",
+        "thread/prediction/request",
+        "thread/fork",
+        "turn/start",
+        "turn/steer",
+    ] {
+        assert_eq!(app.backend.count(method), 0, "显示建议不应调用 {method}");
+    }
+    drop(stream);
     app.shutdown().await;
 }
 
@@ -1687,6 +1806,7 @@ impl Harness {
         let attached = AttachedConnection {
             url: self.backend.url.clone(),
             token: TOKEN.into(),
+            predictions: None,
             binary: self._directory.path().join("unused-codex.exe"),
             owner_pid: std::process::id(),
             engine_pid: std::process::id(),
@@ -1722,10 +1842,13 @@ impl Harness {
         .expect("重启后的网关未就绪");
     }
     async fn start() -> Self {
-        Self::start_with_binary(None).await
+        Self::start_with_desktop(None, None).await
     }
 
-    async fn start_with_binary(binary: Option<std::path::PathBuf>) -> Self {
+    async fn start_with_desktop(
+        binary: Option<std::path::PathBuf>,
+        predictions: Option<PredictionEndpoint>,
+    ) -> Self {
         let _slot = AUTH_SETUP.acquire().await.unwrap();
         let directory = tempfile::tempdir().unwrap();
         // 直接传入测试口令，隔离用户环境变量与真实运行目录中的凭据。
@@ -1743,6 +1866,7 @@ impl Harness {
         let attached = AttachedConnection {
             url: backend.url.clone(),
             token: TOKEN.into(),
+            predictions,
             binary: binary.unwrap_or_else(|| directory.path().join("unused-codex.exe")),
             owner_pid: std::process::id(),
             engine_pid: std::process::id(),
@@ -2570,7 +2694,7 @@ async fn dot_fixture() -> (tempfile::TempDir, Harness) {
         .await
         .unwrap()
         .success());
-    (root, Harness::start_with_binary(Some(binary)).await)
+    (root, Harness::start_with_desktop(Some(binary), None).await)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -2851,6 +2975,7 @@ async fn managed_host_survives_desktop_loss_and_discovers_new_endpoint() {
         .send(AttachedConnection {
             url: first.url.clone(),
             token: TOKEN.into(),
+            predictions: None,
             binary,
             owner_pid: pid,
             engine_pid: pid,

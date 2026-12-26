@@ -28,7 +28,7 @@ static void wait_resize(unsigned from, unsigned to) {
 
 static void finish_frame(void) {
     printf("\033[191;1H  ●  Dot\033[192;1H  ? for shortcuts  ⌃/ to switch · ⌃c to close"
-           "\033[189;1H› Ask Codex to do anything\033[189;3H\033[?25h\033[?2026l");
+           "\033[189;1H» Ask Codex to do anything\033[189;3H\033[?25h\033[?2026l");
 }
 
 static void redraw(unsigned width, int split) {
@@ -65,7 +65,10 @@ int main(int argc, char **argv) {
     // 与生产驱动一致，两次失焦，只有命令菜单就绪后允许一次确认。
     printf("\033[?2004h\033[?1004h\033[192;1H? for shortcuts  gpt-5\033[189;1H› Type\033[189;3H");
     for (const char *p = "\033[O/dot"; *p; p++) if (getchar() != *p) return 8;
-    printf("\033[2J\033[191;1Hopen your Dot conversation\033[189;1H› /dot");
+    // 复现 macOS 0.180 在启动与命令确认之间切换提示符。菜单的选中箭头
+    // 固定为 ›，输入框改用 »，二者之间保留一行空白。旧布局由 dot.c 覆盖。
+    printf("\033[2J\033[187;1H› /dot  open your Dot conversation"
+           "\033[191;1H  GPT-5\033[189;1H» /dot");
     for (const char *p = "\033[O\r"; *p; p++) if (getchar() != *p) return 9;
 
     redraw(140, 0);
@@ -86,7 +89,7 @@ int main(int argc, char **argv) {
     // 一份虚构正文，刻意不重新启用该模式，避免掩盖主机丢失终端状态的缺陷。
     for (const char *p = "\033[200~123\033[201~"; *p; p++)
         if (columns() != 140 || getchar() != (unsigned char)*p) return 12;
-    printf("\033[192;1H\033[2K  Dot · idle · ⌃/ to switch · ⌃c to close\033[189;1H\033[2K› 123");
+    printf("\033[192;1H\033[2K  Dot · idle · ⌃/ to switch · ⌃c to close\033[189;1H\033[2K» 123");
     if (getchar() != '\r' || columns() != 140) return 13;
     printf("\033[?2026h\033[183;1H    09:43 you │ 123\033[192;1H\033[2K");
     finish_frame();

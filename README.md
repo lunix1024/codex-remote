@@ -9,7 +9,7 @@
 <h1 align="center">Codex Remote</h1>
 
 <p align="center">
-  <strong>用安卓手机或另一台 Windows 电脑继续 Codex 会话</strong><br>
+  <strong>用鸿蒙、安卓设备或另一台 Windows 电脑继续 Codex 会话</strong><br>
   连接运行 Codex 的 Windows 电脑或 Mac，随时查看进度、追加要求、核对改动和处理审批。
 </p>
 
@@ -40,7 +40,9 @@
 
 从 [GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 下载主机程序和同版本客户端。运行 Codex 的电脑用主机包，远程操作的手机或另一台 Windows 电脑用客户端。开发版可从 [GitHub Actions](https://github.com/lunix1024/codex-remote/actions) 获取，也可以[从源码构建](#源码构建)。
 
-电脑需要安装并登录兼容的 Codex App。手机需要 **Android 7.0（API 24）及以上，支持 ARM64（arm64-v8a）**。主机使用 Codex App 自带的后端，无需单独安装 Codex CLI。
+电脑需要安装并登录兼容的 Codex App。安卓客户端需要 **Android 7.0（API 24）及以上，支持 ARM64（arm64-v8a）**。主机使用 Codex App 自带的后端，无需单独安装 Codex CLI。
+
+**鸿蒙手机和平板**可使用 [HarmonyOS 原生客户端](HarmonyOS/README.md)。当前提供 ArkTS 和 ArkUI 源码，最低支持 HarmonyOS 5.0.5（API 17）。请按工程说明自行构建并签名。
 
 | 主机 | 安装方式 | 配置与数据目录 |
 | --- | --- | --- |
@@ -51,6 +53,7 @@
 | --- | --- |
 | Windows x64 | 完整解压 `codex-remote-client-windows-x64.zip`，运行 `codex_remote_client.exe`，粘贴主机连接链接 |
 | Android 7.0+ ARM64 | 安装 `codex-remote-client.apk`，扫码或粘贴主机连接链接 |
+| HarmonyOS 5.0.5+ | [从源码构建并签名](HarmonyOS/README.md)，扫码或手动连接主机 |
 
 Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 上验证。GitHub 下载包采用临时签名（ad hoc），未经 Apple 公证，升级后可能再次询问文件访问权限。经常在本机更新时，建议[用固定证书从源码构建](#macos)。
 
@@ -63,7 +66,7 @@ Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 
 
 也可点击电脑上的“复制连接链接”，粘贴到 App 的“主机地址”，自动提取地址和访问口令。手动填写时，可在 `.runtime/access.txt` 查看当前口令。全新安装的 `.runtime/` 位于上表的用户目录，升级时会[沿用原有运行目录](#更新程序)。
 
-主机默认监听所有 IPv4 网卡的 `3210` 端口，提供 Android 和 Windows 客户端使用的 API。
+主机默认监听所有 IPv4 网卡的 `3210` 端口，提供 HarmonyOS、Android 和 Windows 客户端使用的 API。
 
 <a id="可以做什么"></a>
 
@@ -91,6 +94,7 @@ Mac 通用包包含 Apple Silicon 和 Intel 两种架构，已在 Apple Silicon 
 **进入对话后**
 
 - **跟进任务**　展开执行过程和文件改动，任务运行时可以追加要求或停止任务。完成后的未读标记按主机和会话保存在手机上。
+- **填入建议**　桌面 Codex 为当前会话生成下一句建议后，点输入框上方的「填入」或在输入框中按 Tab，编辑后再发送。手机只复用桌面的结果，不额外请求模型。需要同步更新主机、桌面桥接和客户端。
 - **回答问题**　在「待处理」里打开标为「待回复」的会话，点输入框上方的「回答问题」，输入文字或选择选项后提交。异步提问需要主机和手机 APP 同步更新。
 - **处理审批**　先核对命令、申请原因和工作目录，再决定是否允许。直接返回会保留待审批状态。手机也能处理文件和权限请求，或回答补充问题。
 - **调整偏好**　点击输入框旁的模型摘要，调整模型、思考强度和审核权限。选用 Plan 模式后，可先查看计划，再在同一会话里开始执行。

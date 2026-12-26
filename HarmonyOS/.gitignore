@@ -1,0 +1,26 @@
+# IDE 私有配置、签名与构建产物只留在本机，锁文件随源代码提交。
+.idea/
+.hvigor/
+.ohos/
+.preview/
+.cxx/
+build/
+oh_modules/
+local.properties
+*.p12
+*.p7b
+*.cer
+*.csr
+*.jks
+*.keystore
+.signing/
+signing-configs.json5
+.DS_Store
+*.hap
+*.hsp
+*.app
+
+# 仅公开由固定样例渲染的界面预览。设备实测记录和提审材料可能包含私有内容。
+/docs/store/
+/docs/emulator/
+/docs/verification.md

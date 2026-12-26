@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+pub use crate::prediction::Endpoint as PredictionEndpoint;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -45,6 +47,8 @@ pub struct AttachedConnection {
     pub owner_pid: u32,
     pub engine_pid: u32,
     pub record_path: PathBuf,
+    /// 可选的本机预测通道。旧版桥接没有该字段，继续提供原来的会话功能。
+    pub predictions: Option<PredictionEndpoint>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +69,9 @@ struct ConnectionRecord {
     /// 旧版记录没有构建指纹，仍允许附加，并在交互启动时提示可重启以启用当前桥接。
     #[serde(default)]
     adapter_fingerprint: Option<String>,
+    // 预测属于附加能力，格式不兼容时单独忽略，不能因此让桌面握手失败。
+    #[serde(default)]
+    predictions: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +263,9 @@ pub async fn load_attached(file: &Path) -> Result<AttachedConnection> {
         owner_pid: record.pid,
         engine_pid: record.engine_pid,
         record_path: file.to_path_buf(),
+        predictions: serde_json::from_value::<PredictionEndpoint>(record.predictions)
+            .ok()
+            .filter(PredictionEndpoint::valid),
     })
 }
 
@@ -1213,6 +1223,7 @@ mod tests {
             engine_pid: 2,
             kind: "desktop-shared".into(),
             adapter_fingerprint: None,
+            predictions: serde_json::Value::Null,
         };
         assert!(validate_record(&record).is_ok());
         for url in [

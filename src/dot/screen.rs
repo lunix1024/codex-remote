@@ -24,14 +24,10 @@ fn footer(lines: &[String]) -> String {
         .join("\n")
 }
 
-/// 在 Windows 内置 CLI 上还观察到双尖括号，保留原来的单尖括号识别。
+/// macOS 内置 CLI 0.180 和 Windows 都可能在启动重绘时把 › 切换成 »。
 /// 两种提示符都只占一列。只剥离行首的固定前缀，绝不替换消息和草稿中的符号。
 fn prompt_text(line: &str) -> Option<&str> {
-    #[cfg(windows)]
-    if let Some(text) = line.strip_prefix("» ") {
-        return Some(text);
-    }
-    line.strip_prefix("› ")
+    line.strip_prefix("› ").or_else(|| line.strip_prefix("» "))
 }
 
 /// 只在输入框开头接受固定命令。光标位置比按字符截取更可靠，空输入框可能显示占位语。
@@ -49,11 +45,43 @@ pub(super) fn ready(lines: &[String], cursor: (u16, u16)) -> bool {
 
 /// 只有斜杠菜单和输入行同时匹配，调用方才允许按回车。普通草稿即使包含 /dot 也拒绝。
 pub(super) fn dot_menu(lines: &[String], cursor: (u16, u16)) -> bool {
+    const DESCRIPTION: &str = "open your Dot conversation";
     let row = usize::from(cursor.0);
-    cursor.1 == 6
-        && row >= lines.len().saturating_sub(FOOTER_SEARCH)
-        && lines.get(row).and_then(|line| prompt_text(line.trim_end())) == Some("/dot")
-        && footer(lines).contains("open your dot conversation")
+    // 仅检查底部六行。菜单和单行输入框隔一行空白，光标紧跟完整命令。
+    // 拒绝多行草稿、未画完的菜单，以及夹在输入和命令之间的其他选项。
+    if cursor.1 != 6
+        || row < 2
+        || row - 2 < lines.len().saturating_sub(FOOTER_SEARCH)
+        || row + 2 >= lines.len()
+        || prompt_text(lines[row].trim_end_matches(' ')) != Some("/dot")
+        || !lines[row - 1].trim().is_empty()
+        || !lines[row + 1].trim().is_empty()
+    {
+        return false;
+    }
+    let above = lines[row - 2].trim();
+    let below = &lines[row + 2..];
+    let command = |line: &str| {
+        line.strip_prefix("/dot ")
+            .is_some_and(|text| text.trim_start_matches(' ') == DESCRIPTION)
+    };
+    // 新版在输入框上方显示候选列表。即使 /dot 在候选中，也必须有选中箭头，
+    // 且同一行就是该命令和完整英文说明，不从正文或其他选项借用关键字。
+    if !above.is_empty() {
+        return above.strip_prefix("› ").is_some_and(command)
+            && below
+                .iter()
+                .all(|line| !line.trim_start().starts_with(['›', '»', '/']));
+    }
+    // 兼容旧版下方单项提示。独立的说明行只在上方无候选、下方无其他命令时有效。
+    let mut hints = below
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| line.starts_with(['›', '»', '/']) || *line == DESCRIPTION);
+    let Some(hint) = hints.next() else {
+        return false;
+    };
+    hints.next().is_none() && (hint == DESCRIPTION || command(hint))
 }
 
 pub(super) fn in_room(lines: &[String]) -> bool {
@@ -70,7 +98,7 @@ pub(super) fn in_room(lines: &[String]) -> bool {
 }
 
 fn prompt(line: &str) -> bool {
-    prompt_text(line).is_some() || line == "›" || (cfg!(windows) && line == "»")
+    prompt_text(line).is_some() || matches!(line, "›" | "»")
 }
 
 // 与内置 Codex 的 composer_layout.rs 一致。左侧留两列给输入提示，右侧一列给滚动箭头。
@@ -688,6 +716,59 @@ mod tests {
         lines[188].push('x');
         assert!(!dot_menu(&lines, (188, 6)));
         assert!(!dot_menu(&[], (0, 6)));
+    }
+
+    #[test]
+    fn selected_dot_above_the_composer_survives_a_prompt_change() {
+        // macOS 0.180.0-alpha.5.1 在首帧用 ›，加载状态栏后切到 »。
+        // 菜单本身仍以 › 标记选中项，不能要求箭头和输入提示符一致。
+        let mut lines = vec![String::new(); 192];
+        lines[188] = "› Ask Codex to do anything".into();
+        lines[190] = "  GPT-5".into();
+        lines[191] = "  ? for shortcuts".into();
+        assert!(ready(&lines, (188, 2)));
+        lines[188] = "» Ask Codex to do anything".into();
+        assert!(ready(&lines, (188, 2)));
+        lines[191].clear();
+        lines[186] = "› /dot  open your Dot conversation".into();
+        for prompt in ["›", "»"] {
+            lines[188] = format!("{prompt} /dot   ");
+            assert!(dot_menu(&lines, (188, 6)));
+            assert!(!dot_menu(&lines, (188, 5)));
+            assert!(!dot_menu(&lines, (186, 6)));
+        }
+        for (row, value) in [
+            (186, "  /dot  open your Dot conversation"),
+            (186, "› /dots  open your Dot conversation"),
+            (186, "› /model  open your Dot conversation"),
+            (186, "› /dot  open your Dot conversation now"),
+            (186, "  09:40 dot │ › /dot  open your Dot conversation"),
+            (187, "› /model  choose a model"),
+            (188, "» /do"),
+            (188, "» /dot test"),
+            (188, "> /dot"),
+            (189, "  continuation"),
+            (190, "› /model  choose a model"),
+        ] {
+            let mut changed = lines.clone();
+            changed[row] = value.into();
+            assert!(!dot_menu(&changed, (188, 6)), "{value}");
+        }
+        // 旧菜单的说明即使仍在底部，也不能替其他选中项作证。
+        lines[186] = "› /model  choose a model".into();
+        lines[190] = "  open your Dot conversation".into();
+        assert!(!dot_menu(&lines, (188, 6)));
+    }
+
+    #[test]
+    fn double_angle_input_keeps_the_same_draft_and_cursor_checks() {
+        let mut lines = draft(&["» Ask Codex to do anything"]);
+        lines[191] = "  ? for shortcuts  ⌃/ to switch · ⌃c to close".into();
+        assert!(empty_composer(&lines, (188, 2)));
+        let lines = draft(&["» 甲»乙"]);
+        assert!(matches_composer(&lines, (188, 7), "甲»乙"));
+        assert!(!matches_composer(&lines, (188, 7), "甲›乙"));
+        assert!(!matches_composer(&lines, (188, 6), "甲»乙"));
     }
 
     #[test]

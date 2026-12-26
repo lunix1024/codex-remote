@@ -3,6 +3,7 @@
 //! 连接任务独占 WebSocket，业务请求只经过有界队列。每次连接拥有独立 epoch；
 //! 断线时所有未确认请求转成“结果未知”，重连只恢复传输，绝不重放写操作。
 use crate::error::{AppError, Result};
+use crate::prediction::{Endpoint as PredictionEndpoint, Prediction};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -28,6 +29,15 @@ pub enum RpcEvent {
     Connected(u64),
     Disconnected(u64),
     Message(u64, Value),
+    /// 独立于 JSON-RPC 通知；同名的普通后端消息不能冒充桌面采样回包。
+    Prediction(u64, Prediction),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    url: String,
+    token: String,
+    predictions: Option<PredictionEndpoint>,
 }
 
 struct Outbound {
@@ -40,7 +50,7 @@ struct Pending {
 }
 struct Inner {
     // 地址和内部凭据作为一个整体替换，任何时刻只有 run 任务拥有业务连接。
-    endpoint: watch::Sender<Option<(String, String)>>,
+    endpoint: watch::Sender<Option<Target>>,
     // 仅成功握手计数，失败重试不应让手机刚收到的故障确认立即失效。
     generation: AtomicU64,
     connected: AtomicBool,
@@ -83,7 +93,12 @@ impl Rpc {
         let (stop, _) = watch::channel(false);
         Arc::new(Self {
             inner: Arc::new(Inner {
-                endpoint: watch::channel(endpoint).0,
+                endpoint: watch::channel(endpoint.map(|(url, token)| Target {
+                    url,
+                    token,
+                    predictions: None,
+                }))
+                .0,
                 generation: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 running: AtomicBool::new(false),
@@ -109,7 +124,11 @@ impl Rpc {
         connection: &crate::desktop::AttachedConnection,
     ) -> Result<()> {
         if !self.connected() {
-            let target = (connection.url.clone(), connection.token.clone());
+            let target = Target {
+                url: connection.url.clone(),
+                token: connection.token.clone(),
+                predictions: connection.predictions.clone(),
+            };
             self.inner.endpoint.send_if_modified(|current| {
                 if current.as_ref() == Some(&target) {
                     return false;
@@ -173,7 +192,7 @@ impl Rpc {
                 break;
             }
             let target = endpoint.borrow_and_update().clone();
-            let Some((url, token)) = target else {
+            let Some(target) = target else {
                 tokio::select! { _ = stop.changed() => {}, _ = endpoint.changed() => {} }
                 continue;
             };
@@ -181,7 +200,7 @@ impl Rpc {
                 biased;
                 _ = stop.changed() => {},
                 _ = endpoint.changed() => {},
-                _ = self.session(url, token) => {},
+                _ = self.session(target) => {},
             }
             self.disconnected(self.epoch());
             if *stop.borrow() {
@@ -197,7 +216,12 @@ impl Rpc {
         self.inner.changed.notify_waiters();
     }
 
-    async fn session(&self, url: String, token: String) -> Result<()> {
+    async fn session(&self, target: Target) -> Result<()> {
+        let Target {
+            url,
+            token,
+            predictions,
+        } = target;
         // 错误消息使用固定业务文案，底层握手错误可能包含带 Authorization 的请求。
         let mut request = url
             .into_client_request()
@@ -269,8 +293,21 @@ impl Rpc {
         self.inner.connected.store(true, Ordering::SeqCst);
         let _ = self.inner.events.send(RpcEvent::Connected(epoch));
         self.inner.changed.notify_waiters();
+        // 只有本次共享连接握手成功后才接收预测，不等待附加通道就绪。主连接结束时
+        // 直接丢弃这个 future，确保切换桌面实例不会继续收到上个实例的建议。
+        let listen = || {
+            PredictionEndpoint::listen(predictions.clone(), |prediction| {
+                let _ = self
+                    .inner
+                    .events
+                    .send(RpcEvent::Prediction(epoch, prediction));
+            })
+        };
+        let suggestions = listen();
+        tokio::pin!(suggestions);
         loop {
             tokio::select! {
+                never = &mut suggestions => match never {},
                 next = outgoing.recv() => {
                     let Some(next) = next else { break; };
                     if next.epoch != epoch { continue; }
@@ -291,7 +328,14 @@ impl Rpc {
                                         }
                                     }
                                 }
-                            } else { let _ = self.inner.events.send(RpcEvent::Message(epoch,value)); }
+                            } else {
+                                // 换号时仅清空 Bridge 缓存还不够。旧 TCP 缓冲中可能已有未读建议，
+                                // 先关闭该连接，再由新连接只接收换号后产生的结果。
+                                if value["method"] == "account/updated" && value.get("id").is_none() {
+                                    suggestions.set(listen());
+                                }
+                                let _ = self.inner.events.send(RpcEvent::Message(epoch,value));
+                            }
                         },
                         Some(Ok(Message::Ping(bytes))) => { socket.send(Message::Pong(bytes)).await.map_err(|_| AppError::new(503,"桌面连接中断"))?; },
                         Some(Ok(Message::Pong(_))) => {},

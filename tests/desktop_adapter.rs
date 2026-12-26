@@ -369,6 +369,7 @@ async fn replacing_host_executable_keeps_shared_backend_alive() {
     // 兼容早期没有指纹的记录：同样允许暂不更新，并继续复用仍健康的执行后端。
     let mut legacy: Value = serde_json::from_slice(&record_after_prompt).unwrap();
     legacy.as_object_mut().unwrap().remove("adapterFingerprint");
+    legacy.as_object_mut().unwrap().remove("predictions");
     storage::write_json(&record_path, &legacy).await.unwrap();
     let legacy_prompts = std::cell::Cell::new(0);
     let legacy_attached = desktop::prepare_with_confirmation(&runtime, &host_exe, |prompt| {
@@ -383,6 +384,8 @@ async fn replacing_host_executable_keeps_shared_backend_alive() {
         "Codex 桥接仍占用主 EXE，无法直接替换：{replaced:?}"
     );
     let before = before.unwrap();
+    assert!(before.predictions.is_some(), "新版桥接应发布本机预测通道");
+    assert!(legacy_attached.as_ref().unwrap().predictions.is_none());
     assert_eq!(current.unwrap().owner_pid, before.owner_pid);
     assert_eq!(compatible.unwrap().engine_pid, before.engine_pid);
     assert_eq!(prompts.get(), 1, "更新主 EXE 后应提示旧桥接仍在运行");

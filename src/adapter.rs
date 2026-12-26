@@ -1,8 +1,11 @@
 //! 桌面把同一份 Rust 程序作为内置 Codex 的启动入口。本模块保留原参数和工具环境，
 //! 只把普通 app-server 常驻调用转为带鉴权的回环 WebSocket，再透明转发桌面 JSONL。
-//! 不生成 initialize、不改请求编号、不在断线后重放任何请求。
+//! 不生成 initialize、不改请求编号、不在断线后重放任何请求。仅把已返回的输入预测
+//! 按会话和轮次单独交给主机，不改写桌面收到的原始消息。
 
+use crate::adapter_prediction::PredictionTracker;
 use crate::error::{AppError, Result};
+use crate::prediction::Publisher;
 use crate::{platform, storage};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{SinkExt, StreamExt};
@@ -112,7 +115,7 @@ pub fn listening_url(line: &str) -> Option<String> {
 }
 
 /// 以字节数限制单条 JSONL；fill_buf/consume 不会先为无限长输入分配大块内存。
-/// 中文可以跨任意 stdin 分片，只有整行收齐后才检查 UTF-8 和 JSON。
+/// 中文可以跨任意 stdin 分片，只有整行收齐后才检查 UTF-8。调用端再校验 JSON。
 async fn next_json_line<R: AsyncBufRead + Unpin>(
     input: &mut R,
     maximum: usize,
@@ -146,8 +149,6 @@ async fn next_json_line<R: AsyncBufRead + Unpin>(
         if text.trim().is_empty() {
             continue;
         }
-        serde_json::from_str::<Value>(&text)
-            .map_err(|_| AppError::internal("桌面发出了无效 JSON 消息。"))?;
         return Ok(Some(text));
     }
 }
@@ -157,7 +158,7 @@ async fn next_json_line<R: AsyncBufRead + Unpin>(
 pub async fn relay_streams<S, R, W>(
     socket: tokio_tungstenite::WebSocketStream<S>,
     input: R,
-    mut output: W,
+    output: W,
     maximum: usize,
 ) -> Result<()>
 where
@@ -165,10 +166,35 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    relay_with_predictions(socket, input, output, maximum, None).await
+}
+
+/// 仅在成功启用本机预测通道时旁路识别消息。复用原有的 JSON 校验结果，
+/// 不重复解析大帧，也不让解析树跨越 await；所有桌面收发仍使用原始字节。
+async fn relay_with_predictions<S, R, W>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    input: R,
+    mut output: W,
+    maximum: usize,
+    publisher: Option<&Publisher>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let tracker = PredictionTracker::default();
     let (mut sink, mut stream) = socket.split();
     let sending = async {
         let mut input = BufReader::new(input);
         while let Some(line) = next_json_line(&mut input, maximum).await? {
+            {
+                let request = serde_json::from_str::<Value>(&line)
+                    .map_err(|_| AppError::internal("桌面发出了无效 JSON 消息。"))?;
+                if publisher.is_some() {
+                    tracker.outgoing(&request);
+                }
+            }
             sink.send(Message::text(line))
                 .await
                 .map_err(|_| AppError::internal("桌面协议发送失败，未重放请求。"))?;
@@ -184,8 +210,15 @@ where
                     {
                         return Err(AppError::internal("共享实例返回了无效协议帧。"));
                     }
-                    serde_json::from_str::<Value>(&text)
-                        .map_err(|_| AppError::internal("共享实例返回了无效 JSON 消息。"))?;
+                    {
+                        let response = serde_json::from_str::<Value>(&text)
+                            .map_err(|_| AppError::internal("共享实例返回了无效 JSON 消息。"))?;
+                        if let Some(publisher) = publisher {
+                            if let Some(prediction) = tracker.incoming(&response) {
+                                publisher.publish(prediction);
+                            }
+                        }
+                    }
                     output.write_all(text.as_bytes()).await?;
                     output.write_all(b"\n").await?;
                     output.flush().await?;
@@ -462,10 +495,18 @@ pub async fn run(args: Vec<OsString>) -> Result<i32> {
         .await
         .map_err(|_| AppError::internal("桌面共享连接超时。"))?
         .map_err(|_| AppError::internal("桌面共享连接失败。"))?;
+        // 预测通道仅作附加功能，即使创建失败也要继续发布 WS 连接并服务桌面。
+        let publisher = Publisher::start().await;
+        let record = json!({
+            "url":endpoint, "token":token, "binary":binary, "pid":std::process::id(),
+            "enginePid":engine_pid, "kind":"desktop-shared", "implementation":"rust",
+            "adapterFingerprint":adapter_fingerprint,
+            "predictions":publisher.as_ref().map(Publisher::endpoint),
+        });
         // WS 就绪后才原子发布连接记录；另一端不能读到尚未启动完成的后端。
-        storage::write_json(&record_path, &json!({"url":endpoint,"token":token,"binary":binary,"pid":std::process::id(),"enginePid":engine_pid,"kind":"desktop-shared","implementation":"rust","adapterFingerprint":adapter_fingerprint})).await?;
+        storage::write_json(&record_path, &record).await?;
         tokio::select! {
-            result = relay_streams(socket, tokio::io::stdin(), tokio::io::stdout(), MESSAGE_LIMIT) => result,
+            result = relay_with_predictions(socket, tokio::io::stdin(), tokio::io::stdout(), MESSAGE_LIMIT, publisher.as_ref()) => result,
             _ = tokio::signal::ctrl_c() => Ok(()),
             _ = child.wait() => Err(AppError::internal("桌面共享执行实例已退出。")),
         }
@@ -579,6 +620,44 @@ mod tests {
         assert!(next_json_line(&mut input, 100).await.unwrap().is_none());
         let mut input = BufReader::new(&b"123456789"[..]);
         assert!(next_json_line(&mut input, 4).await.is_err());
+    }
+    #[tokio::test]
+    async fn composer_sample_reaches_host_without_changing_desktop_bytes() {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let publisher = Publisher::start().await.unwrap();
+        let mut predictions = publisher.subscribe_for_test();
+        // 让两个模拟端都经过正式收发循环。请求保留非规范空格，能发现重新序列化
+        // JSON 导致的改写。响应还含有内部元数据，手机只能拿到建议本身。
+        let request = r#"{"id":"thread/sample:abc", "method":"thread/sample","params":{"threadId":"a","expectedTurnId":"t","turnTrigger":"composer_predictions","prompt":"内部提示"}}"#;
+        let response = r#"{"id":"thread/sample:abc", "result":{"sourceTurnId":"t","text":"{\"suggestion\":\"补一条测试\",\"confidence_score\":0.92}"}}"#;
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (mut input, reader) = tokio::io::duplex(4096);
+        let (writer, mut output) = tokio::io::duplex(4096);
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let exchange = async {
+            assert_eq!(
+                server.next().await.unwrap().unwrap().into_text().unwrap(),
+                request
+            );
+            server.send(Message::text(response)).await.unwrap();
+            let mut line = vec![0; response.len() + 1];
+            output.read_exact(&mut line).await.unwrap();
+            assert_eq!(line, format!("{response}\n").as_bytes());
+            let prediction = predictions.recv().await.unwrap();
+            assert_eq!(prediction.thread_id, "a");
+            assert_eq!(prediction.source_turn_id, "t");
+            assert_eq!(prediction.text, "补一条测试");
+            assert!(predictions.is_empty());
+        };
+        tokio::select! {
+            result = relay_with_predictions(client, reader, writer, 4096, Some(&publisher)) => panic!("桥接提前结束：{result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), exchange) => result.unwrap(),
+        }
     }
     #[tokio::test]
     async fn websocket_relay_preserves_ids_and_rejects_binary() {

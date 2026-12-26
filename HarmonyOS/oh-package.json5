@@ -1,0 +1,7 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "codex-remote",
+  "version": "1.0.0",
+  "description": "Codex Remote 鸿蒙原生客户端",
+  "dependencies": {}
+}

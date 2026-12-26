@@ -717,6 +717,17 @@ class _ConversationState extends State<Conversation> {
     final settings = object(w.selected?['settings']);
     final effort = effortLabel(settings['effort']?.toString() ?? '默认');
     final reviewer = reviewerLabel(settings['approvalsReviewer']);
+    final suggestion = w.promptSuggestion;
+    void fillSuggestion() {
+      // 手指按下到松开之间可能已有输入法更新或会话切换。控制器和工作台都仍为空
+      // 才允许填入，之后沿用普通草稿的编辑与发送流程，绝不触发发送按钮。
+      if (suggestion != null &&
+          input.text.isEmpty &&
+          w.acceptPromptSuggestion(suggestion)) {
+        _inputFocus.requestFocus();
+      }
+    }
+
     return Container(
       margin: EdgeInsets.fromLTRB(15, 4, 15, compact ? 6 : 12),
       padding: const EdgeInsets.fromLTRB(6, 6, 6, 4),
@@ -760,37 +771,79 @@ class _ConversationState extends State<Conversation> {
               ),
             ),
           ),
-          Actions(
-            actions: {
-              if (AttachmentPicker.windows)
-                PasteTextIntent: _ComposerPasteAction(_paste),
-            },
-            child: TextField(
-              contextMenuBuilder: _composerMenu,
-              controller: input,
-              focusNode: _inputFocus,
-              minLines: 1,
-              maxLines: compact ? 2 : 5,
-              maxLength: 50000,
-              onChanged: w.setDraft,
-              decoration: InputDecoration(
-                counterText: '',
-                hintText: w.active
-                    ? w.capable('steer')
-                          ? '追加要求…'
-                          : '任务完成后发送…'
-                    : w.planning
-                    ? '描述需求，先制定计划…'
-                    : '给 Codex 发送消息…',
-                hintMaxLines: 1,
-                filled: false,
-                isDense: true,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                contentPadding: const EdgeInsets.symmetric(
+          // 建议只做预览，不放入 TextEditingController，避免光标、复制和撤销把它当成草稿。
+          // 整行都可点，键盘弹出时收为一行；省略号只影响预览，采纳始终使用完整原文。
+          if (suggestion != null)
+            TextButton(
+              // 按住时若有新建议替换旧文本，销毁旧按钮，避免松手采纳尚未读过的内容。
+              key: ObjectKey(suggestion),
+              onPressed: fillSuggestion,
+              style: TextButton.styleFrom(
+                backgroundColor: scheme.secondaryContainer,
+                minimumSize: const Size(48, 48),
+                padding: const EdgeInsets.symmetric(
                   horizontal: 12,
-                  vertical: 9,
+                  vertical: 8,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(15),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.auto_awesome_outlined, size: 17),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      suggestion.text,
+                      maxLines: compact ? 1 : 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: scheme.onSecondaryContainer),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const Text('填入'),
+                ],
+              ),
+            ),
+          // 快捷键仅作用于已聚焦且当前有建议的输入框，其他时候保留原有 Tab 焦点导航。
+          CallbackShortcuts(
+            bindings: {
+              if (suggestion != null)
+                const SingleActivator(LogicalKeyboardKey.tab): fillSuggestion,
+            },
+            child: Actions(
+              actions: {
+                if (AttachmentPicker.windows)
+                  PasteTextIntent: _ComposerPasteAction(_paste),
+              },
+              child: TextField(
+                contextMenuBuilder: _composerMenu,
+                controller: input,
+                focusNode: _inputFocus,
+                minLines: 1,
+                maxLines: compact ? 2 : 5,
+                maxLength: 50000,
+                onChanged: w.setDraft,
+                decoration: InputDecoration(
+                  counterText: '',
+                  hintText: w.active
+                      ? w.capable('steer')
+                            ? '追加要求…'
+                            : '任务完成后发送…'
+                      : w.planning
+                      ? '描述需求，先制定计划…'
+                      : '给 Codex 发送消息…',
+                  hintMaxLines: 1,
+                  filled: false,
+                  isDense: true,
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
                 ),
               ),
             ),

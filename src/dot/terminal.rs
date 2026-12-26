@@ -489,13 +489,15 @@ fn drive(
                     Phase::Typing(index + 1)
                 };
             }
-            Phase::Menu if screen::dot_menu(&lines, cursor) => {
+            // 弹窗可能保留旧的输入行和光标坐标，但隐藏了真实光标。失焦前后
+            // 均须看到可编辑的输入框和目标菜单，避免把回车交给尚未识别的弹窗。
+            Phase::Menu if !vt.screen().hide_cursor() && screen::dot_menu(&lines, cursor) => {
                 #[cfg(target_os = "macos")]
                 pty.master.write_all(b"\x1b[O").map_err(|_| IO_ERROR)?;
                 phase = Phase::Confirm;
             }
             Phase::Confirm => {
-                if !screen::dot_menu(&lines, cursor) {
+                if vt.screen().hide_cursor() || !screen::dot_menu(&lines, cursor) {
                     return Err("Dot 菜单已变化，已停止操作。");
                 }
                 // 确认菜单也可能改变已读状态，撤销查看或关页后不可继续进入。

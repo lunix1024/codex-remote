@@ -87,14 +87,31 @@ class Terminal(pyte.Screen):
 
     def ready(self):
         footer = self.footer()
-        return (self.cursor.x == 2 and self.display[self.cursor.y].strip().startswith("›")
+        # 0.180 的 macOS 终端在首次重绘后也会切换为双尖括号，光标列号不变。
+        return (self.cursor.x == 2 and self.cursor.y >= self.lines - 6
+                and self.display[self.cursor.y].startswith(("› ", "» "))
                 and "shortcuts" in footer and "gpt-" in footer and "/dot" not in footer)
 
     def dot_menu(self):
         # 只有斜杠菜单和输入行同时匹配才允许唯一一次回车。
         # 未登录、信任弹窗、改版或选项缺失时停止，避免将 /dot 送进普通对话。
-        return (self.cursor.x == 6 and self.display[self.cursor.y].strip() == "› /dot"
-                and "open your dot conversation" in self.footer())
+        row = self.cursor.y
+        lines = self.display
+        if (self.cursor.x != 6 or row - 2 < len(lines) - 6 or row + 2 >= len(lines)
+                or self.cursor.hidden or lines[row].rstrip(" ") not in ("› /dot", "» /dot")
+                or lines[row - 1].strip() or lines[row + 1].strip()):
+            return False
+        # 新版高亮项在输入框上方，中间隔一个空行。旧版说明出现在下方。
+        # 不在整屏搜索文案，避免将消息正文或相邻命令的描述误判成选中项。
+        description = "open your Dot conversation"
+        above = lines[row - 2].strip()
+        below = [line.strip() for line in lines[row + 2:]]
+        markers = ("›", "»", "/")
+        if above:
+            return (bool(re.fullmatch(r"› /dot +open your Dot conversation", above))
+                    and not any(line.startswith(markers) for line in below))
+        hints = [line for line in below if line.startswith(markers) or line == description]
+        return len(hints) == 1 and bool(re.fullmatch(r"(?:/dot +)?open your Dot conversation", hints[0]))
 
     def in_room(self):
         footer = self.footer()

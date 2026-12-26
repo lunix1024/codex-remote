@@ -1,0 +1,51 @@
+// 仅用于离线检查 OpenHarmony SDK 未附带的两个华为系统包。只提供公开方法的编译期类型，
+// 这些声明只在显式开启 --with-hms-types 时由本脚本载入，也不能视为商业 SDK 构建验证。
+declare module '@kit.RemoteCommunicationKit' {
+  export namespace rcp {
+    export type RequestHeaders = { [key: string]: string|string[]|undefined; 'cookie'?:string; 'content-type'?:string }
+    export type ResponseHeaders = { [key: string]: string|string[]|undefined; 'set-cookie'?:string|string[]; 'content-type'?:string }
+    export interface ResponseCookie { name:string; value?:string; maxAge?:number; isSecure?:true }
+    export interface Timeout { connectMs?:number; transferMs?:number; inactivityMs?:number }
+    export interface TransferConfiguration { autoRedirect?:boolean; timeout?:Timeout }
+    export interface HttpEventsHandler {
+      onHeaderReceive?:(headers:ResponseHeaders)=>void
+      onUploadProgress?:(total:number,raw:number)=>void
+      onDownloadProgress?:(total:number,raw:number)=>void
+    }
+    export interface TracingConfiguration { httpEventsHandler?:HttpEventsHandler }
+    export interface Configuration { transfer?:TransferConfiguration; tracing?:TracingConfiguration }
+    export interface SessionConfiguration { headers?:RequestHeaders; requestConfiguration?:Configuration }
+    export class UploadFromFile { constructor(path: string) }
+    export type DownloadToFile = {kind:'file'; file:string; keepLocal?:boolean}
+    export class Request {
+      constructor(url:string,method?:'GET'|'POST')
+      configuration?:Configuration
+      headers:RequestHeaders
+      content?:string|UploadFromFile
+      destination?:(incomingData:ArrayBuffer)=>void|Promise<void>
+    }
+    export interface Response {
+      headers:ResponseHeaders
+      cookies?:ResponseCookie[]
+      statusCode:number
+      toString():string|null
+      toJSON():object|null
+    }
+    export class Session {
+      fetch(request:Request): Promise<Response>
+      post(url:string,body?:string|UploadFromFile): Promise<Response>
+      get(url:string,target?:DownloadToFile): Promise<Response>
+      cancel():void
+      close():void
+    }
+    export function createSession(config?:SessionConfiguration):Session
+  }
+}
+declare module '@kit.ScanKit' {
+ export namespace scanCore { export enum ScanType { QR_CODE } }
+ export namespace scanBarcode {
+  export interface ScanOptions { scanTypes:scanCore.ScanType[]; enableMultiMode?: boolean; enableAlbum?: boolean }
+  export interface ScanResult { originalValue:string }
+  export function startScanForResult(context: Object, options: ScanOptions): Promise<ScanResult>
+ }
+}

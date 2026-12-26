@@ -4,6 +4,7 @@ use crate::{
     attachments::{self, Attachment},
     catalog::Catalog,
     error::{AppError, Result},
+    prediction::Prediction,
     rpc::{Rpc, RpcEvent},
     session_settings,
 };
@@ -16,7 +17,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, oneshot, Mutex, Semaphore};
 use uuid::Uuid;
@@ -45,12 +46,66 @@ struct State {
     subscribed: HashSet<String>,
     active: HashMap<String, String>,
     activity: HashMap<String, Activity>,
+    /// 单独缓存最近的桌面建议，绝不进入会话列表、操作台账或历史消息。
+    predictions: HashMap<String, (Instant, Prediction)>,
     reasons: HashMap<String, String>,
     settings: HashMap<String, Value>,
     settings_revision: u64,
     requests: HashMap<String, Request>,
     arrived: Option<HashSet<String>>,
     resolutions: HashMap<String, oneshot::Sender<Result<()>>>,
+}
+
+const PREDICTION_TTL: Duration = Duration::from_secs(600);
+
+impl State {
+    /// 采样回包和完成通知由两条连接送达，顺序无法保证。可先暂存同轮建议，
+    /// 只有最新轮次确认完成、当前共享实例仍可写时，才允许详情或实时事件取出。
+    fn suggestion(&self, id: &str) -> Option<&Prediction> {
+        let (received, prediction) = self.predictions.get(id)?;
+        let latest = &self.activity.get(id)?.last_turn;
+        (received.elapsed() < PREDICTION_TTL
+            && self.loaded.contains(id)
+            && !self.reasons.contains_key(id)
+            && !self.active.contains_key(id)
+            && latest["status"] == "completed"
+            && latest["id"] == prediction.source_turn_id)
+            .then_some(prediction)
+    }
+
+    fn remember_suggestion(&mut self, value: Prediction) -> Option<&Prediction> {
+        let id = &value.thread_id;
+        // 未订阅的会话可能没有轮次头，保留建议等首次打开时由历史校验。
+        // 已订阅的会话有更近的轮次时，迟到的回包不能替换当前建议。
+        if self
+            .active
+            .get(id)
+            .is_some_and(|turn| *turn != value.source_turn_id)
+            || self.activity.get(id).is_some_and(|activity| {
+                (activity.live || self.subscribed.contains(id))
+                    && activity.last_turn["id"]
+                        .as_str()
+                        .is_some_and(|turn| turn != value.source_turn_id)
+            })
+        {
+            return None;
+        }
+        self.predictions
+            .retain(|_, (received, _)| received.elapsed() < PREDICTION_TTL);
+        if self.predictions.len() >= 64 && !self.predictions.contains_key(id) {
+            if let Some(oldest) = self
+                .predictions
+                .iter()
+                .min_by_key(|(_, (received, _))| received)
+                .map(|(id, _)| id.clone())
+            {
+                self.predictions.remove(&oldest);
+            }
+        }
+        let id = id.clone();
+        self.predictions.insert(id.clone(), (Instant::now(), value));
+        self.suggestion(&id)
+    }
 }
 
 /// 仅缓存最后一轮的编号、状态和待答题目编号，不保存回复、工具输出或私密问题内容。
@@ -282,6 +337,18 @@ impl Bridge {
                         bridge.emit(json!({"kind":"resync"}));
                     }
                     Ok(RpcEvent::Message(epoch, message)) => bridge.receive(epoch, message).await,
+                    Ok(RpcEvent::Prediction(epoch, prediction)) => {
+                        let mut state = bridge.state.lock().await;
+                        if !bridge.rpc.connected()
+                            || state.epoch != epoch
+                            || bridge.rpc.epoch() != epoch
+                        {
+                            continue;
+                        }
+                        if let Some(prediction) = state.remember_suggestion(prediction) {
+                            bridge.emit_suggestion(prediction);
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // 请求消息被丢弃后不能继续沿用旧控制状态；清空并要求 App 重新读取。
                         bridge.reset(bridge.rpc.epoch()).await;
@@ -310,6 +377,12 @@ impl Bridge {
     }
     fn emit(&self, event: Value) {
         let _ = self.events.send(event);
+    }
+    fn emit_suggestion(&self, prediction: &Prediction) {
+        self.emit(
+            json!({"kind":"prompt-suggestion","threadId":prediction.thread_id,
+            "sourceTurnId":prediction.source_turn_id,"text":prediction.text}),
+        );
     }
     pub async fn status(&self) -> Value {
         json!({"connected":self.rpc.connected(),"version":self.rpc.version(),"pendingCount":self.state.lock().await.requests.len()})
@@ -446,8 +519,9 @@ impl Bridge {
             return;
         }
         if method == "account/rateLimits/updated" || method == "account/updated" {
-            #[cfg(any(windows, target_os = "macos"))]
             if method == "account/updated" {
+                state.predictions.clear();
+                #[cfg(any(windows, target_os = "macos"))]
                 self.account_change.send_replace(());
             }
             self.codex_info_revision.fetch_add(1, Ordering::SeqCst);
@@ -468,6 +542,11 @@ impl Bridge {
             }
         }
         let mut control_changed = false;
+        if matches!(method, "thread/archived" | "thread/closed" | "turn/started") {
+            if let Some(id) = params["threadId"].as_str() {
+                state.predictions.remove(id);
+            }
+        }
         if method == "thread/started" {
             if let Some(id) = params["thread"]["id"].as_str() {
                 // 桌面接入已有历史时，手机可能还停留在旧只读快照；能力变化需重新读取详情。
@@ -515,6 +594,16 @@ impl Bridge {
                 state.active.remove(thread_id);
             }
         }
+        // 回包若早于同轮的完成通知，先让手机推进轮次，再投递暂存的建议。
+        let ready = if method == "turn/completed" {
+            params["threadId"]
+                .as_str()
+                .and_then(|id| state.suggestion(id))
+                .filter(|prediction| params["turn"]["id"] == prediction.source_turn_id)
+                .cloned()
+        } else {
+            None
+        };
         drop(state);
         if control_changed {
             self.emit(json!({"kind":"resync"}));
@@ -527,6 +616,9 @@ impl Bridge {
                 params.clone()
             };
             self.emit(json!({"kind":"protocol","method":method,"params":public}));
+        }
+        if let Some(prediction) = ready {
+            self.emit_suggestion(&prediction);
         }
     }
 
@@ -596,6 +688,9 @@ impl Bridge {
                 }
             }
             state.subscribed.retain(|id| loaded.contains(id));
+            state.predictions.retain(|id, (received, _)| {
+                loaded.contains(id) && received.elapsed() < PREDICTION_TTL
+            });
             state.active.retain(|id, _| loaded.contains(id));
             state.settings.retain(|id, _| loaded.contains(id));
             let vanished: Vec<_> = state
@@ -1335,9 +1430,22 @@ impl Bridge {
                 }
             }
         }
-        Ok(
-            json!({"thread":self.normalize(&thread).await,"turns":page["data"],"nextCursor":page["nextCursor"],"requests":requests}),
-        )
+        let mut detail = json!({"thread":self.normalize(&thread).await,"turns":page["data"],"nextCursor":page["nextCursor"],"requests":requests});
+        if view == "timeline" {
+            // 首屏按时间正序返回，最后一轮还需与内存中刚收到的实时状态一致。
+            // 手机稍后打开或错过 SSE 时可在这里恢复，不额外请求模型。
+            let state = self.state.lock().await;
+            let latest = page["data"].as_array().and_then(|turns| turns.last());
+            let suggestion = state.suggestion(id).filter(|prediction| {
+                self.rpc.connected()
+                    && state.epoch == self.rpc.epoch()
+                    && latest.is_some_and(|turn| {
+                        turn["status"] == "completed" && turn["id"] == prediction.source_turn_id
+                    })
+            });
+            detail["promptSuggestion"] = json!(suggestion);
+        }
+        Ok(detail)
     }
     pub async fn create(&self, project_id: Option<&str>) -> Result<Value> {
         self.create_with_settings(project_id, Value::Null).await
@@ -2033,6 +2141,7 @@ fn is_notification(method: &str) -> bool {
         "thread/settings/updated",
         "thread/name/updated",
         "thread/archived",
+        "thread/closed",
         "thread/unarchived",
         "turn/started",
         "turn/completed",
@@ -2111,6 +2220,57 @@ mod tests {
     use super::*;
     use crate::rpc::test_support;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn early_prediction_waits_for_completion_and_expires_with_the_connection() {
+        let (rpc, _, _, server) = test_support::mock(|_, _| Value::Null).await;
+        let bridge = Bridge::new(rpc.clone());
+        let epoch = rpc.epoch();
+        let mut events = bridge.subscribe();
+        bridge.state.lock().await.loaded.insert("thread".into());
+        bridge
+            .receive(
+                epoch,
+                json!({"method":"turn/started","params":{
+                    "threadId":"thread","turn":{"id":"turn","status":"inProgress"}
+                }}),
+            )
+            .await;
+        assert_eq!(events.recv().await.unwrap()["method"], "turn/started");
+        let value = Prediction {
+            thread_id: "thread".into(),
+            source_turn_id: "turn".into(),
+            text: "继续".into(),
+        };
+        // 模拟桌面连接先收到回包，手机连接稍后才收到完成事件。
+        assert!(bridge
+            .state
+            .lock()
+            .await
+            .remember_suggestion(value.clone())
+            .is_none());
+        bridge
+            .receive(
+                epoch,
+                json!({"method":"turn/completed","params":{
+                    "threadId":"thread","turn":{"id":"turn","status":"completed"}
+                }}),
+            )
+            .await;
+        assert_eq!(events.recv().await.unwrap()["method"], "turn/completed");
+        assert_eq!(events.recv().await.unwrap()["kind"], "prompt-suggestion");
+        {
+            let mut state = bridge.state.lock().await;
+            assert_eq!(state.suggestion("thread"), Some(&value));
+            state.predictions.get_mut("thread").unwrap().0 -= PREDICTION_TTL;
+            assert!(state.suggestion("thread").is_none());
+            assert!(state.remember_suggestion(value).is_some());
+        }
+        bridge.reset(epoch).await;
+        assert!(bridge.state.lock().await.predictions.is_empty());
+        rpc.close();
+        server.abort();
+    }
 
     #[tokio::test]
     async fn upload_cleanup_respects_send_gate_live_turn_and_disconnect() {

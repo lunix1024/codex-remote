@@ -2,6 +2,21 @@
 .runtime/
 .env
 .env.local
+# 多端工作区里导出、复制的签名文件和本机凭据也不应随源码提交。
+.DS_Store
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.p7b
+*.p7c
+*.pem
+*.key
+*.cer
+*.crt
+*.csr
+*.udid
+key.properties
 codex-remote.json
 connection.dat
 connection-address
