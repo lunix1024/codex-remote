@@ -75,7 +75,7 @@ export struct Chat {
     if (str(this.w.selected, 'activeTurnId')) {
       return capable(this.w.selected, 'steer') ? '追加要求…' : '任务完成后发送…';
     }
-    return str(obj(this.w.selected, 'settings'), 'mode') === 'plan' ? '描述需求，先制定计划…' : '给 Codex 发送消息…';
+    return str(obj(this.w.selected, 'settings'), 'mode') === 'plan' ? '描述需求，先制定计划…' : '发送消息…';
   }
 
   private refreshChat(): void {

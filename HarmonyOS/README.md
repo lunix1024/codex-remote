@@ -1,10 +1,10 @@
-# Codex Remote · HarmonyOS
+# 会话接力 · HarmonyOS
 
-鸿蒙客户端需配合 Windows 或 Mac 上的主机程序使用。在[下载页](https://github.com/lunix1024/codex-remote/releases/latest)选择「主机」一栏，按[首次连接说明](../README.md#开始使用)准备电脑。手机连接页底部的「开源项目」也能直接打开仓库。
+「会话接力」是[本开源项目](https://github.com/lunix1024/codex-remote)的鸿蒙客户端，需配合 Windows 或 Mac 上的主机程序使用。在[下载页](https://github.com/lunix1024/codex-remote/releases/latest)选择「主机」一栏，按[首次连接说明](../README.md#开始使用)准备电脑。手机连接页底部的「开源项目」也能直接打开仓库。
 
 客户端用 ArkTS 和 ArkUI 实现，面向手机和平板，直接连接仓库中的 Rust 主机。运行和构建均不依赖 Flutter、Dart 或 WebView。
 
-版本号跟随仓库根目录的 [VERSION](../VERSION)。[GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 提供未签名的 Release HAP，真机安装请先阅读[安装和签名](#安装和签名)。
+版本号跟随仓库根目录的 [VERSION](../VERSION)。本分支用于华为应用市场送审。[GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 提供的是主干的 Codex Remote 未签名 HAP，真机安装请先阅读[安装和签名](#安装和签名)。
 
 已用华为 HarmonyOS 6.0.0 Release SDK 编译 Debug HAP、Release HAP 和发布用 APP。在 API 20 手机模拟器内运行 Debug HAP，使用 RemoteCommunicationKit 连接本机 Rust 主机，验证了中文消息推送、自动重连和覆盖安装后的草稿恢复。Debug HAP 已通过华为调试签名，在 API 26 鸿蒙手机上完成首次安装和覆盖升级，已验证会话列表、会话设置、Dot 和进入设置时自动读取额度。扫码识别和其他系统服务仍待真机联调。
 

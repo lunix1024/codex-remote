@@ -14,7 +14,7 @@ const { capture } = require('./capture.cjs')
 // 每种设备单独排列截图顺序，便于从目录中逐张选择，不混入调试用图片和日志。
 const devices = [
   { name: 'phone', tablet: false, size: ['1080', '1920'], density: '420',
-    scenes: ['home', 'plan', 'approval', 'preferences', 'prediction-dark'] },
+    scenes: ['home', 'plan', 'approval', 'preferences', 'prediction-dark', 'question', 'login'] },
   { name: 'tablet', tablet: true, size: ['1920', '1280'], density: '280',
     scenes: ['attachments', 'preferences', 'plan-dark', 'prediction'] }
 ]

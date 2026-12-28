@@ -84,7 +84,7 @@ export struct PrivacyPanel {
           .width(112).height(60).interpolation(ImageInterpolation.None).accessibilityLevel('no')
         Text('使用前的隐私说明').fontSize(uiText(24)).lineHeight(uiText(24) * 1.35)
           .fontWeight(FontWeight.Bold).fontColor(ink(this.dark)).margin({ top: 14 })
-        Text('在你同意前，Codex Remote 不会连接电脑。').textAlign(TextAlign.Center)
+        Text('在你同意前，应用不会连接电脑。').textAlign(TextAlign.Center)
           .fontSize(uiText(14)).lineHeight(uiText(14) * 1.5).fontColor(muted(this.dark)).margin({ top: 6 })
         this.point('连接你的电脑', '应用向你指定的电脑发送口令以验证身份。连接成功后，本机会保存主机地址和口令，供下次自动连接。')
         this.point('查看和继续会话', '消息、附件和审批决定会发送到指定电脑。开发者不提供会话中转服务。桌面软件可能将内容发送给你配置的模型或工具服务，处理地点可能在境外。')

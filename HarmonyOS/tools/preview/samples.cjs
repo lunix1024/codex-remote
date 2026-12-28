@@ -21,12 +21,15 @@ function mount(load, page, name, dark, photos) {
   w.live = true
   w.starting = false
   w.projects = [{ id: 'a', name: 'atlas-web', path: '/workspace/atlas-web' },
-    { id: 'b', name: 'codex-remote', path: '/workspace/codex-remote' }]
-  w.options = { projectCreation: true, defaults: { model: 'GPT-5', effort: 'high', approvalsReviewer: 'user' } }
+    { id: 'b', name: 'notes-app', path: '/workspace/notes-app' }]
+  // 离线演示只展示主机的默认选项，不把某个桌面产品或模型写成手机端内置服务。
+  // 正式连接时，模型名称仍由用户自己的主机提供，界面不会替换真实名称。
+  const defaultModel = '主机默认'
+  w.options = { projectCreation: true, defaults: { model: defaultModel, effort: 'high', approvalsReviewer: 'user' } }
   w.theme = dark ? 'dark' : 'light'
   // 限额、模型、项目均为虚拟主机的响应。保持字段与 Rust 公开接口一致，
   // 以便通过截图核对长标签、七天窗口、零余额和审批方式的可读性。
-  w.options.models = ['GPT-5', 'GPT-5 Mini'].map(id => ({
+  w.options.models = [defaultModel, '示例模型'].map(id => ({
     id, name: id, defaultEffort: 'medium',
     efforts: ['low', 'medium', 'high', 'xhigh', 'ultra'].map(reasoningEffort => ({ reasoningEffort }))
   }))
@@ -43,9 +46,9 @@ function mount(load, page, name, dark, photos) {
   w.threads = [
     { id: 'one', title: '优化首页加载速度', projectId: 'a', status: 'active', updatedAt: now - 60000 },
     { id: 'two', title: '升级项目依赖', projectId: 'a', activity: { pendingRequests: [{ kind: 'approval' }] }, updatedAt: now - 900000 },
-    { id: 'three', title: '完善主机切换流程', projectId: 'b', status: 'completed', updatedAt: now - 3600000 },
-    { id: 'four', title: '整理版本更新说明', projectId: 'b', activity: { pendingRequests: [{ kind: 'input' }] }, updatedAt: now - 5400000 },
-    { id: 'five', title: '修复构建失败问题', projectId: 'b', status: 'failed', updatedAt: now - 7000000 }
+    { id: 'three', title: '导出笔记时保留图片', projectId: 'b', status: 'completed', updatedAt: now - 3600000 },
+    { id: 'four', title: '给笔记加个搜索框', projectId: 'b', activity: { pendingRequests: [{ kind: 'input' }] }, updatedAt: now - 5400000 },
+    { id: 'five', title: '修复夜间模式下的标题颜色', projectId: 'b', status: 'failed', updatedAt: now - 7000000 }
   ]
   if (name === 'login' || name === 'privacy') {
     w.hosts = []
@@ -78,7 +81,7 @@ function mount(load, page, name, dark, photos) {
     w.page = 'chat'
     w.selected = {
       id: 'one', title: '优化首页加载速度', projectId: 'a', status: 'completed', managed: true, controlTarget: 'shared',
-      capabilities: { send: true, steer: true, interrupt: true }, settings: { model: 'GPT-5', effort: 'high' }
+      capabilities: { send: true, steer: true, interrupt: true }, settings: { model: defaultModel, effort: 'high' }
     }
     w.detailReady = true
     w.turns = [{
@@ -95,11 +98,11 @@ function mount(load, page, name, dark, photos) {
   if (name === 'prediction') {
     // 只预置当前会话的建议，输入框保持为空，便于核对长建议的省略和填入按钮。
     w.suggestion = { threadId: 'one', sourceTurnId: 't1',
-      text: '再测一次移动网络下的首屏加载速度，顺便对比一下优化前后的图片体积和请求数量。' }
+      text: '换成手机网络再测一次，看看首页要等多久。' }
   } else if (name === 'preferences') {
     w.page = 'settings'
     w.selected.cwd = '/workspace/atlas-web'
-    w.selected.settings = { model: 'GPT-5', effort: 'high', mode: 'plan', approvalsReviewer: 'user' }
+    w.selected.settings = { model: defaultModel, effort: 'high', mode: 'plan', approvalsReviewer: 'user' }
   } else if (name === 'plan') {
     w.selected.settings.mode = 'plan'
     w.turns[0].items = [w.turns[0].items[0], {

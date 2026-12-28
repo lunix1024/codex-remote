@@ -392,7 +392,7 @@ export struct TurnCard {
     // 留出复制按钮的完整热区，窄屏或大字模式下让整段标识换行，不写入可复制的原文。
     Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
       Text(title).fontSize(uiText(17)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark))
-        .letterSpacing(title === 'Codex' ? -0.35 : 0).margin({ right: 9 })
+        .margin({ right: 9 })
       Text('AI 生成').fontSize(uiText(13)).lineHeight(uiText(13) * 1.45).fontColor(muted(this.dark))
       if (asynchronous) {
         Text('异步消息').fontSize(uiText(12)).fontColor(muted(this.dark)).margin({ left: 9 })
@@ -406,7 +406,7 @@ export struct TurnCard {
       Row({ space: 9 }) {
         Image($r('app.media.bot')).width(30).height(27).objectFit(ImageFit.Contain)
           .interpolation(ImageInterpolation.None).accessibilityLevel('no')
-        this.generatedTitle('Codex', str(this.parts[index].item, 'delivery') === 'async')
+        this.generatedTitle('桌面助手', str(this.parts[index].item, 'delivery') === 'async')
         CopyAction({ value: this.parts[index].text, color: muted(this.dark) })
       }.width('100%')
       this.prose(index, -1)
@@ -452,7 +452,7 @@ export struct TurnCard {
             Row({ space: 9 }) {
               Image($r('app.media.bot')).width(30).height(27).objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.None).accessibilityLevel('no')
-              this.generatedTitle('Codex', false)
+              this.generatedTitle('桌面助手', false)
             }.width('100%')
             this.prose(index, j)
           }.alignItems(HorizontalAlign.Start).width('100%').margin({ bottom: 14 })

@@ -47,4 +47,4 @@ node "HarmonyOS/tools/preview/run.cjs" login home home-dark chat new tablet
 node "HarmonyOS/tools/preview/store.cjs" "target/macos/AppIcon.iconset/icon_512x512@2x.png"
 ```
 
-每次都在新建的 `.preview/run-*/store` 目录内输出手机和平板两套候选图，保持常规预览的尺寸与目录不变。脚本会核对图片格式、大小及分辨率。预览使用虚拟数据，数据只存在于离线预览入口。送审前请与发布包逐页比对，确认页面、文案、生成内容标识和已开放功能一致。
+每次都在新建的 `.preview/run-*/store` 目录内输出七张手机图和四张平板图，保持常规预览的尺寸与目录不变。手机图包含扫码连接页的「开源项目」入口和补充问答页。脚本会核对图片格式、大小及分辨率。预览使用虚拟数据，正式连接后显示电脑提供的真实项目和模型名称。送审前请与发布包逐页比对，确认页面、文案、生成内容标识和已开放功能一致。
