@@ -248,7 +248,7 @@ struct Index {
   emptyChat() {
     Column({ space: 14 }) {
       Image($r('app.media.bot')).width(52).height(46).interpolation(ImageInterpolation.None)
-      Text('Codex Remote').fontSize(uiText(24)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark()))
+      Text($r('app.string.app_name')).fontSize(uiText(24)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark()))
       Text('选择一个会话，或点击 ＋ 新建').fontSize(uiText(15)).letterSpacing(0.25).fontColor(muted(this.dark()))
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }

@@ -1,3 +1,4 @@
+import { common } from '@kit.AbilityKit';
 import { Row as Data, str, parseConnection, RemoteError } from '../network/Remote';
 import { uiText } from './Typography';
 import { pageFade } from './Motion';
@@ -134,7 +135,7 @@ export struct Access {
       str(host, 'address') === address)) {
       this.getUIContext().showAlertDialog({
         title: '连接这台电脑？',
-        message: address + '\n\nHTTP 会明文传输口令和消息。请确认设备和网络可信，公网请使用 HTTPS。',
+        message: address + '\n\nHTTP 会明文传输口令和消息。请确认设备和网络可信，建议使用 HTTPS。',
         primaryButton: { value: '取消', action: () => {} },
         secondaryButton: { value: '连接', action: () => {
           if (this.address === typed) this.connect();
@@ -170,6 +171,17 @@ export struct Access {
 
   private busy(): boolean {
     return this.w.busy || this.w.writing || this.w.picking || this.scanning || this.switching;
+  }
+
+  private async openProject(): Promise<void> {
+    // 只在用户点击时交给系统打开项目仓库。下载说明在登录前就能查看，
+    // 外链不拼接输入框中的主机地址、连接口令或任何设备信息。
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await context.openLink('https://github.com/lunix1024/codex-remote');
+    } catch (_) {
+      this.w.show('无法打开项目页，请检查浏览器设置。');
+    }
   }
 
   private current(host: Data): boolean {
@@ -521,9 +533,10 @@ export struct Access {
     Scroll() {
       Column() {
         Image($r('app.media.mark')).width(44).height(44).borderRadius(12)
-        Text('Codex Remote').fontWeight(600).fontSize(uiText(32)).lineHeight(uiText(32) * 1.25)
+        // 启动器和连接页共用应用名称。电脑端仍沿用开源项目名，提示用户按主机类型查找下载。
+        Text($r('app.string.app_name')).fontWeight(600).fontSize(uiText(32)).lineHeight(uiText(32) * 1.25)
           .fontColor(ink(this.dark)).margin({ top: 24 })
-        Text('连接你的主机，让工作继续。').fontSize(uiText(14)).lineHeight(uiText(14) * 1.43)
+        Text('先在电脑上打开主机程序，再扫描二维码。').fontSize(uiText(14)).lineHeight(uiText(14) * 1.43)
           .letterSpacing(0.25).fontColor(ink(this.dark)).margin({ top: 10, bottom: 24 })
         Primary({ caption: '扫码连接', dark: this.dark, scan: true, ready: !this.busy(),
           onTap: () => { this.scan(); } })
@@ -544,11 +557,14 @@ export struct Access {
               showClose: false, keyboardAvoidMode: SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
               onWillDisappear: () => { this.quickOpen = false; }
             })
+          Button('开源项目').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+            .fontSize(uiText(14)).fontWeight(FontWeight.Medium).accessibilityText('在浏览器打开 GitHub 开源项目')
+            .enabled(!this.busy()).onClick(() => { this.openProject(); })
           Button('隐私政策').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
             .fontSize(uiText(14)).fontWeight(FontWeight.Medium)
             .enabled(!this.busy()).onClick(() => { this.w.privacyOpen = true; })
         }.width('100%').margin({ top: 20 })
-        Text('请先在电脑上运行 Codex Remote。公网连接请使用 HTTPS 或加密 VPN。')
+        Text('在开源项目里点「下载安装」，选择 Windows 或 Mac 主机包。')
           .fontSize(uiText(12)).fontColor(muted(this.dark)).lineHeight(uiText(12) * 1.4).letterSpacing(0.25)
       }.width('100%').constraintSize({ maxWidth: 496 }).alignItems(HorizontalAlign.Start)
         .padding({ left: 28, right: 28, top: 28, bottom: 28 })

@@ -1,6 +1,8 @@
 # Codex Remote · HarmonyOS
 
-用 ArkTS 和 ArkUI 实现的独立 Stage 工程，面向手机和平板，直接连接仓库中的 Rust 主机。应用运行和构建均不依赖 Flutter、Dart 或 WebView。
+鸿蒙客户端需配合 Windows 或 Mac 上的主机程序使用。在[下载页](https://github.com/lunix1024/codex-remote/releases/latest)选择「主机」一栏，按[首次连接说明](../README.md#开始使用)准备电脑。手机连接页底部的「开源项目」也能直接打开仓库。
+
+客户端用 ArkTS 和 ArkUI 实现，面向手机和平板，直接连接仓库中的 Rust 主机。运行和构建均不依赖 Flutter、Dart 或 WebView。
 
 版本号跟随仓库根目录的 [VERSION](../VERSION)。[GitHub Releases](https://github.com/lunix1024/codex-remote/releases) 提供未签名的 Release HAP，真机安装请先阅读[安装和签名](#安装和签名)。
 
@@ -44,6 +46,10 @@
 主机和桌面桥接都需要支持预测。旧桥接可在桌面空闲时通过主机的「连接组件可更新」升级。手机不会主动请求预测，桌面没有生成建议、已有输入或附件、任务仍在执行或正在等待审批和回答时，建议条会隐藏。未采纳的建议只保存在内存中。
 
 ## 构建
+
+日常开发和 GitHub 发版使用 `main`。从主干打 `v*` 版本标签，工作流会构建并发布未签名 HAP。普通分支推送不会发布 Release。
+
+更新华为应用市场版本时，在 `harmony-store` 上合并最新的 `origin/main`，保留该分支的应用名称、界面文案和截图样例。核对 `versionCode` 高于上次送审的构建号，再构建和签名。审核链接指向 `main` 的[公开隐私政策](https://github.com/lunix1024/codex-remote/blob/main/HarmonyOS/entry/src/main/resources/rawfile/privacy.md)，更新时请核对随包正文与网页一致。
 
 在 DevEco Studio 中打开本目录。工程使用 ArkTS 1.1，目标为 HarmonyOS 6.0.0（API 20），最低配置为 5.0.5（API 17）。已登记包名 `dev.codexremote.client`，版本与图标在 [app.json5](AppScope/app.json5)。签名前核对包名、证书和团队的应用标识。
 
