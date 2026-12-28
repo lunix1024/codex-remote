@@ -5,6 +5,7 @@ import { displayModel, effortLabel, reviewerLabel } from '../services/SessionOpt
 import { capable } from '../services/Timeline';
 import { MessagePosition } from '../services/MessagePosition';
 import { Workbench } from '../services/Workbench';
+import { ThumbnailCache } from '../files/Thumbnails';
 import { TurnCard } from '../messages/TurnCard';
 import { ExecutionStatus } from '../messages/ExecutionStatus';
 import { PendingPanel } from './Panel';
@@ -41,10 +42,18 @@ export struct Chat {
   private editorFocused: boolean = false;
   private originalHost: string = '';
   private originalThread: string = '';
+  private thumbnails?: ThumbnailCache;
 
   aboutToAppear(): void {
     this.originalHost = this.w.address();
     this.originalThread = this.w.id();
+    // 会话组件按主机和会话编号独立创建。切换会话时不复用旧连接和缓存文件。
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (this.w.api) this.thumbnails = new ThumbnailCache(this.w.api, context?.cacheDir ?? '');
+  }
+
+  aboutToDisappear(): void {
+    this.thumbnails?.close();
   }
 
   // 弹层显示期间也可能被动断开、切换主机或会话。点击时重新确认身份，
@@ -256,6 +265,7 @@ export struct Chat {
         // 加载更早的页面会改变位置，此时重建受影响项，不用长段正文作为键。
         ForEach(this.w.turns, (turn: Data, index: number) => {
           TurnCard({ turn: this.w.turns[index], cwd: str(this.w.selected,'cwd'), dark: this.dark,
+            thumbnails: this.thumbnails,
             active: str(this.w.selected,'activeTurnId') === str(turn,'id'),
             executableId: index === this.w.turns.length - 1 ? this.w.plan() : '',
             onExecute: (item: Data) => this.execute(turn, item),

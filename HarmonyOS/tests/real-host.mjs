@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 
 const fixture = JSON.parse(readFileSync(0, 'utf8'))
 assert.match(fixture.link, /^http:\/\/127\.0\.0\.1:\d+\/#token=/)
@@ -85,14 +86,16 @@ class Vault {
 }
 
 const source = ['network/Protocol', 'network/Remote', 'files/Sources', 'files/Transfer', 'files/Attachments',
+  'files/Thumbnails', 'messages/TurnModel',
   'services/Timeline', 'services/Questions', 'services/Projects', 'services/SessionOptions', 'services/Workbench']
   .map(path => readFileSync(new URL('../entry/src/main/ets/' + path + '.ets', import.meta.url), 'utf8'))
   .join('\n').replace(/^(?:import|export) .* from .*$/gm, '').replace(/^@Observed\s*$/gm, '').replace(/^export /gm, '')
 // 保留真实的重连、合并刷新和草稿计时。所有断言结束后，提示条的倒计时不应阻塞退出。
 const timer = (callback, delay) => setTimeout(callback, delay).unref()
-const load = new Function('rcp', 'util', 'fs', 'Vault', 'setTimeout',
-  stripTypeScriptTypes(source) + '\nreturn { Workbench, Transfer, decisions, cacheId }')
-const { Workbench, Transfer, decisions, cacheId } = load(rcp, util, fs, Vault, timer)
+const load = new Function('rcp', 'util', 'fs', 'Vault', 'setTimeout', 'fileUri',
+  stripTypeScriptTypes(source) + '\nreturn { Workbench, Transfer, decisions, cacheId, messageParts, ThumbnailCache }')
+const { Workbench, Transfer, decisions, cacheId, messageParts, ThumbnailCache } =
+  load(rcp, util, fs, Vault, timer, { getUriFromPath: path => pathToFileURL(path).href })
 const w = new Workbench()
 const count = path => calls.filter(call => call.path === path).length
 
@@ -176,7 +179,11 @@ try {
   const mime = await new Transfer().download(w.api, local, path, false, file.size, () => {})
   assert.equal(mime, 'application/octet-stream')
   assert.deepEqual(await fs.readFile(path), expected)
-  w.attachments = [file]
+  const photoBytes = readFileSync(new URL('../../assets/brand/host-night.png', import.meta.url))
+  const photo = { id: cacheId(), name: '夜景 + 1.png', image: true, size: photoBytes.length }
+  const photoDraft = cacheDir + '/draft-' + photo.id + '.bin'
+  await fs.writeFile(photoDraft, photoBytes)
+  w.attachments = [file, photo]
   w.changeText('联调任务')
   await Promise.all([w.send(), w.send()])
   assert.equal(loseReceipt, false, w.notice)
@@ -196,6 +203,19 @@ try {
   assert.ok(JSON.stringify(input).includes(file.name))
   assert.ok(JSON.stringify(input).includes('联调任务'))
   console.log('通过附件下载与上传、双击发送、回执丢失和原操作查询')
+
+  // 按真实聊天页的解析顺序取图，验证主机回传的图片排在文档之前，且压缩预览
+  // 只保存在会话自己的目录中。退出页面时即使卡片仍然可见也要清除缓存。
+  await until(() => !existsSync(photoDraft), '发送后清理图片草稿')
+  const user = messageParts(w.turns.at(-1), w.selected.cwd).find(part => part.kind === 'user')
+  assert.deepEqual(user.files.map(source => source.name), [photo.name, file.name])
+  const thumbnails = new ThumbnailCache(w.api, cacheDir)
+  const picture = new URL(await thumbnails.acquire(user.files[0]).ready)
+  assert.equal(picture.protocol, 'file:')
+  assert.deepEqual(await fs.readFile(picture), photoBytes)
+  thumbnails.close()
+  await until(() => !existsSync(picture), '退出会话后清理缩略图')
+  console.log('通过图片与文档混合发送、历史消息解析、主机缩略图读取及缓存清理')
 
   w.changeText('追加说明')
   await w.send()

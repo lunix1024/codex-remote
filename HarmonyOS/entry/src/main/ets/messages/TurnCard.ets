@@ -2,6 +2,8 @@ import { inlineText } from './Markdown'
 import { uiText } from '../components/Typography'
 import { Row as Json, str, flag, rows, num } from '../network/Protocol'
 import { attachment, toolAttachments } from '../files/Sources'
+import { ThumbnailCache } from '../files/Thumbnails'
+import { PhotoTile } from './PhotoTile'
 import { CopyAction, RichMessage } from './RichMessage'
 import { MessagePart, PatchLine, failed, messageParts, outputText, patchLines, readable, toolDetailKey, toolStatus, toolTitle, turnDuration, turnStart } from './TurnModel'
 import { Glyph, ink, muted, accent, line as stroke, fill, good as green, bad as red, tint, action } from '../components/Palette'
@@ -20,6 +22,7 @@ function delivery(item: Json): string {
 struct FileChip {
   @Prop file: Json = {}
   @Prop dark: boolean = false
+  @Prop inStrip: boolean = false
   onOpen: (file: Json) => void = () => {}
 
   build() {
@@ -36,7 +39,8 @@ struct FileChip {
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Glyph({ icon: $r('app.media.ic_chevron'), side: 17, colorValue: muted(this.dark) })
     }
-    .width('82%').constraintSize({ maxWidth: 330 }).padding(10)
+    .width(this.inStrip ? 218 : '82%').height(this.inStrip ? 88 : undefined)
+    .constraintSize({ maxWidth: 330 }).padding(10)
     .borderRadius(13).border({ width: 1, color: stroke(this.dark) })
     .onClick(() => this.onOpen(this.file))
   }
@@ -283,6 +287,7 @@ export struct ToolRecord {
 @Component
 export struct TurnCard {
   @Prop @Watch('rebuild') turn: Json = {}
+  thumbnails?: ThumbnailCache
   @Prop @Watch('rebuild') cwd: string = ''
   @Prop dark: boolean = false
   @Prop active: boolean = false
@@ -343,9 +348,27 @@ export struct TurnCard {
   @Builder
   private user(index: number) {
     Column({ space: 6 }) {
-      ForEach(this.parts[index].files, (_file: Json, i: number) => {
-        FileChip({ file: this.parts[index].files[i], dark: this.dark, onOpen: this.onOpen })
-      }, (_file: Json, i: number) => i.toString())
+      // TurnModel 已经把图片稳定排在普通文件前面。只要首项是图，整条消息的
+      // 附件就共用一条横栏；纯文件消息和工具详情保留原来的文件名卡片。
+      if (this.parts[index].files.length && flag(this.parts[index].files[0], 'image')) {
+        Scroll() {
+          Row({ space: 8 }) {
+            ForEach(this.parts[index].files, (file: Json, i: number) => {
+              if (flag(file, 'image')) {
+                PhotoTile({ file: this.parts[index].files[i], thumbnails: this.thumbnails,
+                  dark: this.dark, onOpen: this.onOpen })
+              } else {
+                FileChip({ file: this.parts[index].files[i], inStrip: true, dark: this.dark, onOpen: this.onOpen })
+              }
+            }, (file: Json, i: number) => i.toString() + (flag(file, 'image') ? ':image' : ':file'))
+          }
+        }.width('100%').height(88).align(Alignment.Start).scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+      } else {
+        ForEach(this.parts[index].files, (_file: Json, i: number) => {
+          FileChip({ file: this.parts[index].files[i], dark: this.dark, onOpen: this.onOpen })
+        }, (_file: Json, i: number) => i.toString())
+      }
       if (this.parts[index].text) {
         Column() {
           this.prose(index, -1)

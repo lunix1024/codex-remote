@@ -1,13 +1,16 @@
 // 本文件只由离线预览脚本使用。虚拟入口直接加载编译后的 ArkUI 组件，
 // 对网络、凭据库、附件和系统 Kit 不提供运行能力，虚拟输入不会写入 entry。
+const { readFileSync } = require('node:fs')
+const { join } = require('node:path')
+
 const pages = {
   login: 'Access', privacy: 'Index', home: 'Home', projects: 'Home', hosts: 'Home', settings: 'Home',
   chat: 'Chat', prediction: 'Chat', dot: 'DotPanel', approval: 'RequestPanel', question: 'RequestPanel',
-  new: 'Session', preferences: 'Index', plan: 'Chat', attachments: 'Chat', tablet: 'Index', 'dot-preview': 'DotPanel'
+  new: 'Session', preferences: 'Index', plan: 'Chat', attachments: 'Chat', photos: 'Chat', tablet: 'Index', 'dot-preview': 'DotPanel'
 }
 
 // 此函数在预览器里运行。只构造内存工作台和虚拟事件，不能调用登录、恢复或持久化流程。
-function mount(load, page, name, dark) {
+function mount(load, page, name, dark, photos) {
   const Workbench = load('services/Workbench').Workbench
   const w = new Workbench()
   const now = Date.now()
@@ -71,7 +74,7 @@ function mount(load, page, name, dark) {
     }
   }
 
-  if (['chat', 'prediction', 'tablet', 'preferences', 'plan', 'attachments'].includes(name)) {
+  if (['chat', 'prediction', 'tablet', 'preferences', 'plan', 'attachments', 'photos'].includes(name)) {
     w.page = 'chat'
     w.selected = {
       id: 'one', title: '优化首页加载速度', projectId: 'a', status: 'completed', managed: true, controlTarget: 'shared',
@@ -102,6 +105,13 @@ function mount(load, page, name, dark) {
     w.turns[0].items = [w.turns[0].items[0], {
       id: 'plan', type: 'plan', status: 'completed',
       text: '### 首页加载优化\n\n1. 记录当前首屏加载时间，作为对照。\n2. 按照显示尺寸压缩首屏图片，保留原始素材。\n3. 延迟加载首屏以外的图片。\n\n**验收方式**\n\n用相同设备对比耗时，并检查两种主题的截图。'
+    }]
+  } else if (name === 'photos') {
+    // 前两张模拟已上传的主机文件，第三张随消息内联，均由真实的消息组件渲染。
+    const content = photos.map((photo, index) => index < 2 ?
+      { type: 'localImage', path: photo.path } : { type: 'image', name: photo.name, url: photo.url })
+    w.turns[0].items = [{
+      id: 'i1', type: 'userMessage', content: content.concat([{ type: 'text', text: '帮我看看这三张图。' }])
     }]
   } else if (name === 'attachments') {
     w.draft = '按这份标注同步调整深色模式。'
@@ -143,7 +153,7 @@ function mount(load, page, name, dark) {
 
 // CommonJS 仅用于保留编译生成的独立模块作用域和导入别名。限定可加载文件，
 // 遇到新依赖直接报错，不会回退到 Node、设备原生模块或主机服务。
-function start(factories, boot, page, name, dark) {
+function start(factories, boot, page, name, dark, photos) {
   const loaded = {
     'storage/Vault': { Vault: class Vault {} },
     // 仅预览器会装载这个内存替身，不访问正式包的用户记录或系统存储。
@@ -154,6 +164,14 @@ function start(factories, boot, page, name, dark) {
     } },
     'files/Attachments': {},
     'files/FilePreview': {},
+    'files/Thumbnails': { ThumbnailCache: class ThumbnailCache {
+      acquire(file) {
+        const photo = photos.find(item => item.path === file.path)
+        if (photo) return { path: file.path, ready: Promise.resolve(photo.url) }
+      }
+      release() {}
+      close() {}
+    } },
     // 仅模拟换行布局用的 vp 长度（LengthUnit.VP = 1），预览器不操作真实系统栏。
     '@kit.ArkUI': { LengthMetrics: { vp: value => ({ value, unit: 1 }) }, FrameCallback: class FrameCallback {} },
     '@kit.ArkTS': {},
@@ -176,7 +194,7 @@ function start(factories, boot, page, name, dark) {
     }, exports, mountIndex)
     return exports
   }
-  boot(load, page, name, dark)
+  boot(load, page, name, dark, photos)
 }
 
 function sample(modules, label, useWorkspace = false) {
@@ -188,9 +206,14 @@ function sample(modules, label, useWorkspace = false) {
       !['network/DotSession', 'network/Protocol', 'files/Sources', 'pages/Index'].includes(id)) continue
     factories.push(JSON.stringify(id) + ': function(require, exports, loadDocument) {\n' + source + '\n}')
   }
+  // 仅在预览此场景时嵌入仓库已有的三张 PNG，不访问真实主机或用户相册。
+  const photos = name === 'photos' ? ['host-day', 'host-night', 'host-logo'].map(id => ({
+    path: '/images/' + id + '.png', name: id + '.png',
+    url: 'data:image/png;base64,' + readFileSync(join(__dirname, '../../../assets/brand', id + '.png')).toString('base64')
+  })) : []
   // 同一份会话在手机和大屏显示的内容相同。大屏必须挂载完整工作台，
   // 让真实的窗口宽度判断决定是否并排展示会话列表，不能放大单独的 Chat 组件。
-  const params = [useWorkspace ? 'Index' : pages[name], name, label.endsWith('-dark')].map(value => JSON.stringify(value))
+  const params = [useWorkspace ? 'Index' : pages[name], name, label.endsWith('-dark'), photos].map(value => JSON.stringify(value))
   return '(' + start + ')({' + factories.join(',\n') + '},' + mount + ',' + params.join(',') + ');'
 }
 module.exports = { sample, pages }

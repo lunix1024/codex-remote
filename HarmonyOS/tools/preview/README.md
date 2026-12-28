@@ -27,6 +27,7 @@ node "HarmonyOS/tools/preview/run.cjs" login home home-dark chat new tablet
 | `login`、`home`、`chat`、`new` | 登录、会话列表、可写会话、新建会话 |
 | `prediction` | 空输入框上方的桌面预测预览，使用内存示例，不请求模型 |
 | `preferences`、`plan`、`attachments` | 模型与审批设置、执行计划、附件草稿 |
+| `photos` | 已发送的三张图片横向展示，前两张模拟主机预览，第三张使用内联数据 |
 | `approval`、`question` | 操作审批、补充信息 |
 | `dot`、`dot-preview` | Dot 对话、同步期间的只读预览 |
 | `projects`、`hosts`、`settings` | 项目、主机、设置 |

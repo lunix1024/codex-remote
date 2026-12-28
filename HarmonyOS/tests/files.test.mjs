@@ -11,13 +11,13 @@ const stubs = [
   'export const fs = { OpenMode: { READ_ONLY: 1 } }',
   'export const rcp = { UploadFromFile: class { constructor(path) { this.path = path } } }',
   'export const util = { generateRandomUUID: () => "1B".repeat(16) }',
-  'const fileUri = { FileUri: class { constructor(uri) { this.name = uri.split("/").pop() } } }',
+  'const fileUri = { getUriFromPath: path => "file://" + path, FileUri: class { constructor(uri) { this.name = uri.split("/").pop() } } }',
   'export const picker = {}, scanBarcode = {}, scanCore = { ScanType: { QR_CODE: 9 } }'
 ].join('\n')
 const body = stubs + '\n' + stripTypeScriptTypes(
-  ['network/Protocol', 'files/Sources', 'files/Transfer', 'files/Attachments'].map(source).join('\n'))
+  ['network/Protocol', 'files/Sources', 'files/Transfer', 'files/Attachments', 'files/Thumbnails'].map(source).join('\n'))
 const { attachment, toolAttachments, userAttachment, saveName, hostPath, uploadPath, checkReceipt, downloadPath,
-  LARGE_BYTES, Transfer, Attachments, fs, rcp, picker, scanBarcode } =
+  LARGE_BYTES, Transfer, Attachments, ThumbnailCache, fs, rcp, picker, scanBarcode } =
   await import('data:text/javascript;base64,' + Buffer.from(body).toString('base64'))
 
 test('两种桌面路径、真实文件名、行号、空格和百分号分别处理', () => {
@@ -84,7 +84,7 @@ test('只给明确确认过的主机原件附带字节数，压缩预览不借�
   assert.equal(downloadPath(path, false, LARGE_BYTES + 1), prefix + '&download=1&confirmedSize=20971521')
 })
 
-function setup() {
+function setup(contentType = 'image/png') {
   const calls = []
   const paths = []
   fs.stat = async () => ({ size: 3, isFile: () => true })
@@ -98,7 +98,7 @@ function setup() {
       },
       async get(url, target) {
         Object.assign(call, { url, target })
-        return { statusCode: 200, headers: { 'Content-Type': 'image/png' } }
+        return { statusCode: 200, headers: { 'Content-Type': contentType } }
       },
       close() { call.closed = true }
     }
@@ -107,6 +107,81 @@ function setup() {
   }
   return { calls, paths }
 }
+
+test('聊天缩略图仅向当前主机请求图片预览，相同路径共享传输，退出会话清理副本', async () => {
+  const { calls, paths } = setup()
+  const cache = new ThumbnailCache(api, '/cache')
+  const image = userAttachment({ type: 'localImage', path: '/照片/1 + 2.jpg' }, '')
+  const first = cache.acquire(image)
+  const second = cache.acquire({ ...image, name: '照片' })
+  assert.equal(first, second)
+  assert.equal(await first.ready, 'file:///cache/thumb-' + draft.id + '.bin')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, api.address + '/api/files?path=' + encodeURIComponent(image.path) + '&preview=image')
+  assert.equal(calls[0].options.headers.Cookie, 'session=private')
+  assert.equal(calls[0].options.requestConfiguration.transfer.autoRedirect, false)
+  cache.release(first)
+  cache.release(second)
+  assert.equal(cache.acquire(image), first)
+  assert.deepEqual(paths, [])
+  cache.close()
+  assert.deepEqual(paths, ['/cache/thumb-' + draft.id + '.bin'])
+  assert.equal(cache.acquire(image), undefined)
+})
+
+test('外网链接、不可用图片、内联图和普通文档不会触发主机缩略图传输', () => {
+  const { calls } = setup()
+  const cache = new ThumbnailCache(api, '/cache')
+  for (const value of ['https://example.org/private.jpg', '', 'data:image/png;base64,iVBORw0KGgo=', '/doc.txt']) {
+    assert.equal(cache.acquire(attachment(value, '')), undefined)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('缩略图在滚出屏幕后取消未完成的传输，迟到的结果不可用，重新进入时可以重试', async () => {
+  const { calls, paths } = setup()
+  const cache = new ThumbnailCache(api, '/cache')
+  const photo = attachment('/1.jpg', '')
+  const first = cache.acquire(photo)
+  const second = cache.acquire(photo)
+  cache.release(first)
+  assert.equal(calls[0].closed, undefined)
+  cache.release(second)
+  assert.equal(await first.ready, '')
+  assert.ok(paths.includes('/cache/thumb-' + draft.id + '.bin'))
+  assert.ok(await cache.acquire(photo).ready)
+  assert.equal(calls.length, 2)
+  cache.close()
+})
+
+test('主机返回非图片时清理预览，不拿文本解码或自动下载原件', async () => {
+  const { calls, paths } = setup('text/plain; charset=utf-8')
+  const cache = new ThumbnailCache(api, '/cache')
+  const item = cache.acquire(attachment('/example.png', ''))
+  assert.equal(await item.ready, '')
+  cache.release(item)
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].url.endsWith('&preview=image'))
+  assert.deepEqual(paths, ['/cache/thumb-' + draft.id + '.bin'])
+})
+
+test('超过 24 张图片时只淘汰离屏预览，仍在屏幕上的图片不重复请求', async () => {
+  const { calls, paths } = setup()
+  const cache = new ThumbnailCache(api, '/cache')
+  const photo = attachment('/first.jpg', '')
+  const visible = cache.acquire(photo)
+  await visible.ready
+  for (let i = 0; i < 24; i++) {
+    const item = cache.acquire(attachment('/' + i + '.jpg', ''))
+    await item.ready
+    cache.release(item)
+  }
+  assert.equal(paths.length, 1)
+  assert.equal(cache.acquire(photo), visible)
+  assert.equal(calls.length, 25)
+  cache.close()
+  assert.equal(paths.length, 25)
+})
 
 test('系统扫码取消静默返回，失败不暴露二维码', async () => {
   const files = new Attachments({ cacheDir: '/cache' })

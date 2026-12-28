@@ -22,6 +22,10 @@ async fn harmony_real_host() {
     let ready = app._directory.path().join("client/prediction-ready");
     let data = "仅供联调的中文文件🙂".as_bytes();
     let path = app.attachment_fixture("含 空格+中文.txt", data, data);
+    // 模拟桌面按文件名提供上传后的图片。手机侧必须通过消息中的主机路径读取预览，
+    // 不能继续依赖发送成功后已经清理的草稿副本。
+    let photo = include_bytes!("../assets/brand/host-night.png");
+    app.attachment_fixture("夜景 + 1.png", photo, photo);
     let fixture = json!({
         "link": app.ready_links.first().unwrap(),
         "file": path,
