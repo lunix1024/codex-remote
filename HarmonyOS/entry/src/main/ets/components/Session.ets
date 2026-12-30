@@ -3,7 +3,7 @@ import { Workbench } from '../services/Workbench';
 import { find, patch, settingsOf } from '../services/Timeline';
 import { projectAt, projectFor, projectLabel, directoryName, parentDirectory } from '../services/Projects';
 import { accent, fill, muted, paper, ink, Glyph, MenuItemRow, Bar, Primary } from './Palette';
-import { displayModel, effortLabel, reviewerLabel } from '../services/SessionOptions';
+import { displayModel, effortLabel, fastSelected, reviewerLabel, sessionModel } from '../services/SessionOptions';
 import { PreferenceSheet } from './PreferenceSheet';
 import { PendingPanel } from './Panel';
 import { ProjectSelector } from './ProjectSelector';
@@ -31,8 +31,10 @@ export struct Session {
     this.connection = this.w.connectionVersion;
     this.creating = this.w.page.startsWith('new') || this.w.page === 'directory';
     const defaults = patch({ 'approvalsReviewer': 'auto_review' }, obj(this.w.options, 'defaults'));
-    this.value = settingsOf(this.creating ? patch(defaults, this.w.newSettings) :
-      obj(this.w.selected, 'settings'), this.creating);
+    const initial = this.creating ? patch(defaults, this.w.newSettings) : obj(this.w.selected, 'settings');
+    // 旧主机或模型目录变更后，不能重新提交失效的本地 Fast 偏好。
+    this.value = settingsOf(initial, this.creating,
+      !this.creating || flag(sessionModel(this.w.options, initial), 'supportsFast'));
     // 从会话菜单创建默认沿用当前项目，从首页创建默认沿用列表筛选。
     this.project = this.w.id() ? str(projectFor(this.w.selected, this.w.projects), 'id') :
       (this.w.project === '__none__' ? '' : this.w.project);
@@ -89,7 +91,9 @@ export struct Session {
 
   private modelLabel(): string {
     const effort = str(this.value, 'effort');
-    return displayModel(this.w.options, str(this.value, 'model')) + (effort ? ' · ' + effortLabel(effort) : '');
+    const fast = fastSelected(this.value, sessionModel(this.w.options, this.value), true);
+    return (fast ? 'Fast · ' : '') + displayModel(this.w.options, str(this.value, 'model')) +
+      (effort ? ' · ' + effortLabel(effort) : '');
   }
 
   @Builder

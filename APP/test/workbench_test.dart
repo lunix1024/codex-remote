@@ -1519,12 +1519,14 @@ void main() {
         'threadId': 'thread-a',
         'threadSettings': {
           'model': 'desktop',
+          'fastMode': true,
           'effort': 'low',
           'approvalsReviewer': 'auto_review',
         },
       },
     });
     await waitFor(() => object(w.selected?['settings'])['model'] == 'desktop');
+    expect(object(w.selected?['settings'])['fastMode'], isTrue);
   });
   test('实时 SSE 合并多段中文回复，切到后台立即禁用写入', () async {
     await w.select('thread-a');

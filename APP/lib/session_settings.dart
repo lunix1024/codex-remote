@@ -5,6 +5,9 @@ import 'workbench.dart';
 import 'ui/theme/remote_theme.dart';
 import 'ui/motion/remote_motion.dart';
 import 'ui/components/selection_controls.dart';
+import 'ui/components/effort_slider.dart';
+
+export 'ui/components/effort_slider.dart' show effortLabel;
 
 /// 显示名只用于界面；保存、创建和请求始终使用主机返回的原始模型编号。
 /// 目录尚未加载或模型已下架时保留编号，避免用臆测的名称替换真实设置。
@@ -17,23 +20,6 @@ String modelDisplayName(Workbench w) {
   return model?['name']?.toString() ?? id;
 }
 
-/// 标签只负责翻译，协议值始终使用主机返回的原值，避免模型和强度被显示名替换。
-String effortLabel(String value) =>
-    const {
-      'none': '无',
-      'minimal': '最少',
-      'low': '轻度',
-      'medium': '中',
-      'high': '高',
-      'xhigh': '极高',
-      'max': '最高',
-      'ultra': 'Ultra',
-    }[value] ??
-    value;
-
-/// 与电脑端统一常用强度的顺序；仍需与主机目录取交集，不能给模型补造能力。
-const desktopEffortOrder = ['low', 'medium', 'high', 'xhigh', 'ultra'];
-
 String reviewerLabel(dynamic value) =>
     const {
       'auto_review': '帮我批准',
@@ -41,6 +27,11 @@ String reviewerLabel(dynamic value) =>
       'guardian_subagent': '帮我批准',
     }[value] ??
     '主机设置';
+
+/// 新建时显式关闭优先于主机默认。已有会话只显示实际回执，不能套用新建默认值。
+bool fastSelected(Json value, Json? model, {required bool creating}) =>
+    value['fastMode'] == true ||
+    (creating && value['fastMode'] == null && model?['defaultFast'] == true);
 
 /// 新建与对话编辑共用字段；模型选项和支持的强度都来自主机，不硬编码模型目录。
 class SessionSettingsFields extends StatelessWidget {
@@ -63,20 +54,10 @@ class SessionSettingsFields extends StatelessWidget {
   Widget build(BuildContext context) {
     final models = objects(options['models']);
     final model = value['model']?.toString() ?? '';
-    final current = models.where((item) => item['id'] == model).firstOrNull;
-    final availableEfforts = objects(current?['efforts'])
-        .map((item) => item['reasoningEffort'].toString())
-        .toSet();
+    final selectedModel = sessionModel(options, value);
+    final fast = fastSelected(value, selectedModel, creating: !showMode);
+    final supportsFast = selectedModel?['supportsFast'] == true;
     final effort = value['effort']?.toString() ?? '';
-    // max 不属于电脑端菜单，即使旧会话仍保存该值，也不能把它重新补成第六档。
-    // 原始设置保留在草稿中，只有用户主动选档才改变；其他未知值继续兼容显示。
-    if (effort.isNotEmpty) availableEfforts.add(effort);
-    availableEfforts.remove('max');
-    final efforts = [
-      for (final item in desktopEffortOrder)
-        if (availableEfforts.contains(item)) item,
-      ...availableEfforts.where((item) => !desktopEffortOrder.contains(item)),
-    ];
     final reviewer = value['approvalsReviewer'] == 'guardian_subagent'
         ? 'auto_review'
         : value['approvalsReviewer']?.toString() ?? '';
@@ -125,7 +106,7 @@ class SessionSettingsFields extends StatelessWidget {
           enabled: enabled,
           options: [
             if (model.isEmpty) const SelectionOption('', '主机默认'),
-            if (model.isNotEmpty && current == null)
+            if (model.isNotEmpty && selectedModel == null)
               SelectionOption(model, model, description: '当前模型，主机暂未提供目录信息'),
             for (final item in models)
               SelectionOption(
@@ -148,51 +129,40 @@ class SessionSettingsFields extends StatelessWidget {
                 next['effort'] = selected!['defaultEffort'];
               }
             }
+            // 换到不支持加速的模型时要清除旧会话上的 priority，新建草稿也不沿用它。
+            if (id != model &&
+                value['fastMode'] == true &&
+                sessionModel(options, next)?['supportsFast'] != true) {
+              next['fastMode'] = false;
+            }
             onChanged(next);
           },
         ),
-        const SizedBox(height: 24),
-        SelectionSection(
-          label: '思考强度',
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final item in [if (effort.isEmpty) '', ...efforts])
-                ChoiceChip(
-                  label: Text(item.isEmpty ? '模型默认' : effortLabel(item)),
-                  selected: item == effort,
-                  onSelected: enabled
-                      ? (_) {
-                          final next = {...value};
-                          if (item.isEmpty) {
-                            next.remove('effort');
-                          } else {
-                            next['effort'] = item;
-                          }
-                          onChanged(next);
-                        }
-                      : null,
-                  visualDensity: VisualDensity.standard,
-                  materialTapTargetSize: MaterialTapTargetSize.padded,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 8,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-            ],
+        if (selectedModel?['supportsFast'] is bool ||
+            value['fastMode'] is bool) ...[
+          const SizedBox(height: 16),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Fast 模式'),
+            subtitle: Text(
+              supportsFast || fast ? '加快响应，可能消耗更多额度。' : '当前模型不支持 Fast 模式。',
+            ),
+            value: fast,
+            // 下架的模型仍允许用户关闭已有的 Fast，不能再主动开启。
+            onChanged: enabled && (supportsFast || fast)
+                ? (on) => onChanged({...value, 'fastMode': on})
+                : null,
           ),
-        ),
-        if (effort == 'max') ...[
           const SizedBox(height: 8),
-          Text(
-            '当前会话使用旧版“最高”强度，可重新选择以上档位。',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-        ],
+        ] else
+          const SizedBox(height: 24),
+        EffortSlider(
+          model: selectedModel,
+          value: effort,
+          onChanged: enabled
+              ? (level) => onChanged({...value, 'effort': level})
+              : null,
+        ),
         const SizedBox(height: 24),
         SelectionSection(
           label: '审核权限',
@@ -231,6 +201,7 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
   if (!context.mounted || w.selected?['id'] != id) return;
   final actual = object(w.selected?['settings']);
   var draft = <String, dynamic>{
+    if (actual['fastMode'] is bool) 'fastMode': actual['fastMode'],
     for (final key in ['model', 'effort', 'approvalsReviewer', 'mode'])
       if (actual[key] is String) key: actual[key],
   };
@@ -298,7 +269,16 @@ Future<void> editSessionSettings(BuildContext context, Workbench w) async {
                         saving = true;
                         saveError = '';
                       });
-                      final saved = await w.updateSessionSettings(id, draft);
+                      // 只提交用户改过的字段。单独切换 Fast 不应重设审批策略或
+                      // 重新提交 Plan，也不能覆盖弹窗期间电脑端修改的其他设置。
+                      final changes = <String, dynamic>{
+                        for (final entry in draft.entries)
+                          if (entry.value != actual[entry.key])
+                            entry.key: entry.value,
+                      };
+                      final saved =
+                          changes.isEmpty ||
+                          await w.updateSessionSettings(id, changes);
                       if (!context.mounted) {
                         return;
                       }

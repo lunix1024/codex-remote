@@ -1126,9 +1126,13 @@ export class Workbench {
       if (action === 'settings') {
         // 主机可能根据受管策略拒绝某种审核方式。仅比较实际回执，不能把本地
         // 选择写作已生效的值，后续仍通过会话刷新取得最新设置。
-        const requested = str(settingsOf(obj(value, 'settings'), false), 'approvalsReviewer');
-        const effective = str(settingsOf(obj(result, 'settings'), false), 'approvalsReviewer');
-        if (requested && effective && requested !== effective) {
+        const changes = settingsOf(obj(value, 'settings'), false);
+        const actual = settingsOf(obj(result, 'settings'), false);
+        const requested = str(changes, 'approvalsReviewer');
+        const effective = str(actual, 'approvalsReviewer');
+        if (typeof changes['fastMode'] === 'boolean' && changes['fastMode'] !== actual['fastMode']) {
+          this.show('主机未确认所选的 Fast 模式，请查看会话设置。');
+        } else if (requested && effective && requested !== effective) {
           this.show('主机限制了审核方式，当前仍使用「' + reviewerLabel(effective) + '」。');
         } else if (str(this.selected, 'activeTurnId')) {
           this.show('设置从下一轮生效，当前审批保持原设置。');

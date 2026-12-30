@@ -895,7 +895,7 @@ class _ConversationState extends State<Conversation> {
                           ],
                           Flexible(
                             child: Text(
-                              '${modelDisplayName(w)} · $effort · $reviewer',
+                              '${settings['fastMode'] == true ? 'Fast · ' : ''}${modelDisplayName(w)} · $effort · $reviewer',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(fontSize: 13),

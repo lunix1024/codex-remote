@@ -64,8 +64,10 @@ export function capable(thread: Row, name: string): boolean {
 }
 
 // 新建会话不能指定 Plan，也不能把主机返回的其它配置（如 approvalPolicy）原样回传。
-export function settingsOf(source: Row, creating: boolean): Row {
+export function settingsOf(source: Row, creating: boolean, includeFast: boolean = true): Row {
   const result: Row = {};
+  // false 表示明确关闭，缺失才代表继承主机设置。不能通过 str 或真值判断过滤。
+  if (includeFast && typeof source['fastMode'] === 'boolean') result['fastMode'] = source['fastMode'];
   for (const key of ['model', 'effort', 'approvalsReviewer', 'mode']) {
     if (creating && key === 'mode') continue;
     const value = str(source, key);

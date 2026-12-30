@@ -179,7 +179,7 @@ export struct Chat {
     const mode = obj(this.w.selected, 'settings');
     const effort = str(mode, 'effort');
     const model = str(mode, 'model');
-    return (model ? displayModel(this.w.options, model) : '模型设置') +
+    return (flag(mode, 'fastMode') ? 'Fast · ' : '') + (model ? displayModel(this.w.options, model) : '模型设置') +
       ' · ' + (effort ? effortLabel(effort) : '默认') + ' · ' + reviewerLabel(str(mode, 'approvalsReviewer'));
   }
 

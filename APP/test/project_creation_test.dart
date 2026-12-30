@@ -142,6 +142,31 @@ void main() {
     await tap(tester, '打开');
   }
 
+  testWidgets(
+    '新建继承主机 Fast 默认，明确关闭后记住选择',
+    (tester) async {
+      w.sessionOptions['models'] = [
+        {'id': 'fixture', 'supportsFast': true, 'defaultFast': true},
+      ];
+      await mount(tester, fullPage: true);
+      await tap(tester, 'Fast · fixture');
+      expect(
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        isTrue,
+      );
+      await tap(tester, 'Fast 模式');
+      await tap(tester, '保存设置');
+      expect(w.newSettings.containsKey('fastMode'), isFalse);
+      await tap(tester, '开始会话');
+      expect(host.writes.single['settings']['fastMode'], isFalse);
+      expect(w.newSettings['fastMode'], isFalse);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
+  );
+
   testWidgets('独立页面选择无项目、保存偏好并且仅在创建成功后返回 true', (tester) async {
     w.newSettings = {
       'model': 'fixture',

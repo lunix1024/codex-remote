@@ -259,11 +259,10 @@ class _NewThreadSheetState extends State<NewThreadSheet> {
 
   String get _modelSummary {
     final id = _settings['model']?.toString() ?? '';
-    final model = objects(w.sessionOptions['models'])
-        .where((m) => m['id'] == id)
-        .firstOrNull;
+    final model = sessionModel(w.sessionOptions, _settings);
     final effort = _settings['effort']?.toString() ?? '';
     return [
+      if (fastSelected(_settings, model, creating: true)) 'Fast',
       if (id.isEmpty) '主机默认' else model?['name']?.toString() ?? id,
       if (effort.isNotEmpty) effortLabel(effort),
     ].join(' · ');

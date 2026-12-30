@@ -13,6 +13,14 @@ import 'dot_session.dart';
 import 'outgoing_attachment.dart';
 import 'thread_activity.dart';
 
+/// 只有未指定模型时才查主机默认项。已下架的编号不能借用其他模型的 Fast 能力。
+Json? sessionModel(Json options, Json settings) {
+  final id = settings['model']?.toString() ?? '';
+  return objects(options['models'])
+      .where((m) => id.isEmpty ? m['isDefault'] == true : m['id'] == id)
+      .firstOrNull;
+}
+
 String statusLabel(dynamic value) {
   final type = value is Map ? value['type'] : value;
   return const {
@@ -811,7 +819,7 @@ class Workbench extends ChangeNotifier {
     ]);
   }
 
-  /// 目录按当前主机读取，普通设置只记住三个公开字段，不保存主机 config 或凭据。
+  /// 目录按当前主机读取，普通设置只记住公开字段，不保存主机 config 或凭据。
   Future<void> loadSessionOptions() async {
     if (!ready || loadingOptions || sessionOptions.isNotEmpty) return;
     final session = _session;
@@ -830,6 +838,10 @@ class Workbench extends ChangeNotifier {
         /* 损坏的偏好回退到主机默认。 */
       }
       newSettings = {...object(result['defaults']), ...saved};
+      // 主机降级或目录变化后，不能把旧的加速偏好带给不再支持它的模型。
+      if (sessionModel(result, newSettings)?['supportsFast'] != true) {
+        newSettings.remove('fastMode');
+      }
     } finally {
       if (session == _session) {
         loadingOptions = false;
@@ -853,9 +865,12 @@ class Workbench extends ChangeNotifier {
       _settingsRevision++;
       final actual = object(result['settings']);
       notice =
-          settings['approvalsReviewer'] != null &&
-              actual['approvalsReviewer'] != null &&
-              settings['approvalsReviewer'] != actual['approvalsReviewer']
+          settings.containsKey('fastMode') &&
+              settings['fastMode'] != actual['fastMode']
+          ? '主机未确认所选的 Fast 模式，请查看会话设置。'
+          : settings['approvalsReviewer'] != null &&
+                actual['approvalsReviewer'] != null &&
+                settings['approvalsReviewer'] != actual['approvalsReviewer']
           ? '主机限制了所选审核模式，当前仍使用${actual['approvalsReviewer'] == 'user' ? '请求批准' : '主机返回的审核模式'}。'
           : active
           ? '设置已保存，从下一轮对话生效；当前审批保持原设置。'
@@ -2066,6 +2081,7 @@ class Workbench extends ChangeNotifier {
           for (final key in [
             'model',
             'effort',
+            'fastMode',
             'approvalsReviewer',
             'approvalPolicy',
             'mode',
