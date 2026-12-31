@@ -201,6 +201,8 @@ void main() {
           .join(' | '),
     );
     expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.text('下载原件'), findsOneWidget);
+    expect(find.text('下载'), findsNothing);
     expect(find.text('图片格式无法识别'), findsNothing);
     expect(tester.takeException(), isNull);
   }
@@ -220,7 +222,7 @@ void main() {
     expect(find.textContaining('压缩预览'), findsOneWidget);
     expect(previewReads, 1);
     expect(originalReads, 0);
-    await open(tester, '查看原图（1.0 MB）', keepConnection: true);
+    await open(tester, '查看原图', keepConnection: true);
     expectImage(tester);
     expect(originalReads, 1);
     expect(previewReads, 1);
@@ -249,7 +251,7 @@ void main() {
     );
     await open(tester, '大图', keepConnection: true);
     blockOriginal = Completer<void>();
-    await tester.tap(find.text('查看原图（1.0 MB）'));
+    await tester.tap(find.text('查看原图'));
     await tester.pump();
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(find.textContaining('原图 ·'), findsNothing);
@@ -362,6 +364,8 @@ void main() {
     );
     await open(tester, '文本文件');
     expect(find.text('这是主机上的中文文件内容。'), findsOneWidget);
+    expect(find.text('下载原件'), findsOneWidget);
+    expect(find.text('在浏览器中预览'), findsNothing);
     expect(tester.takeException(), isNull);
   });
   testWidgets('Markdown 图片提供可点击的图片预览入口', (tester) async {
@@ -467,6 +471,8 @@ void main() {
     expect(find.textContaining('Files mentioned by the user:'), findsNothing);
     await open(tester, '说明文件');
     expect(find.text('这是主机上的中文文件内容。'), findsOneWidget);
+    expect(find.text('下载原件'), findsOneWidget);
+    expect(find.text('在浏览器中预览'), findsNothing);
   });
   test('Markdown 文件路径剥离行号并解码一次 URL', () {
     expect(hostPath('D:/repo/main.dart:12', r'D:\repo'), r'D:\repo\main.dart');

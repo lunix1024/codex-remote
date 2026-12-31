@@ -358,7 +358,8 @@ class RemoteApi {
     String path,
     String destination, {
     int? confirmedSize,
-    void Function(double?)? onProgress,
+    int? expectedSize,
+    void Function(int received, int? total)? onProgress,
   }) async {
     final local = File(destination);
     try {
@@ -382,33 +383,50 @@ class RemoteApi {
         }
         _check(response.statusCode, error, '/api/files');
       }
+      // 代理分块响应可能省略 Content-Length。界面传入刚查询的文件大小用于展示和校验，
+      // 只有经用户明确确认的大文件才把 confirmedSize 发给主机。
+      final total = response.contentLength >= 0
+          ? response.contentLength
+          : expectedSize ?? confirmedSize;
+      if (expectedSize != null && total != expectedSize) {
+        await response.listen(null).cancel();
+        throw ApiException('文件大小已变化，请重新下载。');
+      }
       final sink = local.openWrite();
       var received = 0;
       final watch = Stopwatch()..start();
       var updated = -100;
+      Timer? pending;
+      // 合并同一时间段的网络回调，同时在停顿时补报最后收到的字节数。
+      void report() {
+        pending?.cancel();
+        pending = null;
+        updated = watch.elapsedMilliseconds;
+        onProgress?.call(received, total);
+      }
+
       try {
         await sink.addStream(
           response.timeout(const Duration(seconds: 90)).map((chunk) {
             received += chunk.length;
-            if (watch.elapsedMilliseconds - updated >= 100) {
-              updated = watch.elapsedMilliseconds;
-              onProgress?.call(
-                response.contentLength > 0
-                    ? received / response.contentLength
-                    : null,
-              );
+            final remaining = 100 - (watch.elapsedMilliseconds - updated);
+            if (remaining <= 0) {
+              report();
+            } else {
+              pending ??= Timer(Duration(milliseconds: remaining), report);
             }
             return chunk;
           }),
         );
         await sink.flush();
       } finally {
+        pending?.cancel();
         await sink.close();
       }
-      if (response.contentLength >= 0 && received != response.contentLength) {
+      if (total != null && received != total) {
         throw ApiException('下载未完成，请重试。');
       }
-      onProgress?.call(1);
+      onProgress?.call(received, received);
     } catch (_) {
       if (await local.exists()) await local.delete();
       rethrow;

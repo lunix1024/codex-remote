@@ -3124,3 +3124,95 @@ async fn managed_host_survives_desktop_loss_and_discovers_new_endpoint() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_preview_only_renews_one_snapshot_and_never_authenticates_api() {
+    let mut app = Harness::start().await;
+    let route = "/api/files/preview";
+    let bytes = format!("<!doctype html><h1>网页</h1>{}", " ".repeat(1024 * 1024));
+    let path = app.attachment_fixture("网页.HTML", bytes.as_bytes(), bytes.as_bytes());
+    let other = app.attachment_fixture("other.txt", b"other", b"other");
+    let data = json!({"path":path});
+    assert_eq!(app.post(route, "", data.clone()).await.status(), 401);
+    let cookie = app.login().await;
+    assert_eq!(
+        app.post(route, &cookie, json!({"path":other}))
+            .await
+            .status(),
+        415
+    );
+    let issue = app.post(route, &cookie, data).await;
+    assert_eq!(issue.status(), 200);
+    let ticket = issue.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ticket.len(), 43);
+    assert!(!cookie.contains(&ticket));
+    let exchange = |action: &str, token: &str| {
+        app.client
+            .post(format!("{}{route}/{action}", app.base))
+            .header("sec-fetch-site", "same-origin")
+            .body(format!("ticket={token}"))
+            .send()
+    };
+    let first = exchange("refresh", &ticket)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let access = first["access"].as_str().unwrap();
+    let refresh = first["refresh"].as_str().unwrap();
+    assert_eq!(exchange("refresh", &ticket).await.unwrap().status(), 410);
+    assert_eq!(exchange("refresh", access).await.unwrap().status(), 410);
+    assert_eq!(exchange("content", refresh).await.unwrap().status(), 410);
+    for value in [&ticket[..], access, refresh] {
+        assert_eq!(
+            app.get(
+                &app.attachment_url(&other),
+                &format!("codex_remote_session={value}")
+            )
+            .await
+            .status(),
+            401
+        );
+    }
+    let result = exchange("content", access).await.unwrap();
+    assert_eq!(result.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(result.headers()["cache-control"], "no-store");
+    let policy = result.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(policy.contains("sandbox allow-scripts") && !policy.contains("allow-same-origin"));
+    assert_eq!(result.text().await.unwrap(), bytes);
+    assert_eq!(exchange("content", access).await.unwrap().status(), 410);
+    let second = exchange("refresh", refresh)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(exchange("refresh", refresh).await.unwrap().status(), 410);
+    assert_eq!(app.backend.count("fs/readFile"), 1);
+    assert_eq!(
+        app.post("/api/logout", &cookie, json!({})).await.status(),
+        200
+    );
+    assert_eq!(
+        exchange("content", second["access"].as_str().unwrap())
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    assert_eq!(
+        exchange("refresh", second["refresh"].as_str().unwrap())
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    app.shutdown().await;
+}

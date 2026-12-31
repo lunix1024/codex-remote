@@ -1,5 +1,5 @@
 //! 附件只读通道：预览和小文件沿用 app-server；大文件经同样路径与元数据校验后分块读取。
-//! 不能依赖扩展名选择附件 MIME；HTML/SVG 等 UTF-8 内容只作为纯文本展示。
+//! 普通预览按内容识别 MIME，HTML/SVG 只显示源码。隔离的浏览器预览另行校验 HTML。
 use crate::{
     error::{AppError, Result},
     rpc::Rpc,
@@ -248,7 +248,7 @@ pub async fn download(
     }))
 }
 
-async fn read_bytes(rpc: &Rpc, requested_path: &str) -> Result<Vec<u8>> {
+pub(crate) async fn read_bytes(rpc: &Rpc, requested_path: &str) -> Result<Vec<u8>> {
     validate_path(requested_path)?;
     let epoch = rpc.epoch();
     check_epoch(rpc, epoch)?;

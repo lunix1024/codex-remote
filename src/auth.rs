@@ -9,9 +9,17 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, sync::Arc};
 use subtle::ConstantTimeEq;
-use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const EXPIRES_MS: u64 = 12 * 60 * 60 * 1000;
+// 初次打开和网页正文票据均为 10 分钟。已打开标签页可在半小时内凭独立的续期凭据换新。
+const PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
+const REFRESH_TTL: Duration = Duration::from_secs(30 * 60);
 const COOKIE: &str = "codex_remote_session";
 struct Failure {
     count: usize,
@@ -21,6 +29,17 @@ struct Failure {
 struct State {
     sessions: HashMap<String, u64>,
     failures: HashMap<String, Failure>,
+    // 浏览器只拿到一次性票据，不会得到 App 的会话令牌。两类令牌独立索引，
+    // 注销和兑现共用同一把锁，避免注销后仍能用尚未打开的链接读取文件。
+    previews: HashMap<String, Preview>,
+}
+
+struct Preview {
+    owner: String,
+    expires: Instant,
+    // 正文票据和续期凭据分开，只允许当前这一张正文票据使用一次。
+    access: Option<(String, Instant)>,
+    bytes: axum::body::Bytes,
 }
 
 /// 服务只保留口令的 scrypt 派生值。Cookie 使用独立随机令牌，并仅在内存中保存其哈希；
@@ -208,9 +227,105 @@ impl Auth {
         ))
     }
 
+    /// 只缓存点击时读取的快照，浏览器不能改传路径，也不会读到后来替换的文件。
+    pub(crate) async fn issue_preview(&self, cookie: &str, bytes: Vec<u8>) -> Result<String> {
+        let mut state = self.state.lock().await;
+        let owner = read_token(cookie)
+            .map(token_hash)
+            .filter(|id| {
+                state
+                    .sessions
+                    .get(id)
+                    .is_some_and(|expiry| *expiry >= now_ms())
+            })
+            .ok_or_else(|| AppError::new(401, "登录已失效，请重新登录。"))?;
+        let now = Instant::now();
+        state.previews.retain(|_, item| item.expires > now);
+        // 即使反复点开大文件也不无限保留快照。优先淘汰最早到期的预览。
+        while state.previews.len() >= 32
+            || state
+                .previews
+                .values()
+                .map(|item| item.bytes.len())
+                .sum::<usize>()
+                + bytes.len()
+                > 64 * 1024 * 1024
+        {
+            let Some(oldest) = state
+                .previews
+                .iter()
+                .min_by_key(|(_, item)| item.expires)
+                .map(|(key, _)| key.clone())
+            else {
+                return Err(AppError::new(413, "网页过大。"));
+            };
+            state.previews.remove(&oldest);
+        }
+        let token = random_token(32);
+        state.previews.insert(
+            token_hash(&token),
+            Preview {
+                owner,
+                expires: now + PREVIEW_TTL,
+                access: None,
+                bytes: bytes.into(),
+            },
+        );
+        Ok(token)
+    }
+
+    /// 初次打开和浏览器刷新共用原子轮换。旧链接、旧续期凭据和未用的旧正文票据同时失效。
+    /// 整个过程只移动快照的引用，不保存登录 Cookie，也不根据浏览器参数重新读磁盘。
+    pub(crate) async fn refresh_preview(&self, token: &str) -> Option<(String, String)> {
+        let mut state = self.state.lock().await;
+        let mut item = state.previews.remove(&token_hash(token))?;
+        let now = Instant::now();
+        if item.expires <= now || *state.sessions.get(&item.owner)? < now_ms() {
+            return None;
+        }
+        let access = random_token(32);
+        let refresh = random_token(32);
+        item.access = Some((token_hash(&access), now + PREVIEW_TTL));
+        item.expires = now + REFRESH_TTL;
+        state.previews.insert(token_hash(&refresh), item);
+        Some((access, refresh))
+    }
+
+    pub(crate) async fn take_preview(&self, token: &str) -> Option<axum::body::Bytes> {
+        let mut state = self.state.lock().await;
+        let State {
+            sessions, previews, ..
+        } = &mut *state;
+        let key = token_hash(token);
+        let item = previews
+            .values_mut()
+            .find(|item| item.access.as_ref().is_some_and(|(k, _)| k == &key))?;
+        let (_, expires) = item.access.take()?;
+        let now = Instant::now();
+        (expires > now && item.expires > now && *sessions.get(&item.owner)? >= now_ms())
+            .then(|| item.bytes.clone())
+    }
+
+    pub(crate) async fn expire_previews(&self) {
+        let mut state = self.state.lock().await;
+        let State {
+            sessions, previews, ..
+        } = &mut *state;
+        let now = Instant::now();
+        previews.retain(|_, item| {
+            item.expires > now
+                && sessions
+                    .get(&item.owner)
+                    .is_some_and(|expiry| *expiry >= now_ms())
+        });
+    }
+
     pub async fn logout(&self, cookie: &str) -> String {
         if let Some(token) = read_token(cookie) {
-            self.state.lock().await.sessions.remove(&token_hash(token));
+            let owner = token_hash(token);
+            let mut state = self.state.lock().await;
+            state.sessions.remove(&owner);
+            state.previews.retain(|_, preview| preview.owner != owner);
         }
         format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
     }
@@ -221,6 +336,40 @@ mod tests {
     use super::*;
     use serde_json::json;
     const PASSWORD: &str = "only-for-local-unit-tests-2026";
+
+    #[tokio::test]
+    async fn preview_expiry_and_refresh_are_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let auth = Auth::open(directory.path(), Some(PASSWORD.into()))
+            .await
+            .unwrap();
+        let cookie = auth.login("local", json!(PASSWORD), false).await.unwrap();
+        let initial = auth.issue_preview(&cookie, b"html".to_vec()).await.unwrap();
+        assert_eq!(PREVIEW_TTL.as_secs(), 600);
+        let (access, refresh) = auth.refresh_preview(&initial).await.unwrap();
+        // 直接移动到期点，无需让测试真实等待十分钟。
+        auth.state
+            .lock()
+            .await
+            .previews
+            .get_mut(&token_hash(&refresh))
+            .unwrap()
+            .access
+            .as_mut()
+            .unwrap()
+            .1 = Instant::now();
+        assert!(auth.take_preview(&access).await.is_none());
+        let (access, next) = auth.refresh_preview(&refresh).await.unwrap();
+        assert_eq!(&auth.take_preview(&access).await.unwrap()[..], b"html");
+        auth.state
+            .lock()
+            .await
+            .previews
+            .get_mut(&token_hash(&next))
+            .unwrap()
+            .expires = Instant::now();
+        assert!(auth.refresh_preview(&next).await.is_none());
+    }
 
     #[cfg(windows)]
     #[tokio::test]

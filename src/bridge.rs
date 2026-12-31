@@ -444,6 +444,29 @@ impl Bridge {
         self.require_connected()?;
         Ok(attachments::file_info(&self.rpc, path).await?.1)
     }
+    /// 浏览器能处理大于 1 MiB 的自包含网页，仍沿用普通附件的 20 MiB 读取和并发预算。
+    pub(crate) async fn browser_html(&self, path: &str) -> Result<Vec<u8>> {
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str());
+        if !extension
+            .is_some_and(|s| s.eq_ignore_ascii_case("html") || s.eq_ignore_ascii_case("htm"))
+        {
+            return Err(AppError::new(415, "浏览器预览仅支持 HTML 文件。"));
+        }
+        self.require_connected()?;
+        let _permit = self
+            .attachment_reads
+            .acquire()
+            .await
+            .map_err(|_| AppError::new(503, "附件读取服务已停止。"))?;
+        let bytes = attachments::read_bytes(&self.rpc, path).await?;
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() || bytes.starts_with(b"%PDF-")
+        {
+            return Err(AppError::new(415, "请使用 UTF-8 编码的 HTML 文件。"));
+        }
+        Ok(bytes)
+    }
     async fn read_attachment(&self, path: &str) -> Result<Attachment> {
         self.require_connected()?;
         let _permit = self

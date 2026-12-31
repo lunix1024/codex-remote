@@ -32,6 +32,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod dot_events;
+mod html_preview;
 
 /// 网关只持有一条到桌面后端的业务连接。仅原生主机入口可以启用桌面恢复。
 /// 监听器由启动入口提前绑定，确保端口冲突在打开桌面前被发现。
@@ -261,6 +262,18 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
     if !request.uri().path().starts_with("/api/") {
         return Err(AppError::new(404, "接口不存在"));
     }
+    // 只有固定的浏览器外壳和单次票据兑换不依赖登录态。二者均不使用 Cookie，
+    // 不能接收任意路径。签发票据仍在下方完整的来源、登录和附件访问检查之后。
+    match (request.method().as_str(), request.uri().path()) {
+        ("GET", "/api/files/preview") => return Ok(html_preview::viewer()),
+        ("POST", "/api/files/preview/refresh") => {
+            return html_preview::redeem(&state.auth, request, true).await
+        }
+        ("POST", "/api/files/preview/content") => {
+            return html_preview::redeem(&state.auth, request, false).await
+        }
+        _ => {}
+    }
     verify_origin(request.headers(), state.secure)?;
     let path = request.uri().path().to_string();
     let query: Value = Value::Object(
@@ -390,6 +403,12 @@ async fn dispatch(state: ApiState, peer: SocketAddr, request: Request) -> Result
                 })
                 .await?,
         ));
+    }
+    if path == "/api/files/preview" && method == "POST" {
+        let requested_path = field(&body(request).await?, "path")?;
+        let html = state.bridge.browser_html(&requested_path).await?;
+        let ticket = state.auth.issue_preview(&session_cookie, html).await?;
+        return Ok(json_response(json!({"ticket":ticket})));
     }
     if path == "/api/files/info" && method == "GET" {
         let size = state
@@ -814,13 +833,12 @@ async fn handle(
         HeaderValue::from_static("nosniff"),
     );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    // 接口响应无需执行脚本或渲染页面，意外在浏览器中打开附件也不允许加载外部资源。
-    headers.insert(
-        "content-security-policy",
-        HeaderValue::from_static(
+    // 仅隔离网页预览提供自己的 CSP。普通 API 和附件的默认策略仍禁止脚本与外部资源。
+    headers
+        .entry("content-security-policy")
+        .or_insert(HeaderValue::from_static(
             "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-        ),
-    );
+        ));
     if !headers.contains_key("cache-control") {
         headers.insert("cache-control", HeaderValue::from_static("no-store"));
     }
@@ -979,6 +997,7 @@ async fn serve(
         session_changed: Arc::new(Notify::new()),
         stopping: stopping_rx.clone(),
     };
+    let preview_auth = state.auth.clone();
     let app = Router::new().fallback(any(handle)).with_state(state);
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
@@ -996,7 +1015,10 @@ async fn serve(
         loop {
             tokio::select! {
                 _ = stopping.changed() => break,
-                _ = interval.tick() => { let _ = bridge.sync_loaded().await; }
+                _ = interval.tick() => {
+                    preview_auth.expire_previews().await;
+                    let _ = bridge.sync_loaded().await;
+                }
             }
         }
     });
