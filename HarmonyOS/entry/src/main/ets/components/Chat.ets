@@ -1,16 +1,18 @@
 import { common } from '@kit.AbilityKit';
 import { FrameCallback } from '@kit.ArkUI';
-import { Row as Data, str, obj, flag } from '../network/Remote';
+import { Row as Data, str, obj, flag, rows } from '../network/Remote';
 import { displayModel, effortLabel, reviewerLabel } from '../services/SessionOptions';
 import { capable } from '../services/Timeline';
 import { MessagePosition } from '../services/MessagePosition';
-import { Workbench } from '../services/Workbench';
+import { replyAnchor } from '../messages/TurnModel';
+import { markdown, inlineText, TextRun } from '../messages/Markdown';
+import { ReadingMark, Workbench } from '../services/Workbench';
 import { ThumbnailCache } from '../files/Thumbnails';
 import { TurnCard } from '../messages/TurnCard';
 import { ExecutionStatus } from '../messages/ExecutionStatus';
 import { PendingPanel } from './Panel';
 import { uiText } from './Typography';
-import { accent, action, muted, paper, ink, line, tint, good, bad, Glyph, MenuItemRow, stateColor } from './Palette';
+import { accent, action, muted, paper, ink, line, tint, fill, good, bad, Glyph, MenuItemRow, stateColor } from './Palette';
 
 // 工作台修改草稿后，TextArea 要到下一次布局才拿到全文。直接在点击回调里移动
 // 光标会被旧的空文本截断到 0，等该帧布局结束再操作，避免依赖固定延时。
@@ -25,6 +27,22 @@ class ComposerCaret extends FrameCallback {
   onIdle(_remaining: number): void { this.afterLayout(); }
 }
 
+interface ReadingBounds {
+  top: number;
+  height: number;
+}
+
+class SectionLink {
+  title: string;
+  target: string;
+  level: number;
+  constructor(title: string, target: string, level: number) {
+    this.title = title;
+    this.target = target;
+    this.level = level;
+  }
+}
+
 @Component
 export struct Chat {
   @ObjectLink w: Workbench;
@@ -32,6 +50,13 @@ export struct Chat {
   private readingPosition: MessagePosition = new MessagePosition();
   @State private positioned: boolean = false;
   @State private away: boolean = false;
+  @State private longReply: string = '';
+  @State private outlineOpen: boolean = false;
+  @State private sections: SectionLink[] = [];
+  private viewport: number = 0;
+  private pendingFrame: boolean = false;
+  @State private restoring: boolean = false;
+  private mounted: boolean = false;
   @Prop wide: boolean = false;
   @State private more: boolean = false;
   @State private pickingSource: boolean = false;
@@ -45,6 +70,7 @@ export struct Chat {
   private thumbnails?: ThumbnailCache;
 
   aboutToAppear(): void {
+    this.mounted = true;
     this.originalHost = this.w.address();
     this.originalThread = this.w.id();
     // 会话组件按主机和会话编号独立创建。切换会话时不复用旧连接和缓存文件。
@@ -53,6 +79,8 @@ export struct Chat {
   }
 
   aboutToDisappear(): void {
+    this.mounted = false;
+    this.restoring = false;
     this.thumbnails?.close();
   }
 
@@ -135,7 +163,214 @@ export struct Chat {
   }
 
   private measure(size: SizeOptions, content: boolean): void {
-    if (this.readingPosition.measure(Number(size.height), content, this.firstTurn())) this.positioned = true;
+    if (!content) this.viewport = Number(size.height);
+    if (!this.readingPosition.measure(Number(size.height), content, this.firstTurn())) return;
+    if (!this.positioned && !this.restoring && this.w.readingMark()) {
+      this.restoring = true;
+      this.resumeReading();
+    } else if (!this.restoring) {
+      this.positioned = true;
+      if (!this.away) this.w.readLatest();
+    }
+  }
+
+  // 矩形是窗口物理像素，Scroller 使用 vp。标题位置直接由原生排版决定，
+  // 不按字符数推算，字体缩放、横屏和长代码换行都以当前布局为准。
+  private boundsOf(id: string): ReadingBounds | undefined {
+    try {
+      const ui = this.getUIContext();
+      const component = ui.getComponentUtils().getRectangleById(id);
+      if (!component.size.height) return undefined;
+      const origin = ui.getComponentUtils().getRectangleById('chat-reader').windowOffset.y;
+      return { top: ui.px2vp(component.windowOffset.y - origin), height: ui.px2vp(component.size.height) };
+    } catch (_) {
+      // 旧消息可能已被流式快照替换，允许调用者退回滚动偏移。
+      return undefined;
+    }
+  }
+
+  private async resumeReading(): Promise<void> {
+    const mark = this.w.readingMark();
+    // 首屏只有最近几轮。按真实游标逐页补齐，停在之前读到的范围附近；
+    // 连接异常、游标未前进、用户主动滚动或离开页面时立即停止。
+    if (mark) {
+      const cursors = new Set<string>();
+      while (this.current() && this.restoring && this.w.olderCursor && this.w.detailReady &&
+        !this.w.turns.some((turn: Data) => str(turn, 'id') === mark.first) &&
+        this.w.turns.length < mark.count + 10 && !cursors.has(this.w.olderCursor)) {
+        cursors.add(this.w.olderCursor);
+        await this.w.older();
+      }
+    }
+    if (!this.mounted || !this.restoring) return;
+    this.getUIContext().postFrameCallback(new ComposerCaret(() => {
+      if (!this.mounted || !this.restoring) return;
+      this.restoring = false;
+      this.positioned = true;
+      if (!mark || this.w.address() !== this.originalHost || this.w.id() !== this.originalThread) return;
+      // 展开过的工具在重进会话后默认收起，优先恢复正文位置，再回退到轮次或绝对偏移。
+      const reply = mark.reply ? this.boundsOf(mark.reply)?.top : undefined;
+      const y = reply ?? this.boundsOf('turn:' + mark.turn)?.top;
+      const offset = y === undefined ? mark.offset : this.readingPosition.scroll.currentOffset().yOffset +
+        y + (reply === undefined ? mark.relative : mark.replyOffset);
+      if (this.readingPosition.atEnd(offset)) {
+        this.latest();
+        return;
+      }
+      this.away = true;
+      this.readingPosition.seek(offset);
+      this.scheduleReading();
+    }));
+  }
+
+  private scheduleReading(): void {
+    if (this.pendingFrame || !this.mounted) return;
+    this.pendingFrame = true;
+    this.getUIContext().postFrameCallback(new ComposerCaret(() => {
+      this.pendingFrame = false;
+      if (!this.mounted || !this.current() || !this.positioned || this.restoring) return;
+      if (this.readingPosition.atEnd(this.readingPosition.scroll.currentOffset().yOffset)) {
+        if (this.away) this.latest();
+        else this.readingPosition.reachedEnd();
+      } else {
+        this.away = true;
+        this.remember();
+      }
+    }));
+  }
+
+  // 只在滚动停止时找可见的轮次与回复。工具日志不参与遍历布局树，
+  // 不为每一段代码或每一条命令注册持续的滚动观察器。
+  private remember(): void {
+    if (!this.w.turns.length) return;
+    const mark = new ReadingMark();
+    mark.first = this.firstTurn();
+    mark.count = this.w.turns.length;
+    mark.last = this.w.readingMark()?.last ?? str(this.w.turns[mark.count - 1], 'id');
+    mark.offset = Math.max(0, this.readingPosition.scroll.currentOffset().yOffset);
+    let best = 0;
+    let reply = '';
+    for (const turn of this.w.turns) {
+      const turnId = str(turn, 'id');
+      const bounds = this.boundsOf('turn:' + turnId);
+      if (!bounds || bounds.top + bounds.height <= 0) continue;
+      const top = bounds.top;
+      if (top >= this.viewport) break;
+      if (!mark.turn || top <= 0) {
+        mark.turn = turnId;
+        mark.relative = -top;
+      }
+      for (const item of rows(turn, 'items')) {
+        if (str(item, 'type') !== 'agentMessage' || str(item, 'phase') === 'commentary') continue;
+        const id = replyAnchor(turn, item);
+        const rect = this.boundsOf(id);
+        if (!rect || rect.top >= this.viewport) continue;
+        const y = rect.top;
+        const height = rect.height;
+        const overlap = Math.min(this.viewport, y + height) - Math.max(0, y);
+        if (y <= 0 && y + height > 0) {
+          mark.reply = id;
+          mark.replyOffset = -y;
+        }
+        if (height >= this.viewport * 1.5 && overlap > best) {
+          reply = id;
+          best = overlap;
+        }
+      }
+    }
+    this.longReply = reply;
+    this.w.rememberReading(mark);
+  }
+
+  private latest(): void {
+    this.away = false;
+    this.longReply = '';
+    this.restoring = false;
+    this.positioned = true;
+    this.w.rememberReading();
+    this.readingPosition.latest();
+    this.w.readLatest();
+  }
+
+  private jumpTo(id: string): void {
+    this.outlineOpen = false;
+    if (!this.current()) return;
+    const y = this.boundsOf(id)?.top;
+    if (y === undefined) return;
+    this.readingPosition.seek(this.readingPosition.scroll.currentOffset().yOffset + y);
+    this.scheduleReading();
+  }
+
+  private showOutline(): void {
+    // 只在点开时解析一条回复，沿用渲染器的区块索引。代码里的 #、相同标题
+    // 及未闭合的代码围栏均不会导致目录与屏幕错位。
+    for (const turn of this.w.turns) {
+      for (const item of rows(turn, 'items')) {
+        if (replyAnchor(turn, item) !== this.longReply) continue;
+        const entries: SectionLink[] = [new SectionLink('回复开头', this.longReply, 1)];
+        const blocks = markdown(str(item, 'text'));
+        for (let i = 0; i < blocks.length; i++) {
+          if (blocks[i].kind !== 'heading' || blocks[i].level > 3) continue;
+          const label = inlineText(blocks[i].text).map((run: TextRun) => run.text).join('');
+          entries.push(new SectionLink(label, this.longReply + ':' + i.toString(), blocks[i].level));
+        }
+        if (entries.length === 1) this.jumpTo(this.longReply);
+        else {
+          this.sections = entries;
+          this.outlineOpen = true;
+        }
+        return;
+      }
+    }
+  }
+
+  @Builder
+  private outlineList() {
+    List() {
+      ForEach(this.sections, (entry: SectionLink) => {
+        ListItem() {
+          Text(entry.title).width('100%').constraintSize({ minHeight: 48 })
+            .fontSize(uiText(entry.level > 2 ? 14 : 16)).fontColor(ink(this.dark))
+            .padding({ left: entry.level > 2 ? 36 : 20, right: 20, top: 8, bottom: 8 })
+            .onClick(() => this.jumpTo(entry.target))
+        }
+      }, (entry: SectionLink) => entry.target)
+    }.width('100%').height('100%').padding({ bottom: 16 })
+  }
+
+  private hasNewResult(): boolean {
+    const mark = this.w.readingMark();
+    const last = this.w.turns[this.w.turns.length - 1];
+    return flag(obj(this.w.unread, this.originalThread), 'unread') ||
+      (!!mark && !!last && str(last, 'id') !== mark.last);
+  }
+
+  @Builder
+  private readingBar() {
+    Row() {
+      if (this.longReply) {
+        Button('回复目录').fontSize(uiText(14)).fontColor(muted(this.dark)).backgroundColor(Color.Transparent)
+          .height(44).onClick(() => this.showOutline())
+          .bindSheet(this.outlineOpen, this.outlineList(), {
+            height: '70%', preferType: SheetType.BOTTOM, showClose: false,
+            backgroundColor: paper(this.dark), onWillDisappear: () => { this.outlineOpen = false; }
+          })
+      }
+      Blank()
+      Row({ space: 6 }) {
+        Glyph({ icon: $r('app.media.ic_up'), colorValue: accent(this.dark), side: 16 }).rotate({ angle: 180 })
+        Text(this.hasNewResult() ? '有新消息' : '最新消息').fontSize(uiText(14)).fontColor(accent(this.dark))
+      }.height(44).padding({ right: 10, left: 10 }).accessibilityGroup(true)
+        .accessibilityText('回到最新消息').onClick(() => this.latest())
+    }.width('100%').constraintSize({ maxWidth: 720 }).padding({ left: 8, right: 12 })
+  }
+
+  // 从末尾展开过程时先暂停自动跟随，避免刚展开的第一条操作跳到屏幕上方。
+  private browseActivity(): void {
+    if (!this.current()) return;
+    this.restoring = false;
+    this.readingPosition.seek(this.readingPosition.scroll.currentOffset().yOffset);
+    this.scheduleReading();
   }
 
   private loadPrevious(): void {
@@ -225,14 +460,21 @@ export struct Chat {
   @Builder
   content() {
     Stack({ alignContent: Alignment.BottomEnd }) {
+      if (this.restoring && this.w.historyLoading) {
+        // 补历史需要往返主机，期间允许用户跳过恢复，避免慢连接下只看到空白。
+        Column() {
+          Text('正在恢复阅读位置…').fontSize(uiText(14)).fontColor(muted(this.dark))
+          Button('转到最新消息').fontSize(uiText(14)).fontColor(accent(this.dark))
+            .backgroundColor(Color.Transparent).height(44).onClick(() => this.latest())
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center).zIndex(1)
+      }
       if (!this.w.turns.length && !this.w.olderCursor) {
         // 最新一页若只有过滤掉的内部事件，仍应保留进入更早消息的按钮。
         // 加载占位与消息滚动区分别挂载，避免把转圈占位的高度当成首屏消息高度。
         Column({ space: 10 }) {
           if (!this.w.detailFailed) {
             if (this.w.detailReady) {
-              Image($r('app.media.bot')).width(44).height(40).interpolation(ImageInterpolation.None).margin({ top: 84 })
-              Text('会话已准备好，发送消息开始工作。').fontSize(uiText(15)).fontColor(muted(this.dark)).textAlign(TextAlign.Center)
+              Text('会话已准备好，发送消息开始工作。').margin({ top: 84 }).fontSize(uiText(15)).fontColor(muted(this.dark)).textAlign(TextAlign.Center)
             } else {
               LoadingProgress().width(26).height(26).color(accent(this.dark)).margin({ top: 42 })
             }
@@ -242,13 +484,6 @@ export struct Chat {
         Refresh({ refreshing: this.refreshing }) {
           this.messages()
         }.width('100%').height('100%').onRefreshing(() => this.refreshChat())
-      }
-      if (this.away) {
-        Button({ type: ButtonType.Circle }) {
-          Glyph({ icon: $r('app.media.ic_up'), colorValue: accent(this.dark), side: 21 }).rotate({ angle: 180 })
-        }.backgroundColor(paper(this.dark)).width(48).height(48).margin({ right: 16, bottom: 8 })
-          .border({ radius: 24, width: 1, color: line(this.dark) })
-          .accessibilityText('回到最新消息').onClick(() => { this.away = false; this.readingPosition.latest(); })
       }
     }.width('100%').layoutWeight(1)
   }
@@ -271,21 +506,34 @@ export struct Chat {
             onExecute: (item: Data) => this.execute(turn, item),
             onOpen: (source: Data) => { this.w.preview = source; this.w.page = 'file'; },
             onLink: (url: string) => this.link(url),
+            onBrowse: () => this.browseActivity(),
             onDetail: (item: Data) => this.w.expand(this.w.turns[index], item),
             onHistory: () => { this.w.expand(this.w.turns[index]); }
           })
         }, (item: Data, index: number) => str(item,'id') + ':' + index)
       }.width('100%').constraintSize({ maxWidth: 720 }).padding({ left: 20, right: 20, top: 16, bottom: 8 })
         .onSizeChange((_before: SizeOptions, now: SizeOptions) => this.measure(now, true))
-    }.height('100%').width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+    }.id('chat-reader').height('100%').width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     .opacity(this.positioned ? 1 : 0)
     .onSizeChange((_before: SizeOptions, now: SizeOptions) => this.measure(now, false))
     .onWillScroll((_x: number, y: number, state: ScrollState, source: ScrollSource) => {
-      if (this.readingPosition.reading(y, state, source)) this.away = true;
+      if (this.readingPosition.reading(y, state, source)) {
+        this.restoring = false;
+        this.positioned = true;
+        this.away = true;
+      }
       if (source === ScrollSource.DRAG && y !== 0) this.input.stopEditing();
     })
-    .onReachEnd(() => { this.readingPosition.reachedEnd(); this.away = false; })
+    .onScrollStop(() => this.scheduleReading())
+    .onReachEnd(() => {
+      if (!this.current() || this.restoring || !this.positioned) return;
+      this.readingPosition.reachedEnd();
+      this.w.rememberReading();
+      this.away = false;
+      this.longReply = '';
+      this.w.readLatest();
+    })
   }
 
   private openRequest(request: Data): void {
@@ -350,7 +598,6 @@ export struct Chat {
     ForEach([this.w.suggestion], (expected: Data) => {
       Button({ type: ButtonType.Normal }) {
         Row({ space: 8 }) {
-          Glyph({ icon: $r('app.media.ic_sparkles'), side: 17, colorValue: accent(this.dark) })
           // 来源只在预览中展示，填入和编辑仍使用桌面传来的原文。和建议共用一段，
           // 避免键盘弹出时多占一行，右侧「填入」始终有独立空间。
           Text() {
@@ -361,8 +608,8 @@ export struct Chat {
             .maxLines(this.compact() ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text('填入').fontColor(accent(this.dark)).fontSize(uiText(14)).fontWeight(FontWeight.Medium)
         }.width('100%')
-      }.width('100%').constraintSize({ minHeight: 48 }).borderRadius(15)
-        .backgroundColor(tint(this.dark)).padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      }.width('100%').constraintSize({ minHeight: 48 }).borderRadius(12)
+        .backgroundColor(fill(this.dark)).padding({ left: 12, right: 12, top: 8, bottom: 8 })
         .accessibilityText('填入桌面 AI 生成建议，' + str(expected, 'text'))
         .onClick(() => { this.fillHint(expected); })
     }, (_expected: Data) => this.w.hintRevision.toString())
@@ -484,7 +731,7 @@ export struct Chat {
               Button({ type: ButtonType.Circle }).width(48).height(48).backgroundColor(Color.Transparent)
                 .accessibilityText(str(this.w.selected,'activeTurnId') ? '追加指令' : '发送消息')
                 .enabled(this.ready())
-                .onClick(() => { this.away = false; this.readingPosition.latest(); this.w.send(); })
+                .onClick(() => { this.latest(); this.w.send(); })
             }.width(48).height(48)
           }.width('100%').padding({ left: 6, right: 6, bottom: 4 })
         }.width('100%').border({ width: 1, radius: 21, color: line(this.dark) }).backgroundColor(paper(this.dark))
@@ -502,6 +749,8 @@ export struct Chat {
     Column() {
       this.header()
       this.content()
+      // 独立占位，避免覆盖表格最后一列。极矮窗口优先给输入框和审批保留空间。
+      if (this.away && this.availableHeight > 275) { this.readingBar() }
       this.composer()
     }.width('100%').height('100%').backgroundColor(paper(this.dark))
       .onSizeChange((_before: SizeOptions, now: SizeOptions) => {

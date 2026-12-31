@@ -418,12 +418,6 @@ class _DotLoading extends StatelessWidget {
               textAlign: TextAlign.center,
               style: TextStyle(fontWeight: RemoteTheme.emphasis, fontSize: 17),
             ),
-            const SizedBox(height: 6),
-            Text(
-              '稍等片刻，消息会自动显示',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: colors.onSurfaceVariant, fontSize: 14),
-            ),
           ],
         ),
       ),

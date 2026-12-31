@@ -247,9 +247,10 @@ struct Index {
   @Builder
   emptyChat() {
     Column({ space: 14 }) {
-      Image($r('app.media.bot')).width(52).height(46).interpolation(ImageInterpolation.None)
-      Text($r('app.string.app_name')).fontSize(uiText(24)).fontWeight(FontWeight.Bold).fontColor(ink(this.dark()))
-      Text('选择一个会话，或点击 ＋ 新建').fontSize(uiText(15)).letterSpacing(0.25).fontColor(muted(this.dark()))
+      Text(this.w.threads.length ? '选择一个会话查看进展' : this.w.loading ? '正在加载会话…' :
+        !this.w.connected() ? '等待主机连接' : this.w.search || this.w.filter || this.w.archived ?
+          '当前条件下没有会话' : '暂无会话')
+        .fontSize(uiText(16)).fontColor(muted(this.dark()))
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
 

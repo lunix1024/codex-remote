@@ -58,7 +58,7 @@ class RequestLauncher extends StatelessWidget {
             : RequestCard(key: ValueKey(request['id']), w: w, request: current);
         if (question) {
           return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(22, 0, 22, 24),
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
             child: body,
           );
         }
@@ -278,7 +278,7 @@ class _RequestCardState extends State<RequestCard> {
         if (actions.isEmpty) const Text('此请求需要在 Codex 桌面处理，结果会自动同步。'),
         feedback,
         for (final action in actions)
-          Padding(padding: const EdgeInsets.only(top: 10), child: action),
+          Padding(padding: const EdgeInsets.only(top: 8), child: action),
         if (actions.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 12, bottom: 8),
@@ -312,7 +312,6 @@ class _RequestCardState extends State<RequestCard> {
         final body = _ApprovalDetails(
           w: w,
           params: params,
-          compact: short,
           title: command
               ? '允许运行这条命令吗？'
               : file
@@ -348,10 +347,14 @@ class _RequestCardState extends State<RequestCard> {
     return ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 52),
       child: primary
-          ? FilledButton.icon(
+          ? FilledButton(onPressed: callback, child: Text(label))
+          : response['decision'] == 'cancel'
+          ? TextButton(
               onPressed: callback,
-              icon: const Icon(Icons.check_rounded, size: 20),
-              label: Text(label),
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+              child: Text(label),
             )
           : OutlinedButton(
               onPressed: callback,
@@ -547,18 +550,15 @@ class _ApprovalDetails extends StatelessWidget {
     required this.w,
     required this.params,
     required this.title,
-    required this.compact,
   });
   final Workbench w;
   final Json params;
   final String title;
-  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final dark = scheme.brightness == Brightness.dark;
     final thread = w.selected;
     final threadName = readable(thread?['title']);
     final command = readable(params['command']);
@@ -573,85 +573,74 @@ class _ApprovalDetails extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!compact)
-          Padding(
-            padding: const EdgeInsets.only(top: 18, bottom: 16),
-            child: Image.asset(
-              dark ? 'assets/pixel/shield_dark.png' : 'assets/pixel/shield.png',
-              width: 224,
-              height: 120,
-              // 像素网格的原图为 112×60，必须显式放大才能与原型的双倍显示一致。
-              fit: BoxFit.contain,
-              filterQuality: FilterQuality.none,
-              excludeFromSemantics: true,
-            ),
-          )
-        else
-          const SizedBox(height: 14),
+        // 从请求和会话直接进入核对内容。审批前不展示带有成功含义的盾牌、对勾。
+        const SizedBox(height: 24),
         Text(
           title,
-          textAlign: TextAlign.center,
           style: theme.textTheme.titleLarge?.copyWith(
             fontWeight: RemoteTheme.emphasis,
           ),
         ),
-        TextButton(
-          style: TextButton.styleFrom(foregroundColor: scheme.onSurfaceVariant),
-          onPressed: () => Navigator.pop(context),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.chat_bubble_outline_rounded, size: 16),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  threadName.isEmpty ? '返回会话' : threadName,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            style: TextButton.styleFrom(
+              alignment: Alignment.centerLeft,
+              padding: EdgeInsets.zero,
+              foregroundColor: scheme.onSurfaceVariant,
+            ),
+            onPressed: () => Navigator.pop(context),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.chat_bubble_outline_rounded, size: 16),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    threadName.isEmpty ? '返回会话' : threadName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-              ),
-              const Icon(Icons.chevron_right_rounded, size: 18),
-            ],
+                const Icon(Icons.chevron_right_rounded, size: 18),
+              ],
+            ),
           ),
         ),
         if (command.isNotEmpty) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           _Terminal(command: command),
         ],
-        if (reason.isNotEmpty) ...[
-          const SizedBox(height: 20),
-          const Text('申请原因', style: TextStyle(fontWeight: FontWeight.w600)),
-          const SizedBox(height: 7),
+        // 运行位置要和命令一起核对。没有提供 cwd 时明确标注目录来源。
+        if (cwd.isNotEmpty || threadCwd.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text(
+            cwd.isEmpty ? '会话目录' : '执行目录',
+            style: theme.textTheme.labelLarge,
+          ),
+          const SizedBox(height: 4),
           SelectableText(
-            reason,
-            style: const TextStyle(fontSize: 15, height: 1.65),
+            cwd.isEmpty ? threadCwd : cwd,
+            style: RemoteTheme.code(14),
           ),
         ],
         for (final detail in details.entries) ...[
           const SizedBox(height: 16),
-          Text(detail.key, style: const TextStyle(fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
+          Text(detail.key, style: theme.textTheme.labelLarge),
+          const SizedBox(height: 4),
           SelectableText(readable(detail.value), style: RemoteTheme.code(14)),
         ],
-        if (cwd.isNotEmpty || threadCwd.isNotEmpty) ...[
-          const Divider(height: 32),
-          Row(
-            children: [
-              Icon(
-                Icons.folder_outlined,
-                color: scheme.onSurfaceVariant,
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: SelectableText(
-                  cwd.isEmpty ? '会话目录  $threadCwd' : cwd,
-                  style: RemoteTheme.code(14, color: scheme.onSurfaceVariant),
-                ),
-              ),
-            ],
+        if (reason.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text('申请原因', style: theme.textTheme.labelLarge),
+          const SizedBox(height: 4),
+          SelectableText(
+            reason,
+            style: const TextStyle(fontSize: 15, height: 1.5),
           ),
         ],
+        const SizedBox(height: 16),
+        const Divider(height: 1),
         // 保留原始参数供核对，例如扩展的网络限制和授权范围，避免只看摘要。
         ExpansionTile(
           tilePadding: EdgeInsets.zero,
@@ -722,7 +711,7 @@ class _Terminal extends StatelessWidget {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.all(17),
+          padding: const EdgeInsets.all(16),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [

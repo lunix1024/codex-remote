@@ -27,30 +27,15 @@ export struct EffortSlider {
     return this.levels;
   }
 
-  @Builder
-  private badge() {
-    Row({ space: 5 }) {
-      if (this.levels.length > 1 && this.levels.includes(this.current)) {
-        Row({ space: 2 }) {
-          ForEach([0, 1, 2, 3], (i: number) => {
-            Row().width(3).height(5 + i * 3).borderRadius(2).backgroundColor(accent(this.dark))
-              .opacity(i <= Math.round(3 * this.levels.indexOf(this.current) / (this.levels.length - 1)) ? 1 : 0.22)
-              .animation({ duration: 160, curve: Curve.EaseOut })
-          }, (i: number) => i.toString())
-        }.alignItems(VerticalAlign.Bottom)
-      }
-      Text(effortLabel(this.current)).fontWeight(600).fontColor(accent(this.dark))
-        .fontSize(uiText(13)).flexShrink(1).wordBreak(WordBreak.BREAK_ALL)
-    }.padding({ left: 11, right: 11, top: 5, bottom: 5 }).borderRadius(14)
-      .backgroundColor(tint(this.dark)).constraintSize({ maxWidth: '60%' })
-  }
-
   build() {
     Column() {
       Row({ space: 8 }) {
         Text('思考强度').fontSize(uiText(14)).fontColor(ink(this.dark)).fontWeight(FontWeight.Medium)
           .layoutWeight(1).letterSpacing(0.25)
-        this.badge()
+        if (this.levels.length <= 1 || this.labels().length < this.levels.length || !this.levels.includes(this.current)) {
+          Text(effortLabel(this.current)).fontWeight(600).fontColor(accent(this.dark))
+            .fontSize(uiText(14)).constraintSize({ maxWidth: '60%' }).wordBreak(WordBreak.BREAK_ALL)
+        }
       }.width('100%')
       if (this.levels.length > 1) {
         // 使用系统步进、触觉反馈和手势判定，让表单保留纵向滚动。按协议编号取值，

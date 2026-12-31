@@ -10,7 +10,7 @@ const sources = ['network/Protocol', 'services/Timeline', 'services/Questions', 
 const body = sources.map(name => readFileSync(new URL('../entry/src/main/ets/' + name + '.ets', import.meta.url), 'utf8')
   .replace(/^import .* from .*$/gm, '')).join('\n')
 const compiled = Buffer.from(stripTypeScriptTypes(body)).toString('base64')
-const { markdown, inlineText, codeRuns, attachment, downloadPath, messageParts, patchLines, outputText, failed, toolTitle, toolDetailKey, toolStatus, turnDuration, turnStart,
+const { markdown, inlineText, tableWidths, fittedWidths, codeRuns, attachment, downloadPath, messageParts, patchLines, outputText, failed, toolTitle, toolDetailKey, toolStatus, turnDuration, turnStart,
   approvalFor, questionsFor, suggestedQuestions, responseFor, Answer } = await import('data:text/javascript;base64,' + compiled)
 
 test('流式 Markdown 保留未闭合的代码和标记，闭合后恢复后续正文', () => {
@@ -287,4 +287,32 @@ test('只在同目录同终态摘要下复用工具详情，退出码错误覆�
   assert.equal(toolDetailKey({ ...full, id: '' }, '/repo'), '')
   assert.equal(toolStatus(summary), '已完成 · 退出码 0')
   assert.equal(toolStatus({ ...summary, exitCode: 1 }), '执行失败 · 退出码 1')
+})
+
+test('表格只测可见文本，窄列保留短词，宽表和大字号不强制压进一屏', () => {
+  const widths = tableWidths([['序', '内容'], ['[文](https://test.invalid/' + 'x'.repeat(200) + ')', '长'.repeat(130)]],
+    label => label.length * 14)
+  assert.deepEqual(widths, [48, 280])
+  assert.deepEqual(fittedWidths(widths, 300), [48, 252])
+  assert.deepEqual(fittedWidths(widths, 120), widths)
+  assert.deepEqual(fittedWidths([48, 80], 220), [94, 126])
+  assert.deepEqual(fittedWidths([96, 124, 160, 240], 314), [96, 124, 160, 240])
+  assert.deepEqual(tableWidths([], () => 0), [])
+})
+
+test('只合并相邻的已完成常规操作，出错、文件修改、说明和运行中的命令保持独立', () => {
+  const ok = { type: 'commandExecution', title: '读取文件', status: 'completed' }
+  const [process] = messageParts({ items: [ok, { ...ok, title: '搜索关键字' }, { ...ok, exitCode: 1 },
+    ok, ok, { type: 'agentMessage', phase: 'commentary', text: '下一步' },
+    { ...ok, type: 'fileChange' }, { ...ok, status: 'inProgress' }, ok] }, '')
+  assert.equal(process.failures, 1)
+  assert.deepEqual(process.groups.map(group => group.indexes), [[0, 1], [2], [3, 4], [5], [6], [7], [8]])
+  assert.equal(process.groups[0].title, '读取文件、搜索代码 · 2 项')
+  assert.equal(process.groups[2].title, '读取文件 · 2 次')
+})
+
+test('同轮多次追加只在首个过程标注整轮耗时', () => {
+  const action = { type: 'commandExecution', status: 'completed' }
+  const parts = messageParts({ durationMs: 12000, items: [action, { type: 'userMessage' }, action] }, '')
+  assert.deepEqual(parts.filter(p => p.kind === 'process').map(p => p.processLabel), ['用时 12 秒', '执行过程'])
 })

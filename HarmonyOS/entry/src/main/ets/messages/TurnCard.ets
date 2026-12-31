@@ -5,13 +5,13 @@ import { attachment, toolAttachments } from '../files/Sources'
 import { ThumbnailCache } from '../files/Thumbnails'
 import { PhotoTile } from './PhotoTile'
 import { CopyAction, RichMessage } from './RichMessage'
-import { MessagePart, PatchLine, failed, messageParts, outputText, patchLines, readable, toolDetailKey, toolStatus, toolTitle, turnDuration, turnStart } from './TurnModel'
+import { replyAnchor, ActivityGroup, MessagePart, PatchLine, failed, messageParts, outputText, patchLines, readable, toolDetailKey, toolStatus, toolTitle, turnStart } from './TurnModel'
 import { Glyph, ink, muted, accent, line as stroke, fill, good as green, bad as red, tint, action } from '../components/Palette'
 
 function delivery(item: Json): string {
   switch (str(item, 'localDelivery')) {
     case 'sending': return '正在追加…'
-    case 'sent': return '已追加，等待响应'
+    case 'sent': return '已追加'
     case 'unknown': return '追加结果待确认'
     case 'delivered': return '已追加'
     default: return ''
@@ -144,6 +144,7 @@ export struct ToolRecord {
   @Prop active: boolean = false
   @Prop startExpanded: boolean = false
   onOpen: (file: Json) => void = () => {}
+  onBrowse: () => void = () => {}
   onDetail: (item: Json) => void = () => {}
   @State private open: boolean = false
   @State private pending: boolean = false
@@ -188,6 +189,7 @@ export struct ToolRecord {
   }
 
   private toggle(): void {
+    this.onBrowse()
     this.open = !this.open
     this.readDetails()
     // 仅由用户展开触发延迟读取。详情按 item.id 合并，关闭或离开页面不触发新请求。
@@ -212,7 +214,9 @@ export struct ToolRecord {
     if (failed(this.item)) {
       Glyph({ icon: $r('app.media.ic_warn'), side: 18, colorValue: red(this.dark) }).accessibilityText('执行失败')
     } else if (str(this.item, 'status') === 'completed') {
-      Glyph({ icon: $r('app.media.ic_done'), side: 18, colorValue: green(this.dark) }).accessibilityText('已完成')
+      Glyph({ icon: str(this.item, 'type') === 'fileChange' ? $r('app.media.ic_file') :
+        this.open ? $r('app.media.ic_down') : $r('app.media.ic_chevron'),
+        side: 16, colorValue: muted(this.dark) }).accessibilityText('已完成')
     } else {
       Text('›_').border({ width: 1.5, color: accent(this.dark) }).borderRadius(2)
         .width(16).height(13).textAlign(TextAlign.Center).fontSize(10).fontColor(accent(this.dark))
@@ -264,16 +268,20 @@ export struct ToolRecord {
   build() {
     Column() {
       Row({ space: 8 }) {
-        // 命令和完成图标的画布略有不同，保留同一列宽，避免状态变化时摘要左右跳动。
+        // 单条成功记录用左侧展开箭头标明交互，失败和文件变更保留各自的状态图标。
         Stack() { this.statusIcon() }.width(18).margin({ right: 2 })
-        Text(toolTitle(this.item)).fontSize(uiText(14)).lineHeight(uiText(14) * 1.5).letterSpacing(0.25).fontColor(ink(this.dark))
-          .maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        Text(toolTitle(this.item)).fontSize(uiText(14)).lineHeight(uiText(14) * 1.5).letterSpacing(0.25)
+          .fontColor(failed(this.item) ? red(this.dark) :
+            str(this.item, 'status') === 'completed' && str(this.item, 'type') !== 'fileChange' ? muted(this.dark) : ink(this.dark))
+          .maxLines(this.open ? undefined : 2).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
         if (num(this.item, 'added', -1) >= 0 && num(this.item, 'removed', -1) >= 0) {
           Text('+' + str(this.item, 'added')).fontSize(uiText(13)).fontColor(green(this.dark)).fontWeight(FontWeight.Medium)
           Text('−' + str(this.item, 'removed')).fontSize(uiText(13)).fontColor(red(this.dark)).fontWeight(FontWeight.Medium)
         }
-        Glyph({ icon: this.open ? $r('app.media.ic_down') : $r('app.media.ic_chevron'),
-          side: 16, colorValue: muted(this.dark) })
+        if (failed(this.item) || str(this.item, 'status') !== 'completed' || str(this.item, 'type') === 'fileChange') {
+          Glyph({ icon: this.open ? $r('app.media.ic_down') : $r('app.media.ic_chevron'),
+            side: 16, colorValue: muted(this.dark) })
+        }
       }
       .constraintSize({ minHeight: 46 }).width('100%').onClick(() => this.toggle())
       if (this.open) {
@@ -295,6 +303,7 @@ export struct TurnCard {
   onExecute: (item: Json) => void = () => {}
   onOpen: (file: Json) => void = () => {}
   onLink: (url: string) => void = () => {}
+  onBrowse: () => void = () => {}
   onDetail: (item: Json) => void = () => {}
   onHistory: () => void = () => {}
   @State private parts: MessagePart[] = []
@@ -309,6 +318,7 @@ export struct TurnCard {
   }
 
   private toggle(id: string): void {
+    this.onBrowse()
     this.expanded = this.expanded.includes(id) ?
       this.expanded.filter((value: string) => value !== id) : this.expanded.concat([id])
   }
@@ -316,6 +326,7 @@ export struct TurnCard {
   @Builder
   private prose(index: number, activityIndex: number) {
     RichMessage({
+      anchor: this.parts[index].kind === 'assistant' ? replyAnchor(this.turn, this.parts[index].item) : '',
       source: activityIndex < 0 ? this.parts[index].text : str(this.parts[index].activity[activityIndex], 'text'),
       dark: this.dark,
       onLink: (url: string) => {
@@ -411,6 +422,7 @@ export struct TurnCard {
       }.width('100%')
       this.prose(index, -1)
     }
+    .id(replyAnchor(this.turn, this.parts[index].item))
     .width('100%').alignItems(HorizontalAlign.Start).margin({ bottom: 14 })
   }
 
@@ -434,36 +446,71 @@ export struct TurnCard {
   }
 
   @Builder
+  private activity(index: number, j: number) {
+    if (str(this.parts[index].activity[j], 'type') === 'agentMessage') {
+      Column() {
+        this.prose(index, j)
+      }.alignItems(HorizontalAlign.Start).width('100%').margin({ top: 8, bottom: 4 })
+    } else {
+      ToolRecord({
+        item: this.parts[index].activity[j], dark: this.dark, active: this.active, cwd: this.cwd,
+        onOpen: this.onOpen, onDetail: this.onDetail, onBrowse: this.onBrowse
+      })
+    }
+  }
+
+  private batchKey(index: number, start: number): string {
+    return JSON.stringify([this.parts[index].id, start, str(this.parts[index].activity[start], 'id')])
+  }
+
+  @Builder
+  private batch(index: number, group: number, key: string) {
+    Row({ space: 6 }) {
+      Glyph({ icon: this.expanded.includes(key) ? $r('app.media.ic_down') : $r('app.media.ic_chevron'),
+        side: 16, colorValue: muted(this.dark) })
+      Text(this.parts[index].groups[group].title).fontSize(uiText(14)).fontColor(muted(this.dark)).layoutWeight(1)
+    }.width('100%').constraintSize({ minHeight: 44 }).accessibilityGroup(true)
+      .onClick(() => this.toggle(key))
+    if (this.expanded.includes(key)) {
+      Column() {
+        ForEach(this.parts[index].groups[group].indexes, (j: number) => {
+          this.activity(index, j)
+        }, (j: number) => j.toString() + ':' + str(this.parts[index].activity[j], 'id'))
+      }.width('100%').padding({ left: 12 })
+    }
+  }
+
+  @Builder
   private process(index: number) {
-    // 执行中直接展现公开进展；历史轮次只保留一行时间和条数，按需构建详情。
+    // 流式说明与工具共享一次来源标识。历史段落在收起时仍可看到失败次数。
     if (!this.active) {
       Row({ space: 7 }) {
-        Text(turnDuration(this.turn) + ' · ' + this.parts[index].activity.length.toString() + ' 项活动')
-          .fontSize(uiText(14)).fontColor(muted(this.dark))
+        Text(this.parts[index].processLabel + ' · ' + this.parts[index].activity.length.toString() + ' 项活动')
+          .fontSize(uiText(14)).fontColor(muted(this.dark)).flexShrink(1)
+        if (this.parts[index].failures > 0) {
+          Text(this.parts[index].failures.toString() + ' 次操作失败').fontColor(red(this.dark)).fontSize(uiText(13))
+        }
+        Blank()
         Glyph({ icon: this.expanded.includes(this.parts[index].id) ? $r('app.media.ic_down') :
           $r('app.media.ic_chevron'), side: 16, colorValue: muted(this.dark) })
-      }
-      .width('100%').height(42).onClick(() => this.toggle(this.parts[index].id))
+      }.width('100%').constraintSize({ minHeight: 44 }).onClick(() => this.toggle(this.parts[index].id))
     }
     if (this.active || this.expanded.includes(this.parts[index].id)) {
-      ForEach(this.parts[index].activity, (tool: Json, j: number) => {
-        if (str(tool, 'type') === 'agentMessage') {
-          Column({ space: 9 }) {
-            Row({ space: 9 }) {
-              Image($r('app.media.bot')).width(30).height(27).objectFit(ImageFit.Contain)
-                .interpolation(ImageInterpolation.None).accessibilityLevel('no')
-              this.generatedTitle('Codex', false)
-            }.width('100%')
-            this.prose(index, j)
-          }.alignItems(HorizontalAlign.Start).width('100%').margin({ bottom: 14 })
+      if (this.hasCommentary(index)) {
+        Text('Codex · AI 生成').fontColor(muted(this.dark)).fontSize(uiText(13)).margin({ top: 8 })
+      }
+      ForEach(this.parts[index].groups, (group: ActivityGroup, g: number) => {
+        if (this.parts[index].groups[g].title) {
+          this.batch(index, g, this.batchKey(index, group.start))
         } else {
-          ToolRecord({
-            item: this.parts[index].activity[j], dark: this.dark, active: this.active, cwd: this.cwd,
-            onOpen: this.onOpen, onDetail: this.onDetail
-          })
+          this.activity(index, group.start)
         }
-      }, (tool: Json, j: number) => j.toString() + ':' + str(tool, 'type') + ':' + str(tool, 'id'))
+      }, (group: ActivityGroup, g: number) => g.toString() + ':' + this.batchKey(index, group.start))
     }
+  }
+
+  private hasCommentary(index: number): boolean {
+    return this.parts[index].activity.some((item: Json) => str(item, 'type') === 'agentMessage')
   }
 
   build() {
@@ -494,6 +541,7 @@ export struct TurnCard {
         Text(readable(this.turn['error'])).fontSize(uiText(14)).fontColor(red(this.dark)).copyOption(CopyOptions.LocalDevice)
       }
     }
+    .id('turn:' + str(this.turn, 'id'))
     .width('100%').alignItems(HorizontalAlign.Start).margin({ bottom: 8 })
   }
 }

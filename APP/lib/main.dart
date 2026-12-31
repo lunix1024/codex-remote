@@ -344,7 +344,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                       const BrandMark(),
                                       const SizedBox(height: 18),
                                       Text(
-                                        '选择一个会话查看进展',
+                                        _emptyWorkspaceTitle(),
                                         style: Theme.of(context)
                                             .textTheme
                                             .titleLarge,
@@ -372,6 +372,22 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  // 只有全量列表确实为空才提示创建第一个会话。搜索、归档与断线等状态不做推断。
+  String _emptyWorkspaceTitle() {
+    if (w.threads.isNotEmpty) return '选择一个会话查看进展';
+    if (w.loadingThreads) return '正在加载会话…';
+    if (!w.connected ||
+        w.threadCursor != null ||
+        w.archived ||
+        w.projectId.isNotEmpty ||
+        w.search.isNotEmpty ||
+        w.notice.isNotEmpty ||
+        w.pending('__new__') != null) {
+      return '暂无可显示的会话';
+    }
+    return '新建第一个会话';
   }
 
   /// 首页保留连接、创建结果提示，对话内再补充本次会话的待核对操作。
@@ -474,141 +490,205 @@ class _LoginPageState extends State<LoginPage> {
     if (mounted && widget.w.ready) password.clear();
   }
 
+  // 标签固定在输入框上方，粘贴长地址或切换口令显隐时不移动。读屏只在编辑框上读一次标签。
+  Widget _field(String label, TextField field) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      ExcludeSemantics(
+        child: Text(label, style: Theme.of(context).textTheme.labelLarge),
+      ),
+      const SizedBox(height: 8),
+      Semantics(label: label, child: field),
+    ],
+  );
+
+  // 安装和口令说明在两端都可以随时查看，打开帮助不会丢掉已经输入的地址和口令。
+  void _showHelp() {
+    showRemoteDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('如何连接主机'),
+        scrollable: true,
+        content: Text(
+          '在运行 Codex 的电脑上安装主机程序。Windows 打开 codex-remote.exe，Mac 打开 Codex Remote.app，等待“服务已就绪”。\n\n'
+          '${supportsConnectionScan ? '点击电脑上的二维码区域显示二维码，用手机扫码。也可以' : ''}在电脑上点击“复制连接链接”，粘贴到主机地址，自动填入访问口令。\n\n'
+          '手动输入时，可在主机的 .runtime/access.txt 查看口令。连接成功后，此设备会记住主机和口令。\n\n'
+          '连接链接包含口令，请勿分享。公网连接请使用 HTTPS 或加密 VPN。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(28),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 440),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const BrandMark(size: 44),
-                const SizedBox(height: 24),
-                Text(
-                  'Codex Remote',
-                  style: Theme.of(context).textTheme.headlineLarge
-                      ?.copyWith(fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 10),
-                const Text('连接你的主机，让工作继续。'),
-                const SizedBox(height: 24),
-                if (supportsConnectionScan) ...[
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: widget.w.loginBusy || widget.w.hostBusy
-                          ? null
-                          : () => showScanConnection(context, widget.w),
-                      icon: const Icon(Icons.qr_code_scanner),
-                      label: const Text('扫码连接'),
-                    ),
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final busy = widget.w.loginBusy || widget.w.hostBusy;
+    final connect = RemoteSwap(
+      child: Text(
+        widget.w.loginBusy ? '正在连接…' : '连接主机',
+        key: ValueKey(widget.w.loginBusy),
+      ),
+    );
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: BrandMark(size: 44),
                   ),
                   const SizedBox(height: 16),
-                  const Text('或手动输入／粘贴连接链接'),
-                ] else
-                  const Text('手动输入／粘贴连接链接'),
-                const SizedBox(height: 36),
-                // 手动登录与扫码共享同一个验证入口，键盘弹出时整页可滚动。
-                Container(
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                      color: Theme.of(context).colorScheme.outlineVariant,
+                  Text(
+                    'Codex Remote',
+                    style: theme.textTheme.headlineLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -.6,
                     ),
-                    borderRadius: BorderRadius.circular(20),
                   ),
-                  padding: const EdgeInsets.all(18),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      TextField(
-                        controller: server,
-                        enabled: !widget.w.loginBusy,
-                        keyboardType: TextInputType.url,
-                        autocorrect: false,
-                        onChanged: (_) => extractLoginLink(),
-                        decoration: const InputDecoration(
-                          labelText: '主机地址',
-                          hintText: 'http://192.168.1.100:3210',
-                          helperText: '粘贴登录链接，自动填写 Token',
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      TextField(
-                        controller: password,
-                        enabled: !widget.w.loginBusy,
-                        obscureText: hidden,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        decoration: InputDecoration(
-                          labelText: 'Token（访问口令）',
-                          helperText: '连接成功后自动记住，下次打开无需再次输入',
-                          suffixIcon: IconButton(
-                            tooltip: hidden ? '显示口令' : '隐藏口令',
-                            onPressed: () => setState(() => hidden = !hidden),
-                            icon: RemoteSwap(
-                              child: Icon(
-                                key: ValueKey(hidden),
-                                hidden
-                                    ? Icons.visibility_outlined
-                                    : Icons.visibility_off_outlined,
+                  const SizedBox(height: 32),
+                  // 有相机入口时优先扫码。Windows 直接显示表单，不留分隔线或空白占位。
+                  if (supportsConnectionScan) ...[
+                    FilledButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () => showScanConnection(context, widget.w),
+                      icon: const Icon(Icons.qr_code_scanner, size: 20),
+                      label: const Text('扫码连接'),
+                    ),
+                    const SizedBox(height: 24),
+                    // 分隔线铺满整个表单，文字在系统大字号下可换行且保持居中。
+                    Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        const Divider(height: 1),
+                        ColoredBox(
+                          color: colors.surface,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Text(
+                              '或手动连接',
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant,
                               ),
                             ),
                           ),
                         ),
-                        onSubmitted: (_) => submit(),
+                      ],
+                    ),
+                    const SizedBox(height: 24),
+                  ],
+                  _field(
+                    '主机地址',
+                    TextField(
+                      controller: server,
+                      enabled: !busy,
+                      keyboardType: TextInputType.url,
+                      textInputAction: TextInputAction.next,
+                      autocorrect: false,
+                      onChanged: (_) => extractLoginLink(),
+                      decoration: const InputDecoration(
+                        hintText: '输入地址或粘贴连接链接',
                       ),
-                      RemoteVisibility(
-                        visible: widget.w.error.isNotEmpty,
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 16),
-                          child: Text(
-                            widget.w.error,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  _field(
+                    '访问口令',
+                    TextField(
+                      controller: password,
+                      enabled: !busy,
+                      obscureText: hidden,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      decoration: InputDecoration(
+                        hintText: '粘贴链接后自动填入',
+                        suffixIcon: IconButton(
+                          tooltip: hidden ? '显示口令' : '隐藏口令',
+                          onPressed: () => setState(() => hidden = !hidden),
+                          icon: RemoteSwap(
+                            child: Icon(
+                              key: ValueKey(hidden),
+                              hidden
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
                             ),
                           ),
                         ),
                       ),
-                      const SizedBox(height: 24),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 52,
-                        child: FilledButton(
-                          onPressed: widget.w.loginBusy || widget.w.hostBusy
-                              ? null
-                              : submit,
-                          child: RemoteSwap(
-                            child: Text(
-                              widget.w.loginBusy ? '正在连接…' : '连接主机',
-                              key: ValueKey(widget.w.loginBusy),
-                            ),
-                          ),
+                      onSubmitted: (_) => submit(),
+                    ),
+                  ),
+                  RemoteVisibility(
+                    visible: widget.w.error.isNotEmpty,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          widget.w.error,
+                          style: TextStyle(color: colors.error),
                         ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  if (supportsConnectionScan)
+                    OutlinedButton(
+                      onPressed: busy ? null : submit,
+                      child: connect,
+                    )
+                  else
+                    FilledButton(
+                      onPressed: busy ? null : submit,
+                      child: connect,
+                    ),
+                  const SizedBox(height: 12),
+                  // 大字号下让帮助入口自然换行，不压缩任一按钮的可点击区域。
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    children: [
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => showHostManagement(context, widget.w),
+                        child: const Text('主机管理'),
+                      ),
+                      TextButton(
+                        onPressed: _showHelp,
+                        child: const Text('连接帮助'),
                       ),
                     ],
                   ),
-                ),
-                const SizedBox(height: 24),
-                TextButton(
-                  onPressed: widget.w.loginBusy || widget.w.hostBusy
-                      ? null
-                      : () => showHostManagement(context, widget.w),
-                  child: const Text('主机管理'),
-                ),
-                Text(
-                  '主机先运行 codex-remote.exe。口令见主机的 .runtime/access.txt。公网连接请使用 HTTPS 或加密 VPN。',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
+                  const SizedBox(height: 12),
+                  Text(
+                    '公网连接请使用 HTTPS 或加密 VPN。',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class PendingOperation extends StatelessWidget {

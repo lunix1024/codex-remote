@@ -1421,3 +1421,27 @@ test('新建项目与会话分别确认，重试创建时复用已确认的目�
   assert.equal(w.project, id)
   assert.equal(env.calls('/api/threads').at(-1).body.projectId, id)
 })
+
+test('阅读位置按主机及会话隔离，退出重进后仅在看到最新一轮时确认已读', async () => {
+  const env = laboratory()
+  const w = await env.connect()
+  const mark = { first: 'initial', turn: 'initial', last: 'initial', offset: 440, relative: 200, count: 1 }
+  w.rememberReading(mark)
+  w.selected = thread('two')
+  assert.equal(w.readingMark(), undefined)
+  w.selected = thread('one')
+  w.host = { address: B }
+  assert.equal(w.readingMark(), undefined)
+  w.host = { address: A }
+  assert.deepEqual(w.readingMark(), mark)
+  w.unread = { one: { turn: 'new', unread: true } }
+  await w.openChat(thread('one'))
+  assert.deepEqual(w.readingMark(), mark)
+  w.readLatest()
+  assert.equal(w.unread.one.unread, true)
+  w.turns = [turn('new')]
+  w.rememberReading()
+  w.readLatest()
+  assert.equal(w.unread.one.unread, false)
+  assert.equal(w.readingMark(), undefined)
+})

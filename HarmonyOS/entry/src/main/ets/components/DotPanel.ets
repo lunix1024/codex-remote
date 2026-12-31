@@ -229,7 +229,6 @@ export struct DotPanel {
         }
         Text(this.view.leased ? '正在同步 Dot 消息' : '正在连接主机')
           .fontColor(ink(this.dark)).fontWeight(FontWeight.Bold).fontSize(uiText(17))
-        Text('稍等片刻，消息会自动显示').fontColor(muted(this.dark)).fontSize(uiText(14))
       } else {
         Text('暂无可见消息').fontSize(uiText(14)).fontColor(muted(this.dark))
       }

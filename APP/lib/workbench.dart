@@ -263,6 +263,8 @@ class Workbench extends ChangeNotifier {
   int _preparation = 0;
   bool archived = false;
   String? threadCursor, turnCursor;
+  // 仅记录当前查询是否成功追加过分页，不能凭 cursor 为空区分单页和多页结束。
+  bool loadedMoreThreads = false;
   int _session = 0, _list = 0, _detail = 0, _stream = 0;
   int _projectRevision = 0;
   int _liveRevision = 0;
@@ -544,6 +546,7 @@ class Workbench extends ChangeNotifier {
       threads = [];
       projects = [];
       threadCursor = null;
+      loadedMoreThreads = false;
       status = {};
       selected = null;
       turns = [];
@@ -874,7 +877,7 @@ class Workbench extends ChangeNotifier {
           ? '主机限制了所选审核模式，当前仍使用${actual['approvalsReviewer'] == 'user' ? '请求批准' : '主机返回的审核模式'}。'
           : active
           ? '设置已保存，从下一轮对话生效；当前审批保持原设置。'
-          : '会话设置已保存。';
+          : '';
       emit();
     }
     return true;
@@ -894,6 +897,7 @@ class Workbench extends ChangeNotifier {
     if (archive != null) archived = archive;
     _list++;
     threadCursor = null;
+    loadedMoreThreads = false;
     _searchTimer?.cancel();
     _searchTimer = Timer(
       Duration(milliseconds: query != null ? 350 : 0),
@@ -935,6 +939,7 @@ class Workbench extends ChangeNotifier {
           _observeActivity(thread);
         }
         threadCursor = result['nextCursor'];
+        loadedMoreThreads = more;
       } finally {
         if (generation == _list && session == _session) {
           loadingThreads = false;

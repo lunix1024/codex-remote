@@ -50,59 +50,10 @@ class EffortSlider extends StatelessWidget {
   final String value;
   final ValueChanged<String>? onChanged;
 
-  Widget _badge(BuildContext context, String current, int index, int count) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    // 四根短柱随相对强度依次点亮，不假定所有模型都有七档。
-    final lit = index >= 0 && count > 1
-        ? 1 + (3 * index / (count - 1)).round()
-        : 0;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-      decoration: BoxDecoration(
-        color: colors.secondaryContainer,
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (lit > 0) ...[
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                for (var i = 0; i < 4; i++)
-                  AnimatedContainer(
-                    duration: RemoteMotion.duration(
-                      context,
-                      RemoteMotion.quick,
-                    ),
-                    width: 3,
-                    height: 5 + 3.0 * i,
-                    margin: const EdgeInsets.only(right: 2),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(2),
-                      color: colors.primary.withValues(
-                        alpha: i < lit ? 1 : .22,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(width: 5),
-          ],
-          Flexible(
-            child: Text(
-              effortLabel(current),
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: colors.primary,
-                fontWeight: RemoteTheme.emphasis,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  // 只显示首尾刻度时，标题旁保留当前值；共用同一个宽度判断以免两处都省略。
+  bool _compact(BuildContext context, double width, int count) =>
+      count <= 1 ||
+      width / count < MediaQuery.textScalerOf(context).scale(12) * 2.8;
 
   @override
   Widget build(BuildContext context) {
@@ -127,12 +78,22 @@ class EffortSlider extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Flexible(child: Text('思考强度', style: theme.textTheme.labelLarge)),
-            Flexible(child: _badge(context, current, index, levels.length)),
-          ],
+        LayoutBuilder(
+          builder: (context, box) => Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(child: Text('思考强度', style: theme.textTheme.labelLarge)),
+              if (index < 0 || _compact(context, box.maxWidth, levels.length))
+                Flexible(
+                  child: Text(
+                    effortLabel(current),
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: colors.primary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
         if (levels.length > 1) ...[
           Semantics(
@@ -171,9 +132,7 @@ class EffortSlider extends StatelessWidget {
           // 每个标记与轨道的对应刻度同心。空间不够时只保留端点，滑块仍逐档吸附。
           LayoutBuilder(
             builder: (context, box) {
-              final compact =
-                  box.maxWidth / levels.length <
-                  MediaQuery.textScalerOf(context).scale(12) * 2.8;
+              final compact = _compact(context, box.maxWidth, levels.length);
               final labels = compact ? [levels.first, levels.last] : levels;
               final width = (box.maxWidth / labels.length).clamp(
                 0.0,

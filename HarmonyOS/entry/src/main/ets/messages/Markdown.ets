@@ -21,6 +21,7 @@ export class MarkdownBlock {
   renderId: number = 0
   // 表头固定放第一行，列数由分隔行确认。空单元格必须保留，否则数据会错列。
   table: string[][] = []
+  columnWidths: number[] = []
   level: number = 0
 
   constructor(kind: string, text: string, label: string = '') {
@@ -301,4 +302,33 @@ export function codeRuns(text: string, label: string): TextRun[] {
   }
   if (at < text.length) runs.push(new TextRun('plain', text.slice(at)))
   return runs
+}
+
+// 按实际显示文字测量，链接的原始地址、Markdown 标记都不参与列宽计算。
+// 只有两三列时优先压缩长描述列，保留编号、状态等短列。列数多时不再均分屏宽。
+export function tableWidths(table: string[][], measure: (text: string, header: boolean) => number): number[] {
+  if (!table.length) return []
+  const widths = table[0].map(() => 48)
+  for (let row = 0; row < table.length; row++) {
+    for (let col = 0; col < widths.length; col++) {
+      if (widths[col] >= 280) continue
+      const label = inlineText(table[row][col] || '').map((run: TextRun) => run.text).join('')
+      if (!label) continue
+      const size = label.length > 120 ? 280 : Math.ceil(measure(label, row === 0)) + 18
+      if (Number.isFinite(size)) widths[col] = Math.max(widths[col], Math.min(280, size))
+    }
+  }
+  return widths
+}
+
+export function fittedWidths(widths: number[], available: number): number[] {
+  if (available <= 0 || widths.length > 3) return widths
+  const total = widths.reduce((sum: number, width: number) => sum + width, 0)
+  if (!total) return widths
+  if (total <= available) return widths.map((width: number) => width + (available - total) / widths.length)
+  // 缩窄后至少留出完整短词的位置。若连这个下限也不够，则保留自然宽度和横滑。
+  const base = widths.map((width: number) => Math.min(width, 96))
+  const min = base.reduce((sum: number, width: number) => sum + width, 0)
+  if (available < min || total === min) return widths
+  return widths.map((width: number, col: number) => base[col] + (width - base[col]) * (available - min) / (total - min))
 }

@@ -115,7 +115,7 @@ export struct ExecutionStatus {
       const type = str(items[i], 'type');
       if (type === 'reasoning' || type === 'contextCompaction') continue;
       if (type === 'agentMessage' && str(items[i], 'status') === 'inProgress') return '正在生成回复';
-      if (type === 'userMessage' && str(items[i], 'localDelivery') === 'sent') return '已追加，等待响应';
+      if (type === 'userMessage' && str(items[i], 'localDelivery') === 'sent') return '等待响应';
       if (type === 'userMessage' && str(items[i], 'localDelivery') === 'sending') return '正在追加指令';
       break;
     }
