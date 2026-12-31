@@ -105,6 +105,77 @@ async fn stop_adapter(child: &mut Child) {
     }
 }
 
+/// 使用真实内置后端验证 Fast 和新增思考强度的协议兼容性。只在临时用户目录
+/// 创建空白会话，不发起 turn/start，不依赖登录账号，也不把模型目录写到磁盘。
+#[tokio::test]
+#[ignore = "需要支持 Fast 的 Codex App；仅新建并修改隔离空会话"]
+async fn desktop_preserves_fast_and_effort_before_first_turn() {
+    let installation = desktop::check().await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join(".codex");
+    let runtime = root.path().join("runtime");
+    tokio::fs::create_dir(&home).await.unwrap();
+    tokio::fs::create_dir(&runtime).await.unwrap();
+    let mut local = start_adapter(&installation, &runtime, &home, &["app-server"]).await;
+    initialize(&mut local, "adapter_session_settings_regression")
+        .await
+        .unwrap();
+    let record = desktop::load_attached(&runtime.join("connection.json"))
+        .await
+        .unwrap();
+    let rpc = Rpc::new(record.url, record.token);
+    rpc.connect().await.unwrap();
+    let bridge = Bridge::new(rpc.clone());
+    let options = bridge.session_options().await.unwrap();
+    let models = options["models"].as_array().unwrap();
+    let model = models
+        .iter()
+        .filter(|model| model["supportsFast"] == true)
+        .max_by_key(|model| model["efforts"].as_array().map_or(0, Vec::len))
+        .expect("当前桌面离线模型目录没有支持 Fast 的模型");
+    let efforts: Vec<_> = model["efforts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["reasoningEffort"].as_str())
+        .collect();
+    eprintln!(
+        "可用模型数={}，测试模型支持的档位={efforts:?}",
+        models.len()
+    );
+    let initial = efforts.first().unwrap();
+    let created = bridge
+        .create_with_settings(
+            None,
+            json!({"model":model["id"],"fastMode":true,"effort":initial}),
+        )
+        .await
+        .unwrap();
+    let thread = &created["thread"];
+    let id = thread["id"].as_str().unwrap();
+    assert_eq!(thread["settings"]["fastMode"], true);
+    assert_eq!(thread["settings"]["effort"], *initial);
+    // 目录因版本和模型而异。逐档提交实测支持的值，并验证更换强度不重置速度。
+    for level in efforts.iter().skip(1) {
+        let result = bridge
+            .update_settings(id, json!({"effort":level}))
+            .await
+            .unwrap();
+        assert_eq!(result["settings"]["effort"], *level);
+        assert_eq!(result["settings"]["fastMode"], true);
+    }
+    for enabled in [false, true] {
+        let result = bridge
+            .update_settings(id, json!({"fastMode":enabled}))
+            .await
+            .unwrap();
+        assert_eq!(result["settings"]["fastMode"], enabled);
+        assert_eq!(result["settings"]["effort"], *efforts.last().unwrap());
+    }
+    rpc.close();
+    stop_adapter(&mut local).await;
+}
+
 /// 手机侧新建空会话后，从第二条连接模拟桌面读取。两端只共用隔离的后端，
 /// 不带登录态，也不调用 turn/start。若回退到进程目录，桌面将无法识别无项目会话。
 #[tokio::test]
