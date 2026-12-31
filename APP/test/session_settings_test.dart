@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -10,8 +11,83 @@ import 'package:codex_remote/main.dart';
 import 'package:codex_remote/session_settings.dart';
 import 'package:codex_remote/workbench.dart';
 
-/// 真实 Flutter 控件验证手机选择流程；不连接主机，不创建模型任务。
+class _SettingsWorkbench extends Workbench {
+  _SettingsWorkbench(super.prefs);
+
+  Map<String, dynamic>? submitted;
+
+  @override
+  Future<bool> updateSessionSettings(
+    String id,
+    Map<String, dynamic> settings,
+  ) async {
+    submitted = settings;
+    return true;
+  }
+}
+
+/// 安卓和 Windows 使用同一套表单，两端分别验证点击、拖动和焦点行为。
+/// 测试仅用本地数据，不连接主机，不创建模型任务。
 void main() {
+  const clients = TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.windows,
+  });
+  testWidgets('只切换 Fast 不改 Plan、审核或强度，切到不支持的模型会关闭加速', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final w = _SettingsWorkbench(await SharedPreferences.getInstance())
+      ..sessionOptions = {
+        'models': [
+          {'id': 'A', 'supportsFast': true, 'defaultFast': true},
+          {'id': 'B', 'supportsFast': false},
+        ],
+      }
+      ..selected = {
+        'id': 'one',
+        'settings': {
+          'model': 'A',
+          'effort': 'high',
+          'mode': 'plan',
+          'approvalsReviewer': 'user',
+          'fastMode': false,
+        },
+      };
+    addTearDown(w.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => editSessionSettings(context, w),
+              child: const Text('编辑'),
+            ),
+          ),
+        ),
+      ),
+    );
+    Future<void> tap(String label) async {
+      await tester.ensureVisible(find.text(label).last);
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+    }
+
+    SwitchListTile tile() => tester.widget(find.byType(SwitchListTile));
+    await tap('编辑');
+    expect(tile().value, isFalse);
+    await tap('Fast 模式');
+    expect(tile().value, isTrue);
+    await tap('保存设置');
+    expect(w.submitted, {'fastMode': true});
+    w.selected!['settings']['fastMode'] = true;
+    await tap('编辑');
+    await tap('A');
+    await tap('B');
+    expect(tile().value, isFalse);
+    expect(tile().onChanged, isNull);
+    await tap('保存设置');
+    expect(w.submitted, {'model': 'B', 'fastMode': false});
+  }, variant: clients);
+
   testWidgets('手机对话显示实际设置，选择模型后只显示支持的强度，小屏弹窗可滚动', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final w = Workbench(await SharedPreferences.getInstance());
@@ -86,6 +162,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('会话设置'), findsOneWidget);
     expect(find.text('审核权限'), findsOneWidget);
+    expect(find.text('Fast 模式'), findsNothing);
     // 先留下真实手机渲染图供交付前检查，再验证选择和短屏布局。
     await tester.runAsync(() async {
       final image =
@@ -118,71 +195,100 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final currentEffort in ['high', 'max']) {
-    testWidgets('GPT 6.1 Sol 对齐电脑五档，旧强度 $currentEffort 不会被静默改写', (
-      tester,
-    ) async {
-      var value = <String, dynamic>{
-        'model': 'gpt-6.1-sol',
-        'effort': currentEffort,
-        'approvalsReviewer': 'user',
-      };
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: StatefulBuilder(
-                builder: (context, update) => SessionSettingsFields(
+  testWidgets('全部强度按目录去重排序，点击、左右滑动和方向键可准确切档', (tester) async {
+    const ids = [
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra',
+      'persistent',
+    ];
+    var value = <String, dynamic>{
+      'effort': 'max',
+      'fastMode': true,
+      'mode': 'plan',
+    };
+    var enabled = true;
+    late StateSetter change;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: StatefulBuilder(
+              builder: (context, update) {
+                change = update;
+                return SessionSettingsFields(
+                  enabled: enabled,
                   options: {
                     'models': [
                       {
-                        'id': 'gpt-6.1-sol',
-                        'name': 'GPT 6.1 Sol',
-                        // 故意打乱主机目录，验证五档按电脑顺序展示且不补回旧 max。
+                        'id': 'default-model',
+                        'isDefault': true,
+                        'supportsFast': true,
                         'efforts': [
-                          for (final effort in [
-                            'ultra',
-                            'max',
-                            'high',
-                            'low',
-                            'xhigh',
-                            'medium',
-                          ])
-                            {'reasoningEffort': effort},
+                          for (final id in [...ids.reversed, 'low'])
+                            {'reasoningEffort': id},
                         ],
                       },
                     ],
                   },
                   value: value,
                   onChanged: (next) => update(() => value = next),
-                ),
-              ),
+                );
+              },
             ),
           ),
         ),
-      );
+      ),
+    );
+    final slider = find.byType(Slider);
+    Slider control() => tester.widget(slider);
+    expect(control().divisions, ids.length - 1);
+    expect(control().value, 6);
+    for (final (i, id) in ids.indexed) {
       expect(
-        tester
-            .widgetList<ChoiceChip>(find.byType(ChoiceChip))
-            .map((chip) => (chip.label as Text).data)
-            .toList(),
-        ['轻度', '中', '高', '极高', 'Ultra'],
+        control().semanticFormatterCallback!(i.toDouble()),
+        effortLabel(id),
       );
-      expect(value['effort'], currentEffort);
-      // 每个中文档位都必须提交对应的原协议值，尤其 Ultra 不能误写为 max。
-      for (final (label, effort) in [
-        ('轻度', 'low'),
-        ('中', 'medium'),
-        ('高', 'high'),
-        ('极高', 'xhigh'),
-        ('Ultra', 'ultra'),
-      ]) {
-        await tester.tap(find.widgetWithText(ChoiceChip, label));
-        await tester.pumpAndSettle();
-        expect(value['effort'], effort);
-      }
-      expect(find.text('当前会话使用旧版“最高”强度，可重新选择以上档位。'), findsNothing);
-      expect(tester.takeException(), isNull);
-    });
-  }
+      await tester.tap(find.text(effortLabel(id)).last);
+      await tester.pumpAndSettle();
+      expect(value['effort'], id);
+    }
+    // 从轨道右端拖到左端，再拖回，确保没有吞掉任一端点或改变其他会话设置。
+    final bounds = tester.getRect(slider);
+    final left = bounds.centerLeft + const Offset(24, 0);
+    final right = bounds.centerRight - const Offset(24, 0);
+    // 桌面拖动使用真实鼠标事件，避免仅用触摸模拟而遗漏鼠标和焦点回归。
+    final pointer = defaultTargetPlatform == TargetPlatform.windows
+        ? ui.PointerDeviceKind.mouse
+        : ui.PointerDeviceKind.touch;
+    await tester.dragFrom(right, left - right, kind: pointer);
+    await tester.pumpAndSettle();
+    expect(value['effort'], 'none');
+    await tester.dragFrom(left, right - left, kind: pointer);
+    await tester.pumpAndSettle();
+    expect(value, {'effort': 'persistent', 'fastMode': true, 'mode': 'plan'});
+    final focus = tester
+        .widget<FocusableActionDetector>(
+          find.descendant(
+            of: slider,
+            matching: find.byType(FocusableActionDetector),
+          ),
+        )
+        .focusNode!;
+    focus.requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    expect(value['effort'], 'ultra');
+    change(() => enabled = false);
+    await tester.pumpAndSettle();
+    expect(control().onChanged, isNull);
+    await tester.tap(find.text('轻度'));
+    expect(value['effort'], 'ultra');
+  }, variant: clients);
 }

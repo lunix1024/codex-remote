@@ -125,7 +125,10 @@ class Inbox extends StatelessWidget {
                   )),
                   physics: const AlwaysScrollableScrollPhysics(),
                   padding: EdgeInsets.zero,
-                  itemCount: rows.length + 1,
+                  // 未翻页的短列表无需尾注和空白占位，加载更多和空结果仍有独立入口。
+                  itemCount:
+                      rows.length +
+                      (rows.isEmpty || more || w.loadedMoreThreads ? 1 : 0),
                   itemBuilder: (context, i) {
                     if (i == rows.length) {
                       return Padding(
@@ -155,7 +158,10 @@ class Inbox extends StatelessWidget {
                                     : () => w.loadThreads(more: true),
                                 child: const Text('加载更多会话'),
                               ),
-                            if (!more && rows.isNotEmpty && !w.loadingThreads)
+                            if (!more &&
+                                w.loadedMoreThreads &&
+                                rows.isNotEmpty &&
+                                !w.loadingThreads)
                               Text(
                                 '已显示全部会话',
                                 style: TextStyle(
@@ -625,11 +631,11 @@ class _ThreadRow extends StatelessWidget {
       child: InkWell(
         onTap: onOpen,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 19),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Row(
             children: [
               ThreadStatusIcon(indicator: status, tile: true),
-              const SizedBox(width: 13),
+              const SizedBox(width: 12),
               Expanded(
                 child: Container(
                   constraints: const BoxConstraints(minHeight: 78),

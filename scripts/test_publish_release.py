@@ -60,6 +60,19 @@ class ReleaseTests(unittest.TestCase):
         for name in release.PACKAGES:
             self.assertIn(f"{hashlib.sha256(Path(name).read_bytes()).hexdigest()}  {name}", checksums)
 
+    def test_version_notes_appear_once_below_downloads(self):
+        # 模拟不同标签共用发布脚本，确保旧版中文说明不会出现在新版本中。
+        with patch.object(release, "NOTES_DIR", Path.cwd()):
+            Path("v1.2.3.md").write_text("## 本次更新\n\n支持网页预览。\n", encoding="utf-8")
+            self.run.return_value.returncode = 1
+            release.publish("owner/repo", "v1.2.3")
+            args = self.run.call_args.args[0]
+            body = args[args.index("--notes") + 1]
+            self.assertIn(release.END + "\n\n## 本次更新", body)
+            self.assertNotIn("支持网页预览", release.notes("owner/repo", "v1.2.4"))
+            edited = body + "\n\n手工补充"
+            self.assertEqual(release.notes("owner/repo", "v1.2.3", edited), edited)
+
     def test_rerun_preserves_manual_and_generated_notes(self):
         self.run.return_value.returncode = 0
         old = "手写说明\n\n## What's Changed\n* One fix"

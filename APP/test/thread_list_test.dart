@@ -136,6 +136,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('单页会话不显示尾注，翻页到底后才提示全部显示', (tester) async {
+    final w = await fixture();
+    w.threads = w.threads.take(1).toList();
+    await mount(tester, w);
+    expect(find.text('已显示全部会话'), findsNothing);
+    w.threadCursor = 'next';
+    await mount(tester, w);
+    expect(find.text('加载更多会话'), findsOneWidget);
+    w.threadCursor = null;
+    w.loadedMoreThreads = true;
+    await mount(tester, w);
+    expect(find.text('已显示全部会话'), findsOneWidget);
+    expect(find.text('加载更多会话'), findsNothing);
+  });
+
   testWidgets('浅色、深色和大字号会话首页实际渲染截图', (tester) async {
     await tester.runAsync(() async {
       // 只用于本机检查真实中文与 emoji 渲染，不把系统字体打包进 APP。

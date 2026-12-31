@@ -48,9 +48,9 @@ export struct QuotaValue {
   build() {
     Stack() {
       ForEach([this.value], (amount: number) => {
-        Text(this.ring ? amount.toString() : this.prefix + amount + '%')
-          .fontSize(uiText(this.ring ? 13 : 14)).fontWeight(600).letterSpacing(this.ring ? 0 : 0.25)
-          .lineHeight(this.ring ? uiText(13) * 1.2 : uiText(14) * 1.4)
+        Text(this.prefix + amount + '%')
+          .fontSize(this.ring ? (amount === 100 ? 11 : 12) : uiText(14)).fontWeight(600).letterSpacing(this.ring ? 0 : 0.25)
+          .lineHeight(this.ring ? 16 : uiText(14) * 1.4)
           .maxFontScale(this.ring ? 1 : 2).fontColor(this.colorValue)
           .transition(TransitionEffect.asymmetric(TransitionEffect.opacity(0.55), TransitionEffect.IDENTITY)
             .animation({ duration: 180, curve: Curve.EaseOut }))

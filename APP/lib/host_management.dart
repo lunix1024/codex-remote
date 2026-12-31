@@ -261,7 +261,7 @@ class _HostManagementState extends State<_HostManagement> {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: RemoteTheme.readingWidth),
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+          padding: const EdgeInsets.all(20),
           children: [
             Semantics(
               header: true,
@@ -274,15 +274,11 @@ class _HostManagementState extends State<_HostManagement> {
               ),
             ),
             const SizedBox(height: 24),
-            Text(
-              w.hosts.isEmpty ? '还没有保存的电脑' : '已保存的电脑',
-              style: TextStyle(
-                color: colors.onSurfaceVariant,
-                fontSize: 14,
-                fontWeight: FontWeight.w500,
+            if (w.hosts.isEmpty)
+              Text(
+                '还没有保存的电脑',
+                style: TextStyle(color: colors.onSurfaceVariant),
               ),
-            ),
-            const SizedBox(height: 10),
             for (final host in w.hosts) _hostRow(host, busy),
             if (busy) const LinearProgressIndicator(minHeight: 2),
             if (error.isNotEmpty)

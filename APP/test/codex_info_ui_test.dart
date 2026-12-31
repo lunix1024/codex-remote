@@ -106,7 +106,7 @@ void main() {
         tester,
         CodexQuotaRing(remaining: value, onPressed: () => tapped = true),
       );
-      expect(find.text('$value'), findsOneWidget);
+      expect(find.text('$value%'), findsOneWidget);
       expect(painter(tester).fraction, value / 100);
       final context = tester.element(find.byType(CodexQuotaRing));
       expect(painter(tester).color, quotaColor(context, value));
@@ -143,7 +143,7 @@ void main() {
     await mount(tester, widget, disableAnimations: false);
     remaining.value = 20;
     await tester.pump();
-    expect(find.text('20'), findsOneWidget);
+    expect(find.text('20%'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 80));
     expect(painter(tester).fraction, allOf(greaterThan(.2), lessThan(.78)));
     await tester.pump(const Duration(milliseconds: 80));
@@ -185,7 +185,9 @@ void main() {
     );
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
-    expect(find.text('本周剩余额度 78%'), findsOneWidget);
+    expect(find.text('本周剩余额度'), findsOneWidget);
+    expect(find.text('78%'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
     expect(
       tester.getCenter(find.byType(CodexQuotaRing)).dy,
       lessThan(tester.getCenter(find.byTooltip('新建会话')).dy),
@@ -205,7 +207,13 @@ void main() {
       '可用 2 张',
       '周额度重置卡',
     ]) {
-      expect(find.text(text), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(RemoteFormSheet),
+          matching: find.text(text),
+        ),
+        findsOneWidget,
+      );
     }
     // 导出真实 Flutter 绘制结果供人工核对，不使用网页或手绘图冒充 App 截图。
     await saveShot(tester, boundary, 'codex-info-light');
@@ -278,7 +286,13 @@ void main() {
     w.codexInfo.setConnected(true);
     await w.codexInfo.refresh();
     await tester.pumpAndSettle();
-    expect(find.text('42%'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(RemoteFormSheet),
+        matching: find.text('42%'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('可用 2 张'), findsNothing);
     newApi.answer = () async => {
       ...quotaFixture(remaining: 42),
@@ -297,7 +311,13 @@ void main() {
     newApi.answer = () async => quotaFixture(remaining: 30);
     await tester.tap(find.text('刷新'));
     await tester.pumpAndSettle();
-    expect(find.text('30%'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(RemoteFormSheet),
+        matching: find.text('30%'),
+      ),
+      findsOneWidget,
+    );
     await tester.pumpWidget(const SizedBox());
   });
 }

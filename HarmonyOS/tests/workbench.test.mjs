@@ -11,7 +11,7 @@ const source = ['network/Protocol', 'services/Timeline', 'services/Questions', '
   .join('\n')
   .replace(/^import .* from .*$/gm, '').replace(/^@Observed\s*$/gm, '').replace(/^export /gm, '')
 const load = new Function('Remote', 'Vault', 'Attachments', 'util', 'setTimeout', 'clearTimeout',
-  stripTypeScriptTypes(source) + '\nreturn { Workbench, Timeline, timeLabel, directoryName, parentDirectory, RemoteError, decisions, finalPlan, settingsOf, changeModel, effortOptions, reviewerLabel, changedSettings, modelChoices, displayModel, sessionPage, previousSessionPage }')
+  stripTypeScriptTypes(source) + '\nreturn { Workbench, Timeline, timeLabel, directoryName, parentDirectory, RemoteError, decisions, finalPlan, settingsOf, changeModel, effortOptions, reviewerLabel, changedSettings, modelChoices, displayModel, sessionPage, previousSessionPage, sessionModel, fastSelected }')
 const flush = () => new Promise(resolve => setImmediate(resolve))
 function delayed() {
   let resolve, reject
@@ -977,7 +977,7 @@ test('新建成功后只记住本机允许的默认项，主机间偏好互相�
   const env = laboratory()
   const w = await env.connect()
   env.hooks.set('/api/threads', () => ({ thread: thread('another') }))
-  const choices = { model: 'test-model', effort: 'high', approvalsReviewer: 'user' }
+  const choices = { model: 'test-model', effort: 'high', approvalsReviewer: 'user', fastMode: false }
   await w.create('', { ...choices, mode: 'plan', approvalPolicy: 'never' })
   assert.deepEqual(env.stored(A, 'defaults'), choices)
   assert.deepEqual(w.newSettings, choices)
@@ -1096,6 +1096,25 @@ test('选择模型逐层返回相应表单，新建会话不跳回已有对话',
   assert.equal(sessionPage('details'), false)
 })
 
+test('Fast 遵循模型能力与主机默认，已有会话单独提交开关并保留明确关闭', () => {
+  const { changedSettings, changeModel, fastSelected, sessionModel, settingsOf } = laboratory()
+  const model = { id: 'a', isDefault: true, supportsFast: true, defaultFast: true }
+  const other = { id: 'b', supportsFast: false }
+  const options = { models: [other, model] }
+  assert.equal(sessionModel(options, {}), model)
+  assert.deepEqual(sessionModel(options, { model: 'gone' }), {})
+  assert.equal(fastSelected({}, model, true), true)
+  assert.equal(fastSelected({}, model, false), false)
+  assert.equal(fastSelected({ fastMode: false }, model, true), false)
+  assert.deepEqual(settingsOf({ fastMode: 'true' }, false), {})
+  assert.deepEqual(settingsOf({ fastMode: true }, true, false), {})
+  const before = { model: 'a', mode: 'plan', approvalsReviewer: 'user', fastMode: false }
+  const enabled = { ...before, fastMode: true }
+  assert.deepEqual(changedSettings(before, enabled, true), { fastMode: true })
+  assert.deepEqual(changedSettings(enabled, before, true), { fastMode: false })
+  assert.deepEqual(changeModel(enabled, other, false), { ...before, model: 'b' })
+})
+
 test('只换模型不重复写入审批策略，模式锁定时也不带上未生效的模式选择', () => {
   const { changedSettings } = laboratory()
   const original = { model: 'old', effort: 'high', approvalsReviewer: 'guardian_subagent', mode: 'default' }
@@ -1121,17 +1140,22 @@ test('主机限制审批方式时用实际回执提示，不将用户选择显�
   assert.equal(w.page, 'chat')
 })
 
-test('会话偏好按主机可选值排序，保留已有强度，旧版 max 不自动映射成 Ultra', () => {
+test('会话偏好按主机可选值排序，保留已有强度，包含最高、Ultra 与持续档位', () => {
   const { changeModel, effortOptions, reviewerLabel } = laboratory()
   const model = { id: 'model-a', defaultEffort: 'medium', efforts: ['ultra', 'max', 'xhigh', 'low', 'medium', 'low']
     .map(reasoningEffort => ({ reasoningEffort })) }
-  assert.deepEqual(effortOptions(model, 'max'), ['low', 'medium', 'xhigh', 'ultra'])
-  assert.deepEqual(effortOptions(model, ''), ['', 'low', 'medium', 'xhigh', 'ultra'])
-  assert.deepEqual(effortOptions({}, 'extended'), ['extended'])
+  assert.deepEqual(effortOptions(model), ['low', 'medium', 'xhigh', 'max', 'ultra'])
+  const all = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+  const complete = { efforts: [...all].reverse().map(reasoningEffort => ({ reasoningEffort })) }
+  assert.deepEqual(effortOptions(complete), all)
+  assert.deepEqual(effortOptions({}), [])
+  assert.deepEqual(changeModel({}, { ...model, defaultEffort: 'max' }, true),
+    { model: 'model-a', effort: 'max' })
+  assert.deepEqual(changeModel({ effort: 'persistent' }, complete, true), { effort: 'persistent' })
   const prefs = { model: 'old', effort: 'low', mode: 'plan', approvalsReviewer: 'user' }
   assert.deepEqual(changeModel(prefs, model, false), { ...prefs, model: 'model-a' })
   assert.deepEqual(changeModel({ ...prefs, effort: 'max' }, model, true),
-    { model: 'model-a', effort: 'medium', approvalsReviewer: 'user' })
+    { model: 'model-a', effort: 'max', approvalsReviewer: 'user' })
   assert.deepEqual(changeModel(prefs, { id: 'other' }, false),
     { model: 'other', mode: 'plan', approvalsReviewer: 'user' })
   assert.equal(reviewerLabel('auto_review'), '帮我批准')
@@ -1396,4 +1420,28 @@ test('新建项目与会话分别确认，重试创建时复用已确认的目�
   assert.equal(w.id(), 'two')
   assert.equal(w.project, id)
   assert.equal(env.calls('/api/threads').at(-1).body.projectId, id)
+})
+
+test('阅读位置按主机及会话隔离，退出重进后仅在看到最新一轮时确认已读', async () => {
+  const env = laboratory()
+  const w = await env.connect()
+  const mark = { first: 'initial', turn: 'initial', last: 'initial', offset: 440, relative: 200, count: 1 }
+  w.rememberReading(mark)
+  w.selected = thread('two')
+  assert.equal(w.readingMark(), undefined)
+  w.selected = thread('one')
+  w.host = { address: B }
+  assert.equal(w.readingMark(), undefined)
+  w.host = { address: A }
+  assert.deepEqual(w.readingMark(), mark)
+  w.unread = { one: { turn: 'new', unread: true } }
+  await w.openChat(thread('one'))
+  assert.deepEqual(w.readingMark(), mark)
+  w.readLatest()
+  assert.equal(w.unread.one.unread, true)
+  w.turns = [turn('new')]
+  w.rememberReading()
+  w.readLatest()
+  assert.equal(w.unread.one.unread, false)
+  assert.equal(w.readingMark(), undefined)
 })

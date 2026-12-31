@@ -95,7 +95,7 @@ abstract final class RemoteTheme {
       side: BorderSide(color: border),
     );
     final buttonShape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(15),
+      borderRadius: BorderRadius.circular(12),
     );
     final base = ThemeData(
       brightness: brightness,
@@ -143,7 +143,7 @@ abstract final class RemoteTheme {
         surfaceTintColor: Colors.transparent,
         showDragHandle: true,
         shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
         ),
       ),
       listTileTheme: ListTileThemeData(
@@ -157,9 +157,9 @@ abstract final class RemoteTheme {
           horizontal: 16,
           vertical: 14,
         ),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(12),
           borderSide: BorderSide(color: border),
         ),
         alignLabelWithHint: true,

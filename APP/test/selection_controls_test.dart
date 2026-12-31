@@ -195,7 +195,9 @@ void main() {
       // 本机有中文字体时检查真实字形；CI 没有这些系统字体时仍验证布局和行为。
       await tester.runAsync(() async {
         for (final entry in {
-          'Roboto': 'C:/Windows/Fonts/msyh.ttc',
+          'Roboto': Platform.isMacOS
+              ? '/System/Library/Fonts/STHeiti Light.ttc'
+              : 'C:/Windows/Fonts/msyh.ttc',
           'MaterialIcons':
               '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts/materialicons-regular.otf',
         }.entries) {
@@ -233,6 +235,7 @@ void main() {
                           'models': [
                             {
                               'id': 'quality-model',
+                              'supportsFast': true,
                               'name': '常用模型',
                               'defaultEffort': 'high',
                               'efforts': [
@@ -240,9 +243,10 @@ void main() {
                                 {'reasoningEffort': 'medium'},
                                 {'reasoningEffort': 'high'},
                                 {'reasoningEffort': 'xhigh'},
-                                // 使用真实六档目录，验证电脑五档在窄屏、大字号和横屏下的布局。
+                                // 使用真实七档目录，验证滑块在窄屏、大字号和横屏下的布局。
                                 {'reasoningEffort': 'max'},
                                 {'reasoningEffort': 'ultra'},
+                                {'reasoningEffort': 'persistent'},
                               ],
                             },
                             {

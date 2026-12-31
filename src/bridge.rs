@@ -444,6 +444,29 @@ impl Bridge {
         self.require_connected()?;
         Ok(attachments::file_info(&self.rpc, path).await?.1)
     }
+    /// 浏览器能处理大于 1 MiB 的自包含网页，仍沿用普通附件的 20 MiB 读取和并发预算。
+    pub(crate) async fn browser_html(&self, path: &str) -> Result<Vec<u8>> {
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str());
+        if !extension
+            .is_some_and(|s| s.eq_ignore_ascii_case("html") || s.eq_ignore_ascii_case("htm"))
+        {
+            return Err(AppError::new(415, "浏览器预览仅支持 HTML 文件。"));
+        }
+        self.require_connected()?;
+        let _permit = self
+            .attachment_reads
+            .acquire()
+            .await
+            .map_err(|_| AppError::new(503, "附件读取服务已停止。"))?;
+        let bytes = attachments::read_bytes(&self.rpc, path).await?;
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() || bytes.starts_with(b"%PDF-")
+        {
+            return Err(AppError::new(415, "请使用 UTF-8 编码的 HTML 文件。"));
+        }
+        Ok(bytes)
+    }
     async fn read_attachment(&self, path: &str) -> Result<Attachment> {
         self.require_connected()?;
         let _permit = self
@@ -1528,6 +1551,7 @@ impl Bridge {
             .rpc
             .call("config/read", json!({"includeLayers":false}))
             .await?;
+        let config = &config["config"];
         let mut models = Vec::new();
         let mut cursor = None;
         let mut visited = HashSet::new();
@@ -1544,7 +1568,17 @@ impl Bridge {
                 if model["hidden"] == true {
                     continue;
                 }
+                // 只提供新建时的显示默认值。用户未动开关时仍由桌面按实际配置决定，
+                // 避免将本次读取的默认速度永久写入手机偏好，或覆盖项目专属配置。
+                let supports_fast = session_settings::supports_fast(model);
+                let tier = if config["service_tier"].is_null() {
+                    &model["defaultServiceTier"]
+                } else {
+                    &config["service_tier"]
+                };
                 models.push(json!({"id":model["model"],"name":model["displayName"],
+                    "isDefault":model["isDefault"] == true, "supportsFast":supports_fast,
+                    "defaultFast":supports_fast && session_settings::is_fast(tier),
                     "defaultEffort":model["defaultReasoningEffort"],"efforts":model["supportedReasoningEfforts"]}));
             }
             cursor = next_cursor(&page, &mut visited)?;
@@ -1552,7 +1586,6 @@ impl Bridge {
                 break;
             }
         }
-        let config = &config["config"];
         let mut defaults = json!({"approvalsReviewer":"auto_review"});
         if let Some(model) = config["model"].as_str() {
             defaults["model"] = json!(model);
@@ -1582,11 +1615,24 @@ impl Bridge {
             || params.get("model").is_some()
             || params.get("effort").is_some()
         {
-            let actual = self
+            let resumed = self
                 .rpc
                 .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
-                .await?;
-            let mut actual = session_settings::effective(&actual);
+                .await;
+            // 新建后尚未发出第一条消息时，桌面没有可恢复的历史。仅此时允许用同一
+            // 会话的 start / updated 回执构造模式，其他错误仍中止本次修改。
+            let mut actual = match resumed {
+                Ok(value) => session_settings::effective(&value),
+                Err(error) if empty_history(&error.message) => self
+                    .state
+                    .lock()
+                    .await
+                    .settings
+                    .get(id)
+                    .cloned()
+                    .ok_or(error)?,
+                Err(error) => return Err(error),
+            };
             let requested = params.as_object_mut().unwrap().remove("mode");
             if requested.is_some() && actual.get("mode").is_none() {
                 return Err(AppError::new(
@@ -1617,14 +1663,37 @@ impl Bridge {
             }
         }
         params["threadId"] = json!(id);
+        // 空会话只能通过设置通知确认结果。先订阅再提交，避免通知先于 RPC 响应到达。
+        let mut events = self.subscribe();
         self.rpc.call("thread/settings/update", params).await?;
         // 更新响应是空对象；必须读取上游实际结果，才能发现受管策略对选择的约束。
         let revision = self.state.lock().await.settings_revision;
         let actual = self
             .rpc
             .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
-            .await
-            .map_err(|_| AppError::unknown(502, "设置已提交，实际结果待确认，请刷新会话"))?;
+            .await;
+        let unconfirmed = || AppError::unknown(502, "设置已提交，实际结果待确认，请刷新会话");
+        let actual = match actual {
+            Ok(value) => Some(session_settings::effective(&value)),
+            Err(error) if empty_history(&error.message) => {
+                // 其他会话的通知或更新前的缓存不能作为成功依据。事件处理器已写入
+                // 实际值并广播给客户端，下面只读取最新缓存，避免重复投递旧状态。
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while let Ok(event) = events.recv().await {
+                        if event["method"] == "thread/settings/updated"
+                            && event["params"]["threadId"] == id
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Err(unconfirmed())
+                })
+                .await
+                .map_err(|_| unconfirmed())??;
+                None
+            }
+            Err(_) => return Err(unconfirmed()),
+        };
         if !self.rpc.connected() || self.rpc.epoch() != epoch {
             return Err(AppError::unknown(
                 503,
@@ -1632,10 +1701,12 @@ impl Bridge {
             ));
         }
         let mut state = self.state.lock().await;
+        let Some(actual) = actual else {
+            let settings = state.settings.get(id).ok_or_else(unconfirmed)?;
+            return Ok(json!({"settings":settings}));
+        };
         if state.settings_revision == revision {
-            state
-                .settings
-                .insert(id.into(), session_settings::effective(&actual));
+            state.settings.insert(id.into(), actual);
         }
         let effective = state.settings.get(id).cloned().unwrap_or(json!({}));
         drop(state);

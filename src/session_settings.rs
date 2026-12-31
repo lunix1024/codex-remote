@@ -1,4 +1,4 @@
-//! 对话设置的边界校验与公开字段投影。只允许模型、思考强度、审核人与规划模式，
+//! 对话设置的边界校验与公开字段投影。只允许模型、思考强度、Fast、审核人与规划模式，
 //! 不接受任意 config、指令或沙箱覆盖，避免设置接口变成任意 RPC 的入口。
 use crate::error::{AppError, Result};
 use serde_json::{json, Value};
@@ -10,6 +10,15 @@ pub fn validate(value: &Value, creating: bool) -> Result<Value> {
     }
     if let Some(fields) = value.as_object() {
         for (key, value) in fields {
+            // 未提交时保留桌面选择。显式关闭必须发送 JSON null，否则主机默认
+            // 开启 Fast 时会再次继承 priority。只允许布尔开关，不开放任意服务层级。
+            if key == "fastMode" {
+                let fast = value
+                    .as_bool()
+                    .ok_or_else(|| AppError::new(400, "Fast 模式必须为布尔值"))?;
+                result["serviceTier"] = if fast { json!("priority") } else { Value::Null };
+                continue;
+            }
             let text = value
                 .as_str()
                 .ok_or_else(|| AppError::new(400, "会话设置必须为非空字符串"))?;
@@ -19,8 +28,18 @@ pub fn validate(value: &Value, creating: bool) -> Result<Value> {
                         && text.len() <= 200
                         && !text.chars().any(char::is_control)
                 }
+                // max、ultra 和 persistent 是三个独立的协议值。新建与修改共用
+                // 此白名单，避免手机能选到目录中的持续档，提交时却被主机拦截。
                 "effort" => [
-                    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra",
+                    "persistent",
                 ]
                 .contains(&text),
                 "approvalsReviewer" => ["user", "auto_review"].contains(&text),
@@ -45,6 +64,21 @@ pub fn validate(value: &Value, creating: bool) -> Result<Value> {
     Ok(result)
 }
 
+/// 新目录用服务层级 ID，旧目录只提供速度名称。新目录显式为空时不能靠旧字段补造能力。
+pub fn supports_fast(model: &Value) -> bool {
+    if let Some(tiers) = model["serviceTiers"].as_array() {
+        return tiers.iter().any(|tier| tier["id"] == "priority");
+    }
+    model["additionalSpeedTiers"]
+        .as_array()
+        .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast"))
+}
+
+/// 兼容旧版桌面回传的 fast 名称，写入时统一使用当前协议的 priority。
+pub fn is_fast(tier: &Value) -> bool {
+    matches!(tier.as_str(), Some("priority" | "fast"))
+}
+
 /// start/resume 与 settings/updated 对思考强度使用不同字段名；统一公开结构。
 /// 缺失字段保留缺失，不用用户提交的意图冒充后端实际生效的设置。
 pub fn effective(value: &Value) -> Value {
@@ -56,6 +90,9 @@ pub fn effective(value: &Value) -> Value {
     }
     if let Some(effort) = value.get("effort").or_else(|| value.get("reasoningEffort")) {
         settings["effort"] = effort.clone();
+    }
+    if let Some(tier) = value.get("serviceTier") {
+        settings["fastMode"] = json!(is_fast(tier));
     }
     if settings["approvalsReviewer"] == "guardian_subagent" {
         settings["approvalsReviewer"] = json!("auto_review");

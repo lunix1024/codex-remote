@@ -8,6 +8,19 @@ import { suggestedQuestions } from './Questions';
 import { Vault } from '../storage/Vault';
 import { Attachments } from '../files/Attachments';
 
+// 仅记录当前进程内的阅读坐标和轮次编号，不持久化文字、命令或附件。
+// 首轮编号用于补齐历史页，目标轮次内的相对偏移可抵消头部新增消息的高度。
+export class ReadingMark {
+  first: string = '';
+  count: number = 0;
+  turn: string = '';
+  relative: number = 0;
+  reply: string = '';
+  replyOffset: number = 0;
+  offset: number = 0;
+  last: string = '';
+}
+
 // 主机、选中会话和事件订阅各有独立的生命周期。界面只读取当前工作台，任何晚到的
 // HTTP 回调先核对所属的主机和会话对象，避免切换期间显示另一台电脑的结果。
 @Observed
@@ -22,6 +35,33 @@ export class Workbench {
   newSettings: Row = {};
   private listQuery: string = '';
   private listPages: number = 0;
+  private readingMarks: Map<string, ReadingMark> = new Map();
+
+  hasMoreThanOnePage(): boolean { return this.listPages > 1; }
+
+  readingMark(): ReadingMark | undefined {
+    return this.readingMarks.get(JSON.stringify([this.address(), this.id()]));
+  }
+
+  rememberReading(mark?: ReadingMark): void {
+    if (!this.id()) return;
+    const key = JSON.stringify([this.address(), this.id()]);
+    this.readingMarks.delete(key);
+    if (mark) this.readingMarks.set(key, mark);
+    if (this.readingMarks.size > 64) this.readingMarks.delete(Array.from(this.readingMarks.keys())[0]);
+  }
+
+  // 到达底部且最新完成消息已在当前详情中才清除未读，不能用旧快照确认更新的轮次。
+  readLatest(): void {
+    if (!this.visible || this.page !== 'chat' || !this.detailReady || !this.turns.length || this.readingMark()) return;
+    const id = this.id();
+    const mark = obj(this.unread, id);
+    const last = this.turns[this.turns.length - 1];
+    if (!flag(mark, 'unread') || str(last, 'status') !== 'completed' || str(last, 'id') !== str(mark, 'turn')) return;
+    const next = patch(this.unread, {});
+    next[id] = patch(mark, { 'unread': false });
+    this.saveMarks(next);
+  }
   private expanding: Set<string> = new Set();
   private acceptedHints: Map<string, string> = new Map();
   quota: Row = {};
@@ -726,7 +766,8 @@ export class Workbench {
         const last = obj(obj(thread,'activity'), 'lastTurn');
         const id = str(thread,'id');
         if (str(last, 'status') !== 'completed' || str(obj(next,id),'turn') === str(last,'id')) continue;
-        next[id] = { 'turn': str(last, 'id'), 'unread': !!next[id] && this.id() !== id } as Row;
+        next[id] = { 'turn': str(last, 'id'), 'unread': !!next[id] &&
+          (this.id() !== id || this.page !== 'chat' || !!this.readingMark()) } as Row;
         changed = true;
       }
       if (changed) this.saveMarks(next);
@@ -753,9 +794,6 @@ export class Workbench {
     this.selected = row;
     this.page = 'chat';
     const id = this.id();
-    const next = patch(this.unread, {});
-    next[id] = patch(obj(next, id), { 'unread': false });
-    this.saveMarks(next);
     try {
       const draft = await this.vault.read(this.address(), 'draft/' + id);
       if (timeline !== this.timeline) return;
@@ -827,6 +865,8 @@ export class Workbench {
         this.hint(obj(result, 'promptSuggestion'), false);
       }
       this.detailReady = !this.refreshAgain && this.syncRevision === sync;
+      // 同高度的详情更新不会触发布局回调。仅在跟随末尾时同步已读状态。
+      this.readLatest();
       this.detailFailed = false;
       if ((this.page === 'request' || this.page === 'request-details') && !this.sameRequest(this.activeRequest)) {
         this.page = 'chat';
@@ -1126,9 +1166,13 @@ export class Workbench {
       if (action === 'settings') {
         // 主机可能根据受管策略拒绝某种审核方式。仅比较实际回执，不能把本地
         // 选择写作已生效的值，后续仍通过会话刷新取得最新设置。
-        const requested = str(settingsOf(obj(value, 'settings'), false), 'approvalsReviewer');
-        const effective = str(settingsOf(obj(result, 'settings'), false), 'approvalsReviewer');
-        if (requested && effective && requested !== effective) {
+        const changes = settingsOf(obj(value, 'settings'), false);
+        const actual = settingsOf(obj(result, 'settings'), false);
+        const requested = str(changes, 'approvalsReviewer');
+        const effective = str(actual, 'approvalsReviewer');
+        if (typeof changes['fastMode'] === 'boolean' && changes['fastMode'] !== actual['fastMode']) {
+          this.show('主机未确认所选的 Fast 模式，请查看会话设置。');
+        } else if (requested && effective && requested !== effective) {
           this.show('主机限制了审核方式，当前仍使用「' + reviewerLabel(effective) + '」。');
         } else if (str(this.selected, 'activeTurnId')) {
           this.show('设置从下一轮生效，当前审批保持原设置。');

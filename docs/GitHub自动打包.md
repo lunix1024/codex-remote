@@ -21,7 +21,7 @@
 | `codex-remote-client-harmonyos-unsigned.hap` | HarmonyOS 5.0.5+ 手机和平板客户端，真机安装前需[自行签名](../HarmonyOS/README.md#安装和签名) |
 | `SHA256SUMS.txt` | Release 附件的完整性校验值 |
 
-[发布脚本](../scripts/publish_release.py)用同一份清单生成下载表、校验文件和上传列表。下载表位于 Release 顶部，链接指向当前标签的五个程序包。首次发布时保留 GitHub 自动生成的更新记录。重跑时只替换下载表标记内的内容，保留其他说明。MSI 仅供本地按需构建。
+[发布脚本](../scripts/publish_release.py)用同一份清单生成下载表、校验文件和上传列表。下载表位于 Release 顶部，链接指向当前标签的五个程序包。可在 `scripts/release-notes/` 中按标签添加中文说明，例如 [v1.1.0.md](../scripts/release-notes/v1.1.0.md)。首次发布时，说明位于下载表下方，并保留 GitHub 自动生成的更新记录。重跑时只替换下载表标记内的内容，保留其他说明。MSI 仅供本地按需构建。
 
 ## 统一版本与发布
 

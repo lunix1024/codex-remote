@@ -445,7 +445,7 @@ export struct Access {
           .onChange((text: string) => { this.remark = text; }).margin({ bottom: 16 })
       }
       this.fieldLabel('主机地址')
-      TextInput({ text: this.address, placeholder: 'http://192.168.1.100:3210' }).height(48).borderRadius(14)
+      TextInput({ text: this.address, placeholder: '输入地址或粘贴连接链接' }).height(48).borderRadius(14)
         .fontSize(uiText(16)).lineHeight(uiText(16) * 1.5).letterSpacing(0.25)
         .placeholderFont({ size: uiText(16) })
         .backgroundColor(fill(this.dark)).fontColor(ink(this.dark)).placeholderColor(muted(this.dark))
@@ -458,19 +458,17 @@ export struct Access {
         })
         .onBlur(() => { if (this.hasParams()) this.splitLink(this.address); })
         .enabled(!this.busy()).onChange((text: string) => this.change(text))
-      Text('粘贴登录链接，自动填写 Token').fontSize(uiText(12)).fontColor(muted(this.dark))
-        .lineHeight(uiText(12) * 1.4).letterSpacing(0.25)
-        .margin({ top: 5, bottom: 16 })
-      this.fieldLabel('Token（访问口令）')
-      TextInput({ text: this.password, placeholder: this.sameHost() ? '访问口令（留空不变）' : '访问口令' })
+        .margin({ bottom: 16 })
+      this.fieldLabel('访问口令')
+      TextInput({ text: this.password, placeholder: this.sameHost() ? '留空不变' : '粘贴链接后自动填入' })
         .type(InputType.Password).showPasswordIcon(true).enableAutoFill(false).height(48).borderRadius(14)
         .fontSize(uiText(16)).lineHeight(uiText(16) * 1.5).letterSpacing(0.25)
         .placeholderFont({ size: uiText(16) })
         .backgroundColor(fill(this.dark)).fontColor(ink(this.dark)).placeholderColor(muted(this.dark))
         .enabled(!this.busy()).onChange((text: string) => { this.password = text; })
         .enterKeyType(EnterKeyType.Done).onSubmit(() => { if (!this.busy()) this.submit(); })
-      if (this.renameOnly() || !this.managing) {
-        Text(this.managing ? '仅修改本机显示的名称，保留原口令和当前连接。' : '连接成功后自动记住，下次打开无需再次输入')
+      if (this.managing && this.renameOnly()) {
+        Text('仅修改本机显示的名称，保留原口令和当前连接。')
           .fontSize(uiText(12)).fontColor(muted(this.dark)).lineHeight(uiText(12) * 1.4)
           .letterSpacing(0.25).margin({ top: 5 })
       }
@@ -528,6 +526,17 @@ export struct Access {
     Access({ w: this.w, dark: this.dark, managing: true, quick: true, onClose: () => { this.quickOpen = false; } })
   }
 
+  // 把安装和手动查找口令的步骤收进帮助，保留页面上的公网连接安全提醒。
+  private connectionHelp(): void {
+    this.getUIContext().showAlertDialog({
+      title: '如何连接主机',
+      message: '在「开源项目」中选择 Windows 或 Mac 主机包，安装后在电脑上打开主机程序。\n\n' +
+        '点击电脑上的二维码区域，用手机扫码。也可以在电脑上点「复制连接链接」，粘贴到主机地址。\n\n' +
+        '手动连接时，可在主机的 .runtime/access.txt 查看访问口令。连接成功后，本机会记住主机和口令。请勿分享链接或口令。',
+      confirm: { value: '知道了', action: () => {} }
+    });
+  }
+
   @Builder
   private loginPage() {
     Scroll() {
@@ -540,16 +549,17 @@ export struct Access {
           .letterSpacing(0.25).fontColor(ink(this.dark)).margin({ top: 10, bottom: 24 })
         Primary({ caption: '扫码连接', dark: this.dark, scan: true, ready: !this.busy(),
           onTap: () => { this.scan(); } })
-        Text('或手动输入／粘贴连接链接').fontSize(uiText(14)).lineHeight(uiText(14) * 1.43)
-          .letterSpacing(0.25).fontColor(ink(this.dark)).margin({ top: 16, bottom: 32 })
-        Column() {
-          this.fields()
-          Primary({ caption: this.w.busy ? '正在连接…' : '连接主机', ready: !this.busy(),
-            dark: this.dark, onTap: () => { this.submit(); } }).margin({ top: 22 })
-        }.width('100%').padding(18).border({ radius: 20, width: 1, color: line(this.dark) })
-        // 无需先登录或提供主机地址就可以查阅政策。放大字号时两个入口允许换行。
-        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-          Button('主机管理').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+        Row({ space: 12 }) {
+          Divider().layoutWeight(1).color(line(this.dark))
+          Text('或手动连接').fontSize(uiText(14)).fontColor(muted(this.dark))
+          Divider().layoutWeight(1).color(line(this.dark))
+        }.width('100%').margin({ top: 22, bottom: 22 })
+        this.fields()
+        Primary({ caption: this.w.busy ? '正在连接…' : '连接主机', ready: !this.busy(), ghost: true,
+          dark: this.dark, onTap: () => { this.submit(); } }).margin({ top: 20 })
+        // 无需先登录或提供主机地址就可以查阅政策。放大字号时各入口允许换行。
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+          Button('主机管理').height(44).padding({ left: 6, right: 6 }).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
             .fontSize(uiText(14)).fontWeight(FontWeight.Medium)
             .enabled(!this.busy()).onClick(() => { this.quickOpen = true; })
             .bindSheet(this.quickOpen, this.loginHosts(), {
@@ -557,14 +567,16 @@ export struct Access {
               showClose: false, keyboardAvoidMode: SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
               onWillDisappear: () => { this.quickOpen = false; }
             })
-          Button('开源项目').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+          Button('连接帮助').height(44).padding({ left: 6, right: 6 }).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+            .fontSize(uiText(14)).fontWeight(FontWeight.Medium).onClick(() => this.connectionHelp())
+          Button('开源项目').height(44).padding({ left: 6, right: 6 }).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
             .fontSize(uiText(14)).fontWeight(FontWeight.Medium).accessibilityText('在浏览器打开 GitHub 开源项目')
             .enabled(!this.busy()).onClick(() => { this.openProject(); })
-          Button('隐私政策').height(44).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
+          Button('隐私政策').height(44).padding({ left: 6, right: 6 }).fontColor(accent(this.dark)).backgroundColor(Color.Transparent)
             .fontSize(uiText(14)).fontWeight(FontWeight.Medium)
             .enabled(!this.busy()).onClick(() => { this.w.privacyOpen = true; })
-        }.width('100%').margin({ top: 20 })
-        Text('在开源项目里点「下载安装」，选择 Windows 或 Mac 主机包。')
+        }.width('100%').margin({ top: 12, bottom: 6 })
+        Text('公网连接请使用 HTTPS 或加密 VPN。').width('100%').textAlign(TextAlign.Center)
           .fontSize(uiText(12)).fontColor(muted(this.dark)).lineHeight(uiText(12) * 1.4).letterSpacing(0.25)
       }.width('100%').constraintSize({ maxWidth: 496 }).alignItems(HorizontalAlign.Start)
         .padding({ left: 28, right: 28, top: 28, bottom: 28 })

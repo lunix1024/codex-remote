@@ -56,6 +56,10 @@ void main() {
           Theme.of(tester.element(find.byType(LoginPage))).platform ==
           TargetPlatform.windows;
       expect(find.text('扫码连接'), windows ? findsNothing : findsOneWidget);
+      expect(
+        find.widgetWithText(FilledButton, windows ? '连接主机' : '扫码连接'),
+        findsOneWidget,
+      );
       expect(find.text('连接主机'), findsOneWidget);
       final fields = find.byType(TextField);
       const token = ' 中文 &+?#%= /2026 ';
@@ -184,7 +188,21 @@ void main() {
     }
 
     checkMark(44);
+    // 手机首屏只有扫码是实心主按钮，手动连接与地址栏对齐。
+    final scan = find.widgetWithText(FilledButton, '扫码连接');
+    final manual = find.widgetWithText(OutlinedButton, '连接主机');
+    expect(tester.getRect(scan).width, tester.getRect(manual).width);
+    expect(
+      tester.getRect(find.byType(TextField).first).left,
+      tester.getRect(manual).left,
+    );
+    expect(tester.getCenter(find.text('或手动连接')).dx, tester.getCenter(scan).dx);
     await capture('login');
+    await tester.tap(find.text('连接帮助'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Codex Remote.app'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     await tester.pumpAndSettle();
@@ -198,6 +216,7 @@ void main() {
     w.emit();
     await tester.pumpAndSettle();
     checkMark(48);
+    expect(find.text('新建第一个会话'), findsOneWidget);
     await capture('workspace-empty');
     tester.view.physicalSize = const Size(390, 844);
     w.projects = [
@@ -304,6 +323,35 @@ void main() {
     expect(find.textContaining('Files mentioned by the user:'), findsNothing);
     expect(tester.takeException(), isNull);
     await capture('attachments');
+    // 在真实会话里打开命令审批。只用模拟请求检查首屏布局，返回时不能发送决定。
+    w.requests = [
+      {
+        'id': 'command',
+        'threadId': 'thread-b',
+        'status': 'pending',
+        'method': 'item/commandExecution/requestApproval',
+        'params': {
+          'command': 'flutter test test/ui_test.dart',
+          'reason': '验证登录和会话页面在小屏幕上的布局。',
+          'cwd': '/workspace/codex-remote/APP',
+        },
+      },
+    ];
+    w.emit();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('等待你的审批'));
+    await tester.pumpAndSettle();
+    for (final brightness in Brightness.values) {
+      tester.platformDispatcher.platformBrightnessTestValue = brightness;
+      await tester.pumpAndSettle();
+      expect(find.text('本次允许').hitTestable(), findsOneWidget);
+      expect(find.text('拒绝').hitTestable(), findsOneWidget);
+      expect(find.text('取消').hitTestable(), findsOneWidget);
+      await capture('command-approval-${brightness.name}');
+    }
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(w.requests.single['status'], 'pending');
     tester.view.viewInsets = const FakeViewPadding(bottom: 320);
     addTearDown(tester.view.resetViewInsets);
     w.requests = [

@@ -4,6 +4,8 @@ export class TextRun {
   kind: string
   text: string
   href: string
+  // 链接的点击行为由 kind 和 href 决定，外层强调只改变文字样式。
+  emphasis: string = ''
 
   constructor(kind: string, text: string, href: string = '') {
     this.kind = kind
@@ -19,6 +21,7 @@ export class MarkdownBlock {
   renderId: number = 0
   // 表头固定放第一行，列数由分隔行确认。空单元格必须保留，否则数据会错列。
   table: string[][] = []
+  columnWidths: number[] = []
   level: number = 0
 
   constructor(kind: string, text: string, label: string = '') {
@@ -58,13 +61,24 @@ function linkEnd(source: string, start: number): number {
   return -1
 }
 
+// 外层段落和强调内容共享限制，避免每段加粗文字都重新获得完整的链接和 Span 额度。
+class InlineContext {
+  runs: TextRun[] = []
+  linksLeft: number = 128
+}
+
 export function inlineText(source: string): TextRun[] {
-  const result: TextRun[] = []
+  const context = new InlineContext()
+  scanInline(source, context, '')
+  return context.runs
+}
+
+function scanInline(source: string, context: InlineContext, emphasis: string): void {
+  const result = context.runs
   // 标记扫描器只在可能的起点做匹配；闭合标记使用有界前瞻。巨量格式碎片降级为
   // 可选择的原文，不让模型回复构造出数千个 Span 使滚动阻塞。
   const marker = new RegExp('\\\\[\\\\`*_~\\[\\]!|]|!?\\[|\\*\\*|__|~~|\\*|_|`+|<https?://', 'gi')
   let start = 0
-  let linkBudget = 128
   let match = marker.exec(source)
   while (match !== null && result.length < 512) {
     const token = match[0]
@@ -75,10 +89,10 @@ export function inlineText(source: string): TextRun[] {
     if (token.startsWith('\\')) {
       end = after
       run.text = token.substring(1)
-    } else if (token.endsWith('[') && linkBudget > 0) {
+    } else if (token.endsWith('[') && context.linksLeft > 0) {
       const labelEnd = source.slice(after, after + 512).indexOf('](')
       if (labelEnd >= 0) {
-        linkBudget--
+        context.linksLeft--
         const target = after + labelEnd + 2
         const close = linkEnd(source, target)
         if (close > target) {
@@ -115,15 +129,23 @@ export function inlineText(source: string): TextRun[] {
       }
     }
     if (end > 0) {
-      if (at > start) result.push(new TextRun('text', source.slice(start, at)))
-      result.push(run)
+      if (at > start) result.push(new TextRun(emphasis || 'text', source.slice(start, at)))
+      // **[下载](<路径>)** 的外层标记先匹配。只对可能含链接的强调内容再扫描一层，
+      // 复用普通链接的路径、转义与协议检查。行内代码始终按原文展示，不能触发下载。
+      if (!emphasis && (run.kind === 'bold' || run.kind === 'italic' || run.kind === 'strike') &&
+        (run.text.includes('](') || new RegExp('<https?://', 'i').test(run.text))) {
+        scanInline(run.text, context, run.kind)
+      } else {
+        if (run.href) run.emphasis = emphasis
+        if (emphasis && run.kind === 'text') run.kind = emphasis
+        result.push(run)
+      }
       marker.lastIndex = end
       start = end
     }
     match = marker.exec(source)
   }
-  if (start < source.length) result.push(new TextRun('text', source.substring(start)))
-  return result
+  if (start < source.length) result.push(new TextRun(emphasis || 'text', source.substring(start)))
 }
 
 // 表格中的转义竖线和行内代码 a|b 属于单元格正文；只有完整表头 + 对齐行才认作表格。
@@ -280,4 +302,33 @@ export function codeRuns(text: string, label: string): TextRun[] {
   }
   if (at < text.length) runs.push(new TextRun('plain', text.slice(at)))
   return runs
+}
+
+// 按实际显示文字测量，链接的原始地址、Markdown 标记都不参与列宽计算。
+// 只有两三列时优先压缩长描述列，保留编号、状态等短列。列数多时不再均分屏宽。
+export function tableWidths(table: string[][], measure: (text: string, header: boolean) => number): number[] {
+  if (!table.length) return []
+  const widths = table[0].map(() => 48)
+  for (let row = 0; row < table.length; row++) {
+    for (let col = 0; col < widths.length; col++) {
+      if (widths[col] >= 280) continue
+      const label = inlineText(table[row][col] || '').map((run: TextRun) => run.text).join('')
+      if (!label) continue
+      const size = label.length > 120 ? 280 : Math.ceil(measure(label, row === 0)) + 18
+      if (Number.isFinite(size)) widths[col] = Math.max(widths[col], Math.min(280, size))
+    }
+  }
+  return widths
+}
+
+export function fittedWidths(widths: number[], available: number): number[] {
+  if (available <= 0 || widths.length > 3) return widths
+  const total = widths.reduce((sum: number, width: number) => sum + width, 0)
+  if (!total) return widths
+  if (total <= available) return widths.map((width: number) => width + (available - total) / widths.length)
+  // 缩窄后至少留出完整短词的位置。若连这个下限也不够，则保留自然宽度和横滑。
+  const base = widths.map((width: number) => Math.min(width, 96))
+  const min = base.reduce((sum: number, width: number) => sum + width, 0)
+  if (available < min || total === min) return widths
+  return widths.map((width: number, col: number) => base[col] + (width - base[col]) * (available - min) / (total - min))
 }

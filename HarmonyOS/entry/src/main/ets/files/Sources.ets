@@ -282,3 +282,25 @@ export function downloadPath(path: string, preview: boolean, size: number = -1):
   return '/api/files?path=' + encodeURIComponent(path) +
     (preview ? '&preview=image' : '&download=1' + (size > LARGE_BYTES ? '&confirmedSize=' + size : ''))
 }
+
+// 只有主机路径本身是 HTML 才提供浏览器入口，聊天中的标题和外部链接不能替代真实路径。
+export function isHtmlFile(source: Row): boolean {
+  return str(source, 'kind') === 'local' && new RegExp('\\.html?$', 'i').test(str(source, 'path'))
+}
+
+// 客户端只拼接已登录主机的固定入口。票据放在片段中，既不透传连接凭据，也不接受任意跳转地址。
+export function htmlPreviewUrl(address: string, response: Row): string {
+  const ticket = str(response, 'ticket')
+  if (ticket.length !== 43 || !new RegExp('^[A-Za-z0-9_-]+$').test(ticket)) {
+    throw new RemoteError('主机没有返回有效的预览凭据，请更新主机后重试。')
+  }
+  return address + '/api/files/preview#' + ticket
+}
+
+// 没有总量时返回 -1，让界面显示不定进度。传输最后一块之后仍需核对缓存，
+// 只有完成校验、进入保存阶段才显示 100%，包括合法的 0 字节文件。
+export function downloadPercent(received: number, total: number, verified: boolean): number {
+  if (verified) return 100
+  if (total <= 0) return -1
+  return Math.max(0, Math.min(99, Math.floor(received * 100 / total)))
+}

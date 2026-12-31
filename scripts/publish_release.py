@@ -18,6 +18,7 @@ PACKAGES = {
     HAP_NAME: ("客户端", "HarmonyOS 5.0.5+（手机、平板）", "**未签名 HAP**，真机安装前须自行签名"),
 }
 CHECKSUMS = "SHA256SUMS.txt"
+NOTES_DIR = Path(__file__).resolve().parent / "release-notes"
 START = "<!-- codex-remote:downloads -->"
 END = "<!-- /codex-remote:downloads -->"
 
@@ -53,6 +54,11 @@ def notes(repo, tag, previous=""):
     before, found, rest = previous.partition(START)
     if found and END in rest:
         return before + guide + rest.partition(END)[2]
+    # 发布任务只检出 scripts，并在 dist 中运行。按当前标签从脚本目录读取中文说明，
+    # 首次发布时放在下载表后面。重跑优先保留已有正文，避免重复追加或覆盖手工编辑。
+    changes = NOTES_DIR / f"{tag}.md"
+    if not previous and changes.is_file():
+        previous = changes.read_text(encoding="utf-8").strip()
     return guide + "\n\n" + previous
 
 

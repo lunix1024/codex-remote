@@ -1,7 +1,7 @@
 name: codex_remote
 description: "连接 Codex Remote 主机的独立安卓客户端。"
 publish_to: 'none'
-version: 1.0.4+23
+version: 1.1.0+25
 
 environment:
   sdk: ^3.13.0
@@ -12,6 +12,8 @@ dependencies:
   # 仅使用透明度、位移与缩放效果；无障碍降级由统一动效组件处理。
   flutter_animate: ^4.5.2
   flutter_markdown_plus: ^1.0.12
+  # 读取已有 Markdown 语法树中的代码语言和标题，避免二次解析正文。
+  markdown: ^7.3.1
   flutter_secure_storage: ^11.2.0
   image: ^4.13.1
   # 扫码识别模型随 APK 打包，首次扫码无需下载 Google Play 服务组件。

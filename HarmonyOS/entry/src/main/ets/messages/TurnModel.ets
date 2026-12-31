@@ -9,6 +9,9 @@ export class MessagePart {
   item: Json
   text: string
   activity: Json[] = []
+  groups: ActivityGroup[] = []
+  failures: number = 0
+  processLabel: string = ''
   files: Json[] = []
 
   constructor(kind: string, item: Json) {
@@ -120,6 +123,11 @@ function userPart(item: Json, cwd: string): MessagePart {
   return part
 }
 
+// 用业务编号标识导航目标，重复标题、同名文件和分页插入不影响定位。
+export function replyAnchor(turn: Json, item: Json): string {
+  return 'reply:' + JSON.stringify([str(turn, 'id'), str(item, 'id')])
+}
+
 export function messageParts(turn: Json, cwd: string): MessagePart[] {
   const parts: MessagePart[] = []
   for (const item of rows(turn, 'items')) {
@@ -142,7 +150,70 @@ export function messageParts(turn: Json, cwd: string): MessagePart[] {
       previous.activity.push(item)
     }
   }
+  // 追加会把一轮分成几段。主机只有整轮耗时，不能把它重复标为各段耗时。
+  let first = true
+  for (const part of parts) {
+    if (part.kind !== 'process') continue
+    part.processLabel = first ? turnDuration(turn) : '执行过程'
+    first = false
+    part.groups = activityGroups(part.activity)
+    part.failures = part.activity.filter((item: Json) => failed(item)).length
+  }
   return parts
+}
+
+// 分组只保存原数组的索引，单条详情仍从最新的时间线取值。刷新时不会复用旧的
+// 输出，也无需为收起的组复制文件补丁或预取日志。
+export class ActivityGroup {
+  start: number
+  indexes: number[] = []
+  title: string = ''
+
+  constructor(start: number) {
+    this.start = start
+  }
+}
+
+function routineAction(item: Json): string {
+  if (failed(item) || str(item, 'status') !== 'completed') return ''
+  switch (str(item, 'type')) {
+    case 'imageView': return '查看图片'
+    case 'collabAgentToolCall': return '协作任务'
+    case 'webSearch': return '检索网页'
+    case 'commandExecution': {
+      const title = str(item, 'title')
+      if (title.startsWith('读取')) return '读取文件'
+      if (title.startsWith('搜索')) return '搜索代码'
+      if (title.startsWith('查找') || title.startsWith('列出')) return '查找文件'
+      return '运行命令'
+    }
+    default: return ''
+  }
+}
+
+// 所有说明、失败、文件变动和进行中的活动均单列。只有相邻的常规成功操作
+// 可以归并，标题只使用类别与总数，避免在摘要里拼接命令参数。
+function activityGroups(items: Json[]): ActivityGroup[] {
+  const groups: ActivityGroup[] = []
+  let i = 0
+  while (i < items.length) {
+    const group = new ActivityGroup(i)
+    const actions: string[] = []
+    while (i < items.length) {
+      const action = routineAction(items[i])
+      if (!action) break
+      if (!actions.includes(action)) actions.push(action)
+      group.indexes.push(i++)
+    }
+    if (!group.indexes.length) group.indexes.push(i++)
+    const count = group.indexes.length
+    if (count > 1) {
+      group.title = actions.slice(0, 2).join('、') + (actions.length > 2 ? '等' : '') +
+        ' · ' + count.toString() + (actions.length === 1 ? ' 次' : ' 项')
+    }
+    groups.push(group)
+  }
+  return groups
 }
 
 export function turnDuration(turn: Json): string {

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>网页预览 · Codex Remote</title>
+<style>
+  body { margin: 0; color: #48465b; font: 16px system-ui; }
+  p { text-align: center; margin: 35vh 24px 0; }
+  iframe { position: fixed; inset: 0; border: 0; width: 100%; height: 100%; background: white; }
+</style>
+<p id="status">正在打开网页…</p>
+<form action="/api/files/preview/content" method="post" target="preview" hidden>
+  <input type="hidden" name="ticket">
+</form>
+<script>
+  // URL 只携带首次交换用的随机票据。每个历史条目有自己的随机索引，历史记录不保存续期凭据。
+  // 即使同一个标签页打开了多个文件，后退也不能把另一份文件的凭据用于当前预览。
+  (async () => {
+    const status = document.getElementById('status');
+    const initial = location.hash.slice(1);
+    const id = initial ? crypto.getRandomValues(new Uint32Array(4)).join('-') : history.state?.id;
+    history.replaceState({id}, '', location.pathname);
+    const key = 'codex-preview-' + id;
+    const expired = '预览已失效，请回到客户端重新打开。';
+    let token = initial;
+    try {
+      if (!token && id) token = sessionStorage.getItem(key);
+      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+        status.textContent = expired;
+        return;
+      }
+      // 只在打开或刷新时轮换，不用定时器给后台标签无限续期。刷新端点不依赖浏览器 Cookie。
+      const response = await fetch('/api/files/preview/refresh', {
+        method: 'POST', credentials: 'omit', redirect: 'error', body: new URLSearchParams({ticket: token})
+      });
+      if (response.status === 410) {
+        status.textContent = expired;
+        sessionStorage.removeItem(key);
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const {access, refresh} = await response.json();
+      try { sessionStorage.setItem(key, refresh); } catch { /* 禁用存储时仍允许本次预览。 */ }
+      // 通过独立响应加载原始网页，禁止把附件内容拼到当前页面。子页面只获得渲染权限。
+      const frame = document.createElement('iframe');
+      frame.title = '网页预览';
+      frame.name = 'preview';
+      frame.setAttribute('sandbox', 'allow-scripts');
+      document.body.append(frame);
+      const form = document.forms[0];
+      form.elements.ticket.value = access;
+      form.submit();
+      form.elements.ticket.value = '';
+    } catch {
+      status.textContent = '无法打开网页，请检查主机连接后重试。';
+    }
+  })();
+</script>
+</html>

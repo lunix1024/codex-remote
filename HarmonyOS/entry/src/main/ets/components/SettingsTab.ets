@@ -17,7 +17,7 @@ export struct SettingsTab {
   private readonly modes: string[] = ['system', 'light', 'dark'];
 
   private remaining(): number {
-    // 同一账户刷新时工作台保留旧快照。失败状态单独标注，不让数字、圆环和进度条
+    // 同一账户刷新时工作台保留旧快照。失败状态单独标注，不让数字和圆环
     // 先退回空白或 0 再重新出现，也不从其他额度或积分推算周余额。
     return quotaPercent(obj(this.w.quota, 'weekly'));
   }
@@ -64,11 +64,11 @@ export struct SettingsTab {
     Stack() {
       if (this.remaining() >= 0) {
         Progress({ value: this.remaining(), total: 100, type: ProgressType.Ring })
-          .width(32).height(32).style({ strokeWidth: 3, enableSmoothEffect: true }).color(this.quotaColor())
+          .width(44).height(44).style({ strokeWidth: 3, enableSmoothEffect: true }).color(this.quotaColor())
           .backgroundColor(line(this.dark))
         QuotaValue({ value: this.remaining(), colorValue: ink(this.dark), ring: true })
       } else {
-        Circle().width(29).height(29).fill(Color.Transparent).stroke(line(this.dark)).strokeWidth(3)
+        Circle().width(41).height(41).fill(Color.Transparent).stroke(line(this.dark)).strokeWidth(3)
         Text('—').fontSize(uiText(13)).maxFontScale(1).fontWeight(600).fontColor(ink(this.dark))
       }
     }.width(48).height(48)
@@ -76,28 +76,21 @@ export struct SettingsTab {
 
   @Builder
   private account() {
-    Column() {
-      Row() {
+    Row({ space: 12 }) {
+      Column({ space: 4 }) {
         Text(str(this.w.quota, 'planType') ? 'Codex · ' + str(this.w.quota, 'planType') : 'Codex 信息')
-          .fontSize(uiText(17)).lineHeight(uiText(17) * 1.4).letterSpacing(0.25).fontWeight(FontWeight.Bold)
-          .fontColor(ink(this.dark)).layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
-        this.quotaRing()
-      }.width('100%')
-      if (this.remaining() >= 0) {
-        Progress({ value: this.remaining(), total: 100, type: ProgressType.Linear })
-          .style({ strokeWidth: 7, enableSmoothEffect: true }).height(7).width('100%').borderRadius(8)
-          .color(this.quotaColor()).backgroundColor(paper(this.dark)).margin({ top: 8 })
-        QuotaValue({ value: this.remaining(), prefix: '本周剩余额度 ', colorValue: ink(this.dark) }).margin({ top: 12 })
-      } else {
-        Text(this.w.quotaError || (this.w.quotaBusy ? '正在读取周额度…' : '周剩余额度暂不可用'))
-          .fontColor(ink(this.dark)).fontSize(uiText(14)).lineHeight(uiText(14) * 1.4).letterSpacing(0.25)
-          .fontWeight(600).margin({ top: 12 })
-      }
-      if (this.remaining() >= 0 && this.resetLabel()) {
-        Text(this.resetLabel()).fontSize(uiText(13)).lineHeight(uiText(13) * 1.4).letterSpacing(0.25).fontColor(muted(this.dark))
-      }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(18).borderRadius(18)
-      .backgroundColor(tint(this.dark)).accessibilityGroup(true)
+          .fontSize(uiText(17)).fontWeight(600).fontColor(ink(this.dark)).wordBreak(WordBreak.BREAK_ALL)
+        Text(this.remaining() >= 0 ? '本周剩余额度' :
+          this.w.quotaError || (this.w.quotaBusy ? '正在读取周额度…' : '周剩余额度暂不可用'))
+          .fontColor(muted(this.dark)).fontSize(uiText(14))
+        if (this.remaining() >= 0 && this.resetLabel()) {
+          Text(this.resetLabel()).fontSize(uiText(13)).fontColor(muted(this.dark))
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      this.quotaRing()
+      Glyph({ icon: $r('app.media.ic_chevron'), colorValue: muted(this.dark), side: 16 })
+    }.width('100%').padding(16).borderRadius(16)
+      .backgroundColor(fill(this.dark)).accessibilityGroup(true)
       .accessibilityText('Codex 信息，' + (this.remaining() >= 0 ? '本周剩余额度 ' + this.remaining() + '%' : '周额度暂不可用') +
         (this.w.quotaStale ? '，暂未更新，点刷新重试' : ''))
       // 进入明细只展开当前快照。读取动作只在用户明确点刷新时触发。

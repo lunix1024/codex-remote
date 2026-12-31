@@ -2,7 +2,7 @@ import { Remote, Row as Data, str, flag, obj } from '../network/Remote';
 import { Workbench } from '../services/Workbench';
 import { projectLabel } from '../services/Projects';
 import { timeLabel } from '../services/Timeline';
-import { paper, ink, muted, fill, line, accent, action, tint, bad, good, stateIcon, stateColor, Glyph, MenuItemRow, TabHeading } from './Palette';
+import { paper, ink, muted, fill, line, accent, action, tint, bad, stateIcon, stateColor, Glyph, MenuItemRow, TabHeading } from './Palette';
 import { uiText } from './Typography';
 import { pageFade } from './Motion';
 import { SettingsTab } from './SettingsTab';
@@ -119,9 +119,9 @@ export struct Home {
     this.w.exitInboxMode();
   }
 
-  private projectColor(index: number): string {
-    const colors = [accent(this.dark), stateColor('待回复', this.dark), good(this.dark), stateColor('待审批', this.dark)];
-    return colors[index % colors.length];
+  // 完成和空闲仅用形状区分。警告、待处理与执行中的颜色保留，便于快速定位。
+  private quiet(state: string): boolean {
+    return ['已完成', '已停止', '就绪', '未运行'].includes(state);
   }
 
   private statusSize(): number {
@@ -381,8 +381,9 @@ export struct Home {
   conversation(thread: Data, state: string) {
     Row({ space: 13 }) {
       Stack() {
-        Glyph({ icon: stateIcon(state), side: this.statusSize(), colorValue: stateColor(state, this.dark) })
-      }.height(this.statusSize() + 20).width(this.statusSize() + 20).borderRadius(14).backgroundColor((this.dark ? '#2E' : '#1A') +
+        Glyph({ icon: stateIcon(state), side: this.statusSize(), colorValue: this.quiet(state) ? muted(this.dark) : stateColor(state, this.dark) })
+      }.height(this.statusSize() + 20).width(this.statusSize() + 20).borderRadius(14)
+        .backgroundColor(this.quiet(state) ? Color.Transparent : (this.dark ? '#2E' : '#1A') +
         stateColor(state, this.dark).slice(1))
       Column({ space: 5 }) {
         Row({ space: 6 }) {
@@ -403,7 +404,7 @@ export struct Home {
         // 系统大字号时，固定高度把日期、未读标记或状态挤出会话单元。
         Text() {
           Span(this.w.threadLabel(thread) + ' · ').fontColor(muted(this.dark))
-          Span(state).fontColor(state === '已完成' ? muted(this.dark) : stateColor(state, this.dark))
+          Span(state).fontColor(this.quiet(state) ? muted(this.dark) : stateColor(state, this.dark))
         }.fontSize(uiText(13.5)).letterSpacing(0.25).lineHeight(uiText(13.5) * 1.4).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).constraintSize({ minHeight: 78 }).justifyContent(FlexAlign.Center)
         .padding({ top: 12, bottom: 12 }).border({ width: { bottom: 0.55 }, color: line(this.dark) })
@@ -437,7 +438,7 @@ export struct Home {
             if (!this.w.loading) {
               if (!this.filtered(this.w.filter).length) {
                 Text(this.emptyHint()).fontSize(uiText(15)).fontColor(muted(this.dark)).textAlign(TextAlign.Center)
-              } else if (!this.w.cursor) {
+              } else if (!this.w.cursor && this.w.hasMoreThanOnePage()) {
                 Text('已显示全部会话').fontSize(uiText(13)).fontColor(muted(this.dark))
               }
             }
@@ -448,7 +449,7 @@ export struct Home {
             } else if (this.w.loading && !this.w.threads.length) {
               LoadingProgress().height(24).width(24).color(accent(this.dark))
             }
-          }.width('100%').padding(18)
+          }.width('100%').padding(this.w.cursor || !this.filtered(this.w.filter).length || this.w.hasMoreThanOnePage() ? 18 : 0)
         }
       }.width('100%').height('100%').scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
@@ -504,14 +505,14 @@ export struct Home {
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
         // 项目来自主机目录；同名项目必须通过真实路径区分，不能由分页会话估算总条数。
-        ForEach(this.w.projects, (item: Data, index: number) => {
+        ForEach(this.w.projects, (item: Data) => {
           ListItem() {
             MenuItemRow({ caption: projectLabel(item), sub: str(item, 'path'), dark: this.dark,
-              iconColor: this.projectColor(index), onTap: () => this.selectProject(str(item, 'id')) })
+              neutral: this.w.project !== str(item, 'id'), onTap: () => this.selectProject(str(item, 'id')) })
           }
-        }, (item: Data, index: number) => JSON.stringify([index, str(item, 'id'), projectLabel(item), str(item, 'path')]))
+        }, (item: Data, index: number) => JSON.stringify([index, this.w.project === str(item, 'id'), str(item, 'id'), projectLabel(item), str(item, 'path')]))
         ListItem() {
-          MenuItemRow({ caption: '无项目', dark: this.dark, icon: $r('app.media.ic_chat'), neutral: true,
+          MenuItemRow({ caption: '无项目', dark: this.dark, icon: $r('app.media.ic_chat'), neutral: this.w.project !== '__none__',
             onTap: () => this.selectProject('__none__') })
         }
         ListItem() {

@@ -88,10 +88,53 @@ fn matches_target(raw: &[u8], executable: &Path) -> bool {
             .is_some_and(|target| same_path(Path::new(target), executable))
 }
 
+/// 对已核验的 ChatGPT 包别名，使用 Windows 通知激活 ChatGPT.exe 时的浏览器目录。
+/// 这个版本的 Owl 按启动入口选择单实例锁。别名默认落在 web\chatgpt-desktop，
+/// 通知则落在 web\Codex。两份锁都能成功取得，导致点击通知时另起一套桌面和后端。
+fn notification_profile(executable: &Path, roaming: &Path) -> Option<PathBuf> {
+    if !roaming.is_absolute() || !executable.file_name()?.eq_ignore_ascii_case("ChatGPT.exe") {
+        return None;
+    }
+    // 仅匹配已验证的正式版布局。旧版、其他分发渠道或未知目录布局沿用桌面默认值。
+    // 不把配置文件中的任意字符串拼成路径，也不对目录做 canonicalize：首次启动时
+    // 目录可能尚不存在，MSIX 的实际落盘位置由桌面进程自行重定向。
+    let settings =
+        std::fs::read_to_string(executable.parent()?.join("resources/owl-app.ini")).ok()?;
+    let mut lines = settings
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim);
+    if lines.next()? != "[Owl]"
+        || !lines
+            .take_while(|line| !line.starts_with('['))
+            .any(|line| line == "UserDataDirectoryName=Codex")
+    {
+        return None;
+    }
+    Some(roaming.join(r"Codex\web\Codex"))
+}
+
+/// 仅在创建 Windows 桌面进程前补齐参数。隔离验收自行指定的目录优先，直启 EXE
+/// 不需要修正。返回值仍只表示是否使用包别名，与能否识别浏览器目录无关。
+fn prepare_launch(command: &mut Command, executable: &Path, roaming: Option<&Path>) -> bool {
+    let packaged = !same_path(Path::new(command.as_std().get_program()), executable);
+    if packaged && command.as_std().get_args().next().is_none() {
+        if let Some(profile) = roaming.and_then(|root| notification_profile(executable, root)) {
+            // 只指定 Chromium 的实例目录，不改 CODEX_HOME、登录配置或桥接环境。
+            // 整个开关是一个参数，避免用户名含空格时路径被拆成多个启动参数。
+            let mut argument = std::ffi::OsString::from("--user-data-dir=");
+            argument.push(profile);
+            command.arg(argument);
+        }
+    }
+    packaged
+}
+
 /// 别名在校验后仍可能遇到 Store 更新。用本次创建的进程句柄复查包族及主程序
 /// 路径。若无法确认，只报告异常；不补开另一个实例，也不终止已经启动的桌面。
 pub(super) fn spawn(command: &mut Command, executable: &Path) -> Result<Child> {
-    let packaged = !same_path(Path::new(command.as_std().get_program()), executable);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let packaged = prepare_launch(command, executable, roaming.as_deref());
     let child = command
         .spawn()
         .map_err(|_| AppError::internal("无法启动 Codex App，请检查应用执行别名和安装权限。"))?;
@@ -125,6 +168,9 @@ pub fn matches_process(child: &Child, executable: &Path) -> bool {
     let actual = PathBuf::from(std::ffi::OsString::from_wide(&path[..length as usize]));
     same_path(&actual, executable)
 }
+
+#[cfg(test)]
+mod notification_test;
 
 #[cfg(test)]
 mod tests {
@@ -176,5 +222,68 @@ mod tests {
         let fake = dir.path().join(ALIAS);
         std::fs::write(&fake, b"MZ").unwrap();
         assert!(!alias_matches(&fake, &fake));
+    }
+
+    #[test]
+    fn notification_and_alias_share_the_native_profile() {
+        // Windows 点击通知时使用清单里的 ChatGPT.exe。别名激活必须指向同一把
+        // 单实例锁，且保留包激活入口、桥接环境及含空格的中文目录边界。
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ChatGPT.exe");
+        let resources = dir.path().join("resources");
+        std::fs::create_dir(&resources).unwrap();
+        std::fs::write(
+            resources.join("owl-app.ini"),
+            "[Owl]\r\nUserDataDirectoryName=Codex\r\nAppVersion=26.1218.102019\r\n",
+        )
+        .unwrap();
+        let roaming = Path::new(r"C:\Users\测试 用户\AppData\Roaming");
+        let mut command = Command::new(ALIAS);
+        command.env("CODEX_CLI_PATH", "adapter.exe");
+        assert!(prepare_launch(&mut command, &executable, Some(roaming)));
+        let command = command.as_std();
+        assert_eq!(command.get_program(), ALIAS);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [r"--user-data-dir=C:\Users\测试 用户\AppData\Roaming\Codex\web\Codex"],
+            "不能让别名使用 web\\chatgpt-desktop，否则通知会在 web\\Codex 另开主窗口"
+        );
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "CODEX_CLI_PATH" && value == Some(std::ffi::OsStr::new("adapter.exe"))
+        }));
+    }
+
+    #[test]
+    fn notification_profile_preserves_fallbacks_and_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ChatGPT.exe");
+        let roaming = dir.path();
+        let config = dir.path().join("resources/owl-app.ini");
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        // 不支持的安装仍然需要复核 MSIX 身份，不能因未加参数就退回直启模式。
+        let mut unknown = Command::new(ALIAS);
+        assert!(prepare_launch(&mut unknown, &executable, Some(roaming)));
+        assert!(unknown.as_std().get_args().next().is_none());
+        for other in [
+            "[Owl]\nUserDataDirectoryName=Codex (Beta)",
+            "[Owl]\nUserDataDirectoryName=..\\Custom",
+            "[Owl]\n[Other]\nUserDataDirectoryName=Codex",
+        ] {
+            std::fs::write(&config, other).unwrap();
+            assert!(notification_profile(&executable, roaming).is_none());
+        }
+        std::fs::write(&config, "[Owl]\nUserDataDirectoryName=Codex").unwrap();
+        assert!(notification_profile(&executable, Path::new("relative")).is_none());
+        assert!(notification_profile(&dir.path().join("Codex.exe"), roaming).is_none());
+        let mut direct = Command::new(&executable);
+        assert!(!prepare_launch(&mut direct, &executable, Some(roaming)));
+        assert!(direct.as_std().get_args().next().is_none());
+
+        // 显式传入的隔离目录必须保持唯一，不能追加指向个人桌面的第二个参数。
+        let mut isolated = Command::new(ALIAS);
+        let custom = r"--user-data-dir=D:\test\空白目录";
+        isolated.arg(custom);
+        assert!(prepare_launch(&mut isolated, &executable, Some(roaming)));
+        assert_eq!(isolated.as_std().get_args().collect::<Vec<_>>(), [custom]);
     }
 }

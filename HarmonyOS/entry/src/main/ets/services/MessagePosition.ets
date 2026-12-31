@@ -28,9 +28,22 @@ export class MessagePosition {
     return true;
   }
 
+  // 布局和滚动偏移都会按物理像素取整，末尾不足 1 vp 的误差不显示跳转入口。
+  atEnd(offset: number): boolean {
+    return offset >= this.content - this.viewport - 1;
+  }
+
   private jump(offset: number): void {
     const end = Math.max(0, this.content - this.viewport);
     this.scroll.scrollTo({ xOffset: 0, yOffset: Math.min(end, Math.max(0, offset)), animation: false });
+  }
+
+  // 目录跳转和恢复阅读位置都属于用户主动阅读，不开启自动跟底。
+  // 让后续键盘动画、流式补字沿用同一个跟随判断。
+  seek(offset: number): void {
+    this.previousFirst = '';
+    this.following = false;
+    this.jump(offset);
   }
 
   latest(): void {

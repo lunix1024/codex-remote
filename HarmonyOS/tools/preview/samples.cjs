@@ -30,7 +30,8 @@ function mount(load, page, name, dark, photos) {
   // 限额、模型、项目均为虚拟主机的响应。保持字段与 Rust 公开接口一致，
   // 以便通过截图核对长标签、七天窗口、零余额和审批方式的可读性。
   w.options.models = [defaultModel, '示例模型'].map(id => ({
-    id, name: id, defaultEffort: 'medium',
+    // 默认模型模拟支持 Fast 的主机，开关保持关闭。第二个模型沿用不支持时的展示。
+    id, name: id, defaultEffort: 'medium', supportsFast: id === defaultModel,
     efforts: ['low', 'medium', 'high', 'xhigh', 'ultra'].map(reasoningEffort => ({ reasoningEffort }))
   }))
   w.quota = { planType: 'Plus', resetCredits: { availableCount: 1, credits: null }, windows: [

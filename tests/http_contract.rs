@@ -976,9 +976,33 @@ async fn session_settings_roundtrip_and_enforced_reviewer_are_authoritative() {
     let cookie = app.login().await;
     let options = ok_json(app.get("/api/session-options", &cookie).await).await;
     assert_eq!(options["models"][0]["id"], "fixture-model");
+    let efforts: Vec<_> = options["models"][0]["efforts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["reasoningEffort"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        efforts,
+        [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ]
+    );
+    assert_eq!(options["models"][0]["supportsFast"], true);
+    assert_eq!(options["models"][0]["defaultFast"], true);
+    assert_eq!(options["models"][1]["supportsFast"], false);
+    assert_eq!(options["models"][1]["defaultFast"], false);
+    assert_eq!(options["models"][2]["supportsFast"], true);
     assert_eq!(options["defaults"]["approvalsReviewer"], "auto_review");
     assert!(!options.to_string().contains("do-not-expose"));
-    let requested = json!({"model":"fixture-model","effort":"low","approvalsReviewer":"user"});
+    let requested =
+        json!({"model":"fixture-model","effort":"low","approvalsReviewer":"user","fastMode":false});
     let created = ok_json(
         app.post(
             "/api/threads",
@@ -990,9 +1014,10 @@ async fn session_settings_roundtrip_and_enforced_reviewer_are_authoritative() {
     .await;
     assert_eq!(created["thread"]["settings"]["approvalsReviewer"], "user");
     assert_eq!(created["thread"]["settings"]["effort"], "low");
+    assert_eq!(created["thread"]["settings"]["fastMode"], false);
     let id = created["thread"]["id"].as_str().unwrap();
     let path = format!("/api/threads/{id}/settings");
-    let body = json!({"operationId":"update-settings-001","settings":{"model":"fixture-model","effort":"high","approvalsReviewer":"auto_review"}});
+    let body = json!({"operationId":"update-settings-001","settings":{"model":"fixture-model","effort":"high","approvalsReviewer":"auto_review","fastMode":true}});
     let (first, retry) = tokio::join!(
         app.post(&path, &cookie, body.clone()),
         app.post(&path, &cookie, body)
@@ -1000,6 +1025,11 @@ async fn session_settings_roundtrip_and_enforced_reviewer_are_authoritative() {
     let saved = ok_json(first).await;
     assert_eq!(saved, ok_json(retry).await);
     assert_eq!(saved["settings"]["approvalsReviewer"], "auto_review");
+    assert_eq!(saved["settings"]["fastMode"], true);
+    assert_eq!(
+        app.backend.state.lock().unwrap().settings[id]["serviceTier"],
+        "priority"
+    );
     assert_eq!(app.backend.count("thread/settings/update"), 1);
     let detail = ok_json(app.get(&format!("/api/threads/{id}"), &cookie).await).await;
     assert_eq!(detail["thread"]["settings"]["effort"], "high");
@@ -1015,11 +1045,31 @@ async fn session_settings_roundtrip_and_enforced_reviewer_are_authoritative() {
     app.backend.state.lock().unwrap().enforced_reviewer = Some("user".into());
     let constrained = ok_json(app.post(&path, &cookie, json!({"operationId":"update-settings-002","settings":{"approvalsReviewer":"auto_review"}})).await).await;
     assert_eq!(constrained["settings"]["approvalsReviewer"], "user");
+    // 仅修改审核人要保留 Fast。显式关闭必须清空层级，同时保留已有的强度。
+    assert_eq!(constrained["settings"]["fastMode"], true);
+    let standard = ok_json(
+        app.post(
+            &path,
+            &cookie,
+            json!({"operationId":"update-settings-003","settings":{"fastMode":false}}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(standard["settings"]["fastMode"], false);
+    assert_eq!(standard["settings"]["effort"], "high");
+    assert_eq!(
+        app.backend.state.lock().unwrap().settings[id].get("serviceTier"),
+        Some(&Value::Null)
+    );
     for (index, invalid) in [
         json!({"sandbox":"danger-full-access"}),
         json!({"effort":"invalid"}),
         json!({"approvalsReviewer":"never"}),
         json!({"model":false}),
+        json!({"fastMode":"true"}),
+        json!({"fastMode":null}),
+        json!({"serviceTier":"priority"}),
     ]
     .into_iter()
     .enumerate()
@@ -1036,7 +1086,52 @@ async fn session_settings_roundtrip_and_enforced_reviewer_are_authoritative() {
         );
     }
     assert_eq!(app.post("/api/threads/history-00/settings", &cookie, json!({"operationId":"readonly-settings-001","settings":{"approvalsReviewer":"auto_review"}})).await.status(), StatusCode::CONFLICT);
-    assert_eq!(app.backend.count("thread/settings/update"), 2);
+    assert_eq!(app.backend.count("thread/settings/update"), 3);
+    assert_eq!(app.backend.count("turn/start"), 0);
+    app.shutdown().await;
+}
+
+/// 桌面首次发送前尚未写入历史，resume 会失败。只能用本会话的真实设置通知确认，
+/// 不应为了验证速度而发出任何模型请求。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_mode_before_first_message_uses_desktop_notification() {
+    let mut app = Harness::start().await;
+    let cookie = app.login().await;
+    let created = ok_json(
+        app.post(
+            "/api/threads",
+            &cookie,
+            json!({"operationId":"fast-empty-create","settings":{"fastMode":true,"effort":"max"}}),
+        )
+        .await,
+    )
+    .await;
+    let id = created["thread"]["id"].as_str().unwrap();
+    assert_eq!(created["thread"]["settings"]["fastMode"], true);
+    assert_eq!(created["thread"]["settings"]["effort"], "max");
+    app.backend.state.lock().unwrap().no_rollout = true;
+    let path = format!("/api/threads/{id}/settings");
+    let off = ok_json(
+        app.post(
+            &path,
+            &cookie,
+            json!({"operationId":"fast-empty-disable","settings":{"fastMode":false}}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(off["settings"]["fastMode"], false);
+    let on = ok_json(
+        app.post(
+            &path,
+            &cookie,
+            json!({"operationId":"fast-empty-enable","settings":{"fastMode":true,"effort":"persistent"}}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(on["settings"]["fastMode"], true);
+    assert_eq!(on["settings"]["effort"], "persistent");
     assert_eq!(app.backend.count("turn/start"), 0);
     app.shutdown().await;
 }
@@ -1063,6 +1158,8 @@ async fn new_sessions_explicitly_select_automatic_approval_review() {
         .unwrap();
     assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
     assert_eq!(start["params"]["approvalPolicy"], "on-request");
+    assert!(start["params"].get("serviceTier").is_none());
+    assert_eq!(created["thread"]["settings"]["fastMode"], true);
     app.shutdown().await;
 }
 
@@ -1366,6 +1463,7 @@ struct BackendState {
     // 模拟上游持久化设置及受管策略，测试回执不能被本地选择冒充。
     settings: HashMap<String, Value>,
     enforced_reviewer: Option<String>,
+    no_rollout: bool,
     turns: HashMap<String, Vec<Value>>,
     creates: usize,
     starts: usize,
@@ -1530,10 +1628,26 @@ fn handle_rpc(
             }
         }
         "config/read" => {
-            json!({"config":{"model":"fixture-model","model_reasoning_effort":"high","private_fixture_secret":"do-not-expose"}})
+            json!({"config":{"model":"fixture-model","model_reasoning_effort":"high","service_tier":"priority","private_fixture_secret":"do-not-expose"}})
         }
         "model/list" => {
-            json!({"data":[{"id":"fixture-id","model":"fixture-model","displayName":"测试模型","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"快速"},{"reasoningEffort":"high","description":"深入"}]}],"nextCursor":null})
+            // 覆盖桌面七档，包括原来被客户端过滤的 max 与新增的 persistent。
+            let efforts: Vec<_> = [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ]
+            .iter()
+            .map(|id| json!({"reasoningEffort":id,"description":id}))
+            .collect();
+            json!({"data":[{"id":"fixture-id","model":"fixture-model","displayName":"测试模型","hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":efforts,
+                "serviceTiers":[{"id":"priority","name":"Fast","description":"do-not-expose"}]},
+                {"model":"standard","serviceTiers":[],"additionalSpeedTiers":["fast"]},
+                {"model":"legacy","additionalSpeedTiers":["fast"]}],"nextCursor":null})
         }
         "thread/settings/update" => {
             let thread_id = params["threadId"].as_str().unwrap();
@@ -1541,6 +1655,7 @@ fn handle_rpc(
             for key in [
                 "model",
                 "effort",
+                "serviceTier",
                 "approvalsReviewer",
                 "approvalPolicy",
                 "collaborationMode",
@@ -1597,6 +1712,11 @@ fn handle_rpc(
             json!({})
         }
         "thread/resume" => {
+            if state.no_rollout {
+                return Some(
+                    json!({"id":id,"error":{"code":-32600,"message":"no rollout found for thread id"}}),
+                );
+            }
             // 只有这一条旧会话可以由共享实例恢复，其余未加载历史模拟其他实例占用。
             if params["threadId"] == "history-01" {
                 assert_eq!(params["excludeTurns"], true);
@@ -1703,6 +1823,7 @@ fn handle_rpc(
                 .created_threads
                 .insert(thread_id.clone(), thread.clone());
             let mut settings = json!({"model":params["model"].as_str().unwrap_or("fixture-model"),
+                "serviceTier":params.get("serviceTier").cloned().unwrap_or_else(|| json!("priority")),
                 "effort":params["config"]["model_reasoning_effort"].as_str().unwrap_or("high"),
                 "approvalsReviewer":params["approvalsReviewer"].as_str().unwrap_or("user"),"approvalPolicy":"on-request"});
             // 模拟安装版返回的实际模式，而不是由网关臆造 default。
@@ -3002,4 +3123,96 @@ async fn managed_host_survives_desktop_loss_and_discovers_new_endpoint() {
     assert!(status().await.get("recovery").is_none());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_preview_only_renews_one_snapshot_and_never_authenticates_api() {
+    let mut app = Harness::start().await;
+    let route = "/api/files/preview";
+    let bytes = format!("<!doctype html><h1>网页</h1>{}", " ".repeat(1024 * 1024));
+    let path = app.attachment_fixture("网页.HTML", bytes.as_bytes(), bytes.as_bytes());
+    let other = app.attachment_fixture("other.txt", b"other", b"other");
+    let data = json!({"path":path});
+    assert_eq!(app.post(route, "", data.clone()).await.status(), 401);
+    let cookie = app.login().await;
+    assert_eq!(
+        app.post(route, &cookie, json!({"path":other}))
+            .await
+            .status(),
+        415
+    );
+    let issue = app.post(route, &cookie, data).await;
+    assert_eq!(issue.status(), 200);
+    let ticket = issue.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ticket.len(), 43);
+    assert!(!cookie.contains(&ticket));
+    let exchange = |action: &str, token: &str| {
+        app.client
+            .post(format!("{}{route}/{action}", app.base))
+            .header("sec-fetch-site", "same-origin")
+            .body(format!("ticket={token}"))
+            .send()
+    };
+    let first = exchange("refresh", &ticket)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let access = first["access"].as_str().unwrap();
+    let refresh = first["refresh"].as_str().unwrap();
+    assert_eq!(exchange("refresh", &ticket).await.unwrap().status(), 410);
+    assert_eq!(exchange("refresh", access).await.unwrap().status(), 410);
+    assert_eq!(exchange("content", refresh).await.unwrap().status(), 410);
+    for value in [&ticket[..], access, refresh] {
+        assert_eq!(
+            app.get(
+                &app.attachment_url(&other),
+                &format!("codex_remote_session={value}")
+            )
+            .await
+            .status(),
+            401
+        );
+    }
+    let result = exchange("content", access).await.unwrap();
+    assert_eq!(result.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(result.headers()["cache-control"], "no-store");
+    let policy = result.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(policy.contains("sandbox allow-scripts") && !policy.contains("allow-same-origin"));
+    assert_eq!(result.text().await.unwrap(), bytes);
+    assert_eq!(exchange("content", access).await.unwrap().status(), 410);
+    let second = exchange("refresh", refresh)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(exchange("refresh", refresh).await.unwrap().status(), 410);
+    assert_eq!(app.backend.count("fs/readFile"), 1);
+    assert_eq!(
+        app.post("/api/logout", &cookie, json!({})).await.status(),
+        200
+    );
+    assert_eq!(
+        exchange("content", second["access"].as_str().unwrap())
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    assert_eq!(
+        exchange("refresh", second["refresh"].as_str().unwrap())
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    app.shutdown().await;
 }

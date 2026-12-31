@@ -17,7 +17,8 @@ const stubs = [
 const body = stubs + '\n' + stripTypeScriptTypes(
   ['network/Protocol', 'files/Sources', 'files/Transfer', 'files/Attachments', 'files/Thumbnails'].map(source).join('\n'))
 const { attachment, toolAttachments, userAttachment, saveName, hostPath, uploadPath, checkReceipt, downloadPath,
-  LARGE_BYTES, Transfer, Attachments, ThumbnailCache, fs, rcp, picker, scanBarcode } =
+  LARGE_BYTES, Transfer, Attachments, ThumbnailCache, fs, rcp, picker, scanBarcode, isHtmlFile, htmlPreviewUrl,
+  downloadPercent, bytesText } =
   await import('data:text/javascript;base64,' + Buffer.from(body).toString('base64'))
 
 test('两种桌面路径、真实文件名、行号、空格和百分号分别处理', () => {
@@ -107,6 +108,85 @@ function setup(contentType = 'image/png') {
   }
   return { calls, paths }
 }
+
+test('全屏附件页允许子控件接收触摸，预览超限时仍能主动下载', () => {
+  // Node 不运行 ArkUI 命中测试。防止根容器再次屏蔽整页按钮，系统选择器另在模拟器点按验证。
+  const page = source('files/FilePreview')
+  assert.ok(!page.includes('HitTestMode.Block'))
+  const header = page.slice(page.indexOf('private previewHeader()'), page.indexOf('private confirmLarge()'))
+  assert.ok(header.includes('this.metadata()'))
+  assert.ok(!header.includes('下载'))
+  assert.equal(page.match(/this\.bottomActions\(\)/g)?.length, 1)
+  assert.ok(page.includes("this.actionButton(true, false, '下载原件')"))
+})
+
+test('下载报告当前和总字节，缺少长度时使用原件大小，文件校验后才显示 100%', async () => {
+  setup()
+  const samples = []
+  let events
+  fs.stat = async () => ({ size: 4096, isFile: () => true })
+  rcp.createSession = options => ({
+    async get() {
+      events = options.requestConfiguration.tracing.httpEventsHandler
+      events.onDownloadProgress(0, 1024)
+      events.onDownloadProgress(0, 2048)
+      // 传输暂停时，限频窗口内的最后一次回调也要显示出来。
+      await new Promise(resolve => setTimeout(resolve, 200))
+      assert.deepEqual(samples.at(-1), [2048, 4096])
+      return { statusCode: 200, headers: {} }
+    },
+    close() {}
+  })
+  await new Transfer().download(api, attachment('/tmp/doc.pdf', ''), '/tmp/cache', false, 4096,
+    (current, total) => samples.push([current, total]))
+  assert.equal(events.onUploadProgress, undefined)
+  events.onDownloadProgress(4096, 4096)
+  assert.deepEqual(samples, [[1024, 4096], [2048, 4096], [4096, 4096]])
+  assert.equal(downloadPercent(...samples[0], false), 25)
+  assert.equal(samples[0].map(bytesText).join(' / '), '1.0 KiB / 4.0 KiB')
+  assert.equal(downloadPercent(...samples[2], false), 99)
+  assert.equal(downloadPercent(...samples[2], true), 100)
+  assert.equal(downloadPercent(1024, -1, false), -1)
+  assert.equal(downloadPercent(0, 0, true), 100)
+})
+
+test('浏览器预览只允许主机网页，跳转时只带独立票据，不接受响应指定的地址或路径', () => {
+  assert.ok(isHtmlFile(attachment('/docs/详情.HTML', '')))
+  assert.ok(isHtmlFile(attachment('D:\\docs\\index.htm', '')))
+  assert.ok(!isHtmlFile({ kind: 'local', path: '/readme.txt', name: '网页.html' }))
+  assert.ok(!isHtmlFile({ kind: 'remote', path: '/readme.html' }))
+  const ticket = 'a_-'.repeat(14) + 'x'
+  assert.equal(htmlPreviewUrl(api.address, { ticket, url: 'https://other.invalid', path: '/secret' }),
+    api.address + '/api/files/preview#' + ticket)
+  for (const invalid of ['', 'a'.repeat(42), 'a'.repeat(44), 'a'.repeat(42) + '?']) {
+    assert.throws(() => htmlPreviewUrl(api.address, { ticket: invalid }), /预览凭据/)
+  }
+})
+
+test('大文本预览 413 不提示清缓存，随后可单独请求完整 HTML，上传超限仍提示清理', async () => {
+  const { paths } = setup()
+  const file = attachment('/tmp/regulation-walkthrough.html', '')
+  const size = 11818621
+  const requests = []
+  fs.stat = async () => ({ size, isFile: () => true })
+  rcp.createSession = () => ({
+    async get(url) {
+      requests.push(url)
+      return { statusCode: url.endsWith('&preview=image') ? 413 : 200, headers: {} }
+    },
+    async post() { return { statusCode: 413 } },
+    close() {}
+  })
+  await assert.rejects(new Transfer().download(api, file, '/preview', true, size, () => {}),
+    e => e.status === 413 && e.message.includes('1 MiB') && !e.message.includes('缓存'))
+  assert.equal(requests.length, 1)
+  await new Transfer().download(api, file, '/original', false, size, () => {})
+  assert.equal(requests.length, 2)
+  assert.ok(requests[1].endsWith('regulation-walkthrough.html&download=1'))
+  assert.deepEqual(paths, ['/preview'])
+  await assert.rejects(new Transfer().upload(api, 'abc-1', { ...draft, size }, '/draft', () => {}),
+    e => e.status === 413 && e.message.includes('缓存'))
+})
 
 test('聊天缩略图仅向当前主机请求图片预览，相同路径共享传输，退出会话清理副本', async () => {
   const { calls, paths } = setup()

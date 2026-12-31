@@ -1,15 +1,27 @@
 import { uiText } from '../components/Typography'
 import { pasteboard } from '@kit.BasicServicesKit'
-import { ink, accent, muted } from '../components/Palette'
-import { MarkdownBlock, TextRun, inlineText, markdown, codeRuns } from './Markdown'
+import { ink, accent, muted, fill, line } from '../components/Palette'
+import { MarkdownBlock, TextRun, inlineText, markdown, codeRuns, tableWidths, fittedWidths } from './Markdown'
 
 // 正文和列表使用相同的基线间距，避免同一个段落从纯文本解析成富文本后
 // 改变行数。名称和工具摘要沿用独立字距，等宽代码块继续保留整列对齐。
 function proseLine(size: number): number {
-  return size === 16 ? 22 : uiText(size) * 1.45
+  return uiText(size) * (size === 16 ? 1.65 : 1.45)
 }
 
-function syntaxColor(kind: string): string {
+function syntaxColor(kind: string, dark: boolean): string {
+  // 浅色下保留语法高亮，避免深色终端背景割裂正常段落。
+  if (!dark) {
+    switch (kind) {
+      case 'comment': return '#686B7E'
+      case 'literal': return '#116A50'
+      case 'keyword': return '#5942B5'
+      case 'constant': return '#955000'
+      case 'add': return '#087856'
+      case 'remove': return '#B52A47'
+      default: return ink(false)
+    }
+  }
   switch (kind) {
     case 'comment': return '#A5A8C6'
     case 'literal': return '#A9E7C6'
@@ -70,6 +82,8 @@ export struct RichMessage {
   onImage?: (url: string, title: string) => void
   @State private blocks: MarkdownBlock[] = []
   private revision: number = 0
+  @State private tableSpace: number = 0
+  @Prop anchor: string = ''
 
   aboutToAppear(): void {
     this.rebuild()
@@ -85,8 +99,16 @@ export struct RichMessage {
       if (before && before.kind === block.kind && before.level === block.level &&
         before.label === block.label && before.text === block.text) {
         block.renderId = before.renderId
+        block.columnWidths = before.columnWidths
       } else {
         block.renderId = ++this.revision
+        if (block.kind === 'table') {
+          // 只在表格内容改变时调用原生文字测量。流式追加后续段落时复用已有列宽。
+          const ui = this.getUIContext()
+          block.columnWidths = tableWidths(block.table, (text: string, header: boolean) =>
+            ui.px2vp(ui.getMeasureUtils().measureText({ textContent: text, fontSize: uiText(14),
+              fontWeight: header ? FontWeight.Bold : FontWeight.Regular, letterSpacing: 0.5 })))
+        }
       }
     }
     this.blocks = next
@@ -107,8 +129,11 @@ export struct RichMessage {
       ForEach(inlineText(source), (run: TextRun) => {
         if (run.href) {
           Span((run.kind === 'image' ? '▧ ' : '') + run.text)
-            .fontColor(accent(this.dark)).fontWeight(FontWeight.Medium)
-            .decoration({ type: TextDecorationType.Underline, color: accent(this.dark) })
+            .fontColor(accent(this.dark))
+            .fontWeight(strong || run.emphasis === 'bold' ? FontWeight.Bold : FontWeight.Medium)
+            .fontStyle(run.emphasis === 'italic' ? FontStyle.Italic : FontStyle.Normal)
+            .decoration({ type: run.emphasis === 'strike' ? TextDecorationType.LineThrough :
+              TextDecorationType.Underline, color: accent(this.dark) })
             .onClick(() => this.open(run))
         } else if (run.kind === 'code') {
           Span(run.text)
@@ -133,25 +158,25 @@ export struct RichMessage {
     Column() {
       Row() {
         Text(block.label || '代码').fontSize(uiText(12)).fontWeight(FontWeight.Medium)
-          .fontColor('#C7BEF3').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        CopyAction({ value: block.text, color: '#D7CBFF', label: '复制代码' })
+          .fontColor(muted(this.dark)).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        CopyAction({ value: block.text, color: muted(this.dark), label: '复制代码' })
       }
-      .width('100%').height(38).padding({ left: 13, right: 5 }).backgroundColor('#302E42')
+      .width('100%').constraintSize({ minHeight: 42 }).padding({ left: 14, right: 5 })
       // 代码和字符图保留缩进与换行，窄屏允许左右滚动，不将关键列强制折行。
       Scroll() {
         Text() {
           ForEach(codeRuns(block.text, block.label), (run: TextRun) => {
-            Span(run.text).fontColor(syntaxColor(run.kind))
+            Span(run.text).fontColor(syntaxColor(run.kind, this.dark))
           }, (_run: TextRun, index: number) => index.toString())
         }
           .fontFamily('monospace').fontSize(13).lineHeight(21)
-          .fontColor('#F5F4FE').copyOption(CopyOptions.LocalDevice)
-          .padding({ top: 10, bottom: 13, left: 13, right: 13 })
+          .fontColor(ink(this.dark)).copyOption(CopyOptions.LocalDevice)
+          .padding({ top: 0, bottom: 16, left: 14, right: 14 })
       }
       .width('100%').align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
     }
-    .width('100%').backgroundColor('#20202B').borderRadius(12).clip(true)
+    .width('100%').backgroundColor(fill(this.dark)).borderRadius(10).clip(true)
   }
 
   @Builder
@@ -164,40 +189,46 @@ export struct RichMessage {
             ForEach(cells, (cell: string, colIndex: number) => {
               Column() {
                 this.inline(cell, 14, rowIndex === 0, false)
-              }.width(colIndex === 0 ? 135 : 174)
-              .alignItems(HorizontalAlign.Start).padding({ top: 9, bottom: 9, left: 11, right: 11 })
+              }.width(fittedWidths(block.columnWidths, this.tableSpace)[colIndex])
+              .alignItems(HorizontalAlign.Start).padding({ top: 10, bottom: 10, left: 8, right: 8 })
             }, (_cell: string, i: number) => i.toString())
           }
           .alignItems(VerticalAlign.Top)
-          .backgroundColor(rowIndex === 0 ? (this.dark ? '#38344D' : '#EEE9FC') :
-            rowIndex % 2 === 1 ? (this.dark ? '#242530' : '#FAF9FF') : (this.dark ? '#2B2A37' : '#F3F2FA'))
+          .backgroundColor(rowIndex === 0 ? fill(this.dark) : Color.Transparent)
+          .border({ width: { bottom: 0.6 }, color: line(this.dark) })
         }, (_cells: string[], i: number) => i.toString())
       }
     }
     .align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
-    .constraintSize({ maxWidth: '100%' }).borderRadius(10).clip(true)
+    .width('100%').padding({ bottom: 6 })
+    .onSizeChange((_old: SizeOptions, now: SizeOptions) => {
+      const space = Math.floor(Number(now.width))
+      if (space > 0 && this.tableSpace !== space) this.tableSpace = space
+    })
   }
 
   @Builder
-  private blockContent(block: MarkdownBlock) {
+  private blockContent(block: MarkdownBlock, index: number) {
     if (block.kind === 'code') {
       this.code(block)
     } else if (block.kind === 'table') {
       this.grid(block)
     } else if (block.kind === 'heading') {
-      this.inline(block.text, block.level === 1 ? 21 : (block.level === 2 ? 19 : 17), true, false)
+      Column() {
+        this.inline(block.text, block.level === 1 ? 22 : (block.level === 2 ? 19 : 16), true, false)
+      }.alignItems(HorizontalAlign.Start).padding({ top: block.level === 2 ? 10 : 6 })
+        .id(this.anchor ? this.anchor + ':' + index.toString() : '')
     } else if (block.kind === 'bullet' || block.kind === 'quote') {
       Row({ space: 8 }) {
         if (block.kind === 'bullet') {
-          Text(block.label).fontSize(uiText(16)).fontColor(accent(this.dark)).lineHeight(proseLine(16)).fontWeight(FontWeight.Medium)
-        } else {
-          Text('▎').fontSize(uiText(18)).fontColor(accent(this.dark)).lineHeight(proseLine(16))
+          Text(block.label).fontSize(uiText(16)).fontColor(ink(this.dark)).lineHeight(proseLine(16)).fontWeight(FontWeight.Medium)
         }
         Column() {
           this.inline(block.text, 16, false, block.kind === 'quote')
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      }.alignItems(VerticalAlign.Top).padding({ left: block.level * 10 })
+      }.alignItems(VerticalAlign.Top).padding({ left: block.kind === 'quote' ? 12 : block.level * 10 })
+        .border({ width: { left: block.kind === 'quote' ? 2 : 0 }, color: line(this.dark) })
     } else if (block.kind === 'rule') {
       Divider().color(this.dark ? '#414150' : '#DEDEE9').margin({ top: 5, bottom: 5 })
     } else if (block.kind === 'plain') {
@@ -208,9 +239,9 @@ export struct RichMessage {
   }
 
   build() {
-    Column({ space: 7 }) {
-      ForEach(this.blocks, (block: MarkdownBlock) => {
-        this.blockContent(block)
+    Column({ space: 10 }) {
+      ForEach(this.blocks, (block: MarkdownBlock, index: number) => {
+        this.blockContent(block, index)
       }, (block: MarkdownBlock) => block.renderId.toString())
     }
     .alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '100%' })

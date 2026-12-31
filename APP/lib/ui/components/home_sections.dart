@@ -22,18 +22,12 @@ class ProjectsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
-    final colors = [
-      c.primary,
-      RemoteTheme.info(context),
-      RemoteTheme.success(context),
-      RemoteTheme.warning(context),
-    ];
     return RefreshIndicator(
       onRefresh: w.refreshAll,
       child: ListView.builder(
         key: PageStorageKey(('projects', w.address)),
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+        padding: const EdgeInsets.all(20),
         itemCount: w.projects.length + 3,
         itemBuilder: (context, i) {
           if (i == 0) {
@@ -58,13 +52,17 @@ class ProjectsPage extends StatelessWidget {
             );
           }
           final project = w.projects[i - 1];
-          final color = colors[(i - 1) % colors.length];
+          // 颜色只标记当前筛选的项目。重排和刷新列表不会改变同一项目的含义。
+          final selected =
+              w.projectId.isNotEmpty && project['id'] == w.projectId;
           return SelectionSummary(
             icon: Icons.folder_outlined,
             title: projectName(project),
             subtitle: project['path']?.toString() ?? '',
-            iconColor: color,
-            iconBackground: color.withValues(alpha: .11),
+            iconColor: selected ? c.primary : c.onSurfaceVariant,
+            iconBackground: selected
+                ? c.secondaryContainer
+                : Colors.transparent,
             onTap: () => onProject(project['id'].toString()),
           );
         },
@@ -114,61 +112,64 @@ class SettingsPage extends StatelessWidget {
     final info = w.codexInfo;
     final remaining = info.remaining;
     final plan = info.snapshot?['planType'];
+    // 主机返回的套餐标识可能是小写，未知名称沿用原文。
+    final planLabel = switch (plan) {
+      'plus' => 'Plus',
+      'pro' => 'Pro',
+      'free' => 'Free',
+      _ => plan,
+    };
     final weekly = object(info.snapshot?['weekly']);
     final reset = codexInfoTime(weekly['resetsAt']);
     return ListView(
-      padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+      padding: const EdgeInsets.all(20),
       children: [
         const _Heading('设置'),
         const _Label('当前账户'),
-        Material(
-          color: c.secondaryContainer,
-          borderRadius: BorderRadius.circular(18),
-          child: InkWell(
-            onTap: () => showCodexInfo(context, w),
-            borderRadius: BorderRadius.circular(18),
-            child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          plan is String && plan.isNotEmpty
-                              ? 'Codex · $plan'
-                              : 'Codex 信息',
-                          style: TextStyle(
-                            fontWeight: RemoteTheme.emphasis,
-                            fontSize: 17,
+        // 圆环是唯一的额度图形。把剩余值和重置时间放进同一行入口，避免重复焦点。
+        MergeSemantics(
+          child: Material(
+            color: c.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(16),
+            child: InkWell(
+              onTap: () => showCodexInfo(context, w),
+              borderRadius: BorderRadius.circular(16),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            planLabel is String && planLabel.isNotEmpty
+                                ? 'Codex $planLabel'
+                                : 'Codex 信息',
+                            style: TextStyle(
+                              fontWeight: RemoteTheme.emphasis,
+                              fontSize: 17,
+                            ),
                           ),
-                        ),
+                          const SizedBox(height: 8),
+                          Text(remaining == null ? '周剩余额度暂不可用' : '本周剩余额度'),
+                          if (remaining != null && reset != '暂不可用') ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              '下次重置 $reset',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: c.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                      CodexInfoButton(w: w),
-                    ],
-                  ),
-                  if (remaining != null) ...[
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: remaining / 100,
-                      minHeight: 7,
-                      borderRadius: BorderRadius.circular(8),
-                      color: quotaColor(context, remaining),
-                      backgroundColor: c.surface,
                     ),
+                    const SizedBox(width: 12),
+                    ExcludeFocus(child: CodexInfoButton(w: w)),
                   ],
-                  const SizedBox(height: 12),
-                  Text(
-                    remaining == null ? '周剩余额度暂不可用' : '本周剩余额度 $remaining%',
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  if (remaining != null && reset != '暂不可用')
-                    Text(
-                      '下次重置 $reset',
-                      style: TextStyle(fontSize: 13, color: c.onSurfaceVariant),
-                    ),
-                ],
+                ),
               ),
             ),
           ),

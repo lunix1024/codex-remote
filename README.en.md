@@ -97,7 +97,8 @@ Open a conversation on your phone to see what Codex is doing on your computer. Y
 - **Use a suggested reply.** When desktop Codex generates a follow-up for this conversation, tap **填入** (Insert) or press Tab in the empty message box. Edit the draft before sending. This reuses the desktop result without another model request. Update the host, desktop adapter, and client together.
 - **Answer questions.** In **待处理** (Needs attention), open a conversation marked **待回复** (Awaiting reply). Tap **回答问题** (Answer questions) above the message box to type a reply or choose an option. Update both the host and the mobile app to use this feature.
 - **Review requests.** Check the command, reason, and working directory before deciding. Going back leaves the request pending. The app also handles file and permission approvals and follow-up questions.
-- **Set preferences.** Tap the model summary by the message box to choose a model, reasoning effort, and review permissions. Select Plan to review a proposed plan before starting work in the same conversation.
+- **Set preferences.** Tap the model summary by the message box to choose a model and review permissions. Drag the reasoning slider or tap a tick to select any effort level the model supports. Select Plan to review a proposed plan before starting work in the same conversation.
+- **Speed up replies.** Turn on Fast when creating or editing a conversation with a supported model. Fast works with Plan and may increase usage.
 - **Send attachments.** Attach up to eight files per message, preview images and text, or download originals. Wide screens show the list and conversation side by side.
 
 <details>
@@ -113,7 +114,7 @@ Open a conversation on your phone to see what Codex is doing on your computer. Y
 
 </details>
 
-Available controls depend on the host and the experimental Codex App server. Keep both devices up to date for Plan support. See the [Android guide](APP/README.md) and [limitations](#limitations).
+Available controls depend on the host and the experimental Codex App server. Update both the host and the client for Fast or Plan support. See the [Android guide](APP/README.md) and [limitations](#limitations).
 
 ## Desktop controls
 

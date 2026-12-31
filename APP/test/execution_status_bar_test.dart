@@ -147,7 +147,7 @@ void main() {
     });
     w.emit();
     await tester.pump();
-    expect(find.text('已追加，等待响应'), findsOneWidget);
+    expect(find.text('等待响应'), findsOneWidget);
     w.streamConnected = false;
     w.emit();
     await tester.pump();

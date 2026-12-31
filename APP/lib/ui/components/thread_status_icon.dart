@@ -70,7 +70,21 @@ class _ThreadStatusIconState extends State<ThreadStatusIcon>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final color = phaseColor(context, widget.indicator.phase);
+    // 已完成、停止和空闲等常规状态保留不同图形，只有正在运行或需要处理的行使用色块。
+    // 详情页继续沿用完整的状态色，避免削弱单个会话的结果反馈。
+    final muted =
+        widget.tile &&
+        switch (widget.indicator.phase) {
+          ThreadPhase.completed ||
+          ThreadPhase.stopped ||
+          ThreadPhase.idle ||
+          ThreadPhase.history ||
+          ThreadPhase.unknown => true,
+          _ => false,
+        };
+    final color = muted
+        ? theme.colorScheme.onSurfaceVariant
+        : phaseColor(context, widget.indicator.phase);
     final icon = switch (widget.indicator.phase) {
       ThreadPhase.running => Icons.autorenew_rounded,
       ThreadPhase.completed => Icons.check_circle_outline_rounded,
@@ -108,12 +122,14 @@ class _ThreadStatusIconState extends State<ThreadStatusIcon>
               ? Container(
                   width: size + 20,
                   height: size + 20,
-                  decoration: BoxDecoration(
-                    color: color.withValues(
-                      alpha: RemoteTheme.isDark(context) ? 0.18 : 0.10,
-                    ),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
+                  decoration: muted
+                      ? null
+                      : BoxDecoration(
+                          color: color.withValues(
+                            alpha: RemoteTheme.isDark(context) ? 0.18 : 0.10,
+                          ),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
                   alignment: Alignment.center,
                   child: body,
                 )

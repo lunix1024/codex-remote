@@ -119,7 +119,7 @@ _Activity _describe(Workbench w) {
     if (latest?['type'] == 'userMessage') {
       final delivery = latest?['localDelivery'];
       if (delivery == 'sent') {
-        return _Activity(identity, _Phase.running, '已追加，等待响应', turn: turn);
+        return _Activity(identity, _Phase.running, '等待响应', turn: turn);
       }
       if (delivery == 'sending') {
         return _Activity(identity, _Phase.running, '正在追加指令', turn: turn);

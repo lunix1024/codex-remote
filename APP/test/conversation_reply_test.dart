@@ -467,7 +467,8 @@ void main() {
         ],
       },
     ]);
-    expect(find.text('已追加，等待响应'), findsWidgets);
+    expect(find.text('已追加'), findsOneWidget);
+    expect(find.text('等待响应'), findsOneWidget);
     expect(find.text('http://，默认端口 3210'), findsOneWidget);
     await capture(tester, 'chat-steer-sent');
     await tester.pumpWidget(const SizedBox.shrink());

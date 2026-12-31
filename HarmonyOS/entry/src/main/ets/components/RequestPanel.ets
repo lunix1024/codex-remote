@@ -44,7 +44,7 @@ export struct RequestPanel {
   @State private submitting: boolean = false
   @State private inspect: boolean = false
   @State private compact: boolean = false
-  @State private shortPortrait: boolean = false
+
   @State private version: number = 0
   private identity: string = ''
 
@@ -210,40 +210,24 @@ export struct RequestPanel {
 
   @Builder
   private approval() {
-    if (!this.compact) {
-      Image(this.dark ? $r('app.media.shield_dark') : $r('app.media.shield'))
-        // 三个决定按钮占用的空间较多。优先保留命令与目录，在常见短竖屏
-        // 使用像素插图原始的 112 × 60 尺寸，避免压缩正文字号和触控区域。
-        .width(this.shortPortrait ? 112 : 224).height(this.shortPortrait ? 60 : 120)
-        .objectFit(ImageFit.Contain).interpolation(ImageInterpolation.None)
-        .margin({ top: this.shortPortrait ? 12 : 18, bottom: this.shortPortrait ? 10 : 16 }).accessibilityLevel('no')
-    } else { Row().height(14) }
+    // 首屏优先给实际请求和执行路径留空间，长命令仍可完整查看、选取和复制。
     Text(actionTitle(str(this.request, 'method'))).fontSize(uiText(22)).fontWeight(FontWeight.Bold)
-      .fontColor(ink(this.dark)).textAlign(TextAlign.Center)
+      .width('100%').fontColor(ink(this.dark)).margin({ top: 18 })
     Row({ space: 6 }) {
       Glyph({ icon: $r('app.media.ic_chat'), colorValue: muted(this.dark), side: 16 })
       Text(this.title || '返回会话').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         .fontSize(uiText(14)).fontColor(muted(this.dark)).fontWeight(FontWeight.Medium).flexShrink(1)
       Glyph({ icon: $r('app.media.ic_chevron'), colorValue: muted(this.dark), side: 15 })
-    }.constraintSize({ minHeight: 48 }).margin({ bottom: 8 }).onClick(() => this.onClose())
+    }.width('100%').constraintSize({ minHeight: 48 }).margin({ bottom: 8 }).onClick(() => this.onClose())
     if (readable(this.params()['command'])) {
       this.terminal(readable(this.params()['command']))
     }
+    this.field(str(this.params(), 'cwd') ? '执行目录' : '会话目录', str(this.params(), 'cwd') || this.cwd, true)
     this.field('申请原因', readable(this.params()['reason'] ?? this.params()['message']), false)
     // 权限、改动及授权根路径直接铺开，全部按原始结构展示，不截取字符串或隐藏子路径。
     this.field('申请权限', readable(this.params()['permissions']), true)
     this.field('文件修改', readable(this.params()['changes']), true)
     this.field('申请目录', readable(this.params()['grantRoot']), true)
-    if (str(this.params(), 'cwd') || this.cwd) {
-      Divider().color(line(this.dark)).margin({ top: 16, bottom: 14 })
-      Row({ space: 8 }) {
-        Glyph({ icon: $r('app.media.ic_folder'), colorValue: muted(this.dark), side: 20 })
-        Text(str(this.params(), 'cwd') || '会话目录  ' + this.cwd)
-          .fontSize(13).lineHeight(20).fontFamily('monospace').wordBreak(WordBreak.BREAK_ALL)
-          .fontColor(muted(this.dark)).layoutWeight(1)
-          .copyOption(CopyOptions.LocalDevice)
-      }.width('100%')
-    }
     Row() {
       Text('查看操作详情').layoutWeight(1).fontColor(muted(this.dark)).fontSize(uiText(13))
       Glyph({ icon: $r('app.media.ic_down'), colorValue: muted(this.dark), side: 17 }).rotate({ angle: this.inspect ? 180 : 0 })
@@ -475,7 +459,6 @@ export struct RequestPanel {
     }
     .width('100%').height('100%').backgroundColor(paper(this.dark))
     .onSizeChange((_before: SizeOptions, size: SizeOptions) => {
-      this.shortPortrait = Number(size.height) < 800 && decisions(this.request).length > 2
       this.compact = Number(size.height) < 616 ||
         this.getUIContext().fp2px(16) > this.getUIContext().vp2px(21)
     })

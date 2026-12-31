@@ -1,9 +1,9 @@
-import { LengthMetrics } from '@kit.ArkUI';
-import { Row as Data, obj, rows, str } from '../network/Protocol';
+import { EffortSlider } from './EffortSlider';
+import { Row as Data, obj, str, flag } from '../network/Protocol';
 import { Workbench } from '../services/Workbench';
-import { capable, find, patch, settingsOf } from '../services/Timeline';
-import { changedSettings, changeModel, displayModel, effortLabel, effortOptions, modelChoices, previousSessionPage,
-  reviewerLabel } from '../services/SessionOptions';
+import { capable, patch, settingsOf } from '../services/Timeline';
+import { changedSettings, changeModel, displayModel, effortOptions, modelChoices, previousSessionPage,
+  fastSelected, reviewerLabel, sessionModel } from '../services/SessionOptions';
 import { accent, action, fill, Glyph, ink, line, muted, paper, tint } from './Palette';
 import { PendingPanel } from './Panel';
 import { uiText } from './Typography';
@@ -83,7 +83,16 @@ export struct PreferenceSheet {
   }
 
   private model(): Data {
-    return find(rows(this.w.options, 'models'), str(this.draft, 'model'));
+    return sessionModel(this.w.options, this.draft);
+  }
+
+  private fast(): boolean {
+    return fastSelected(this.draft, this.model(), this.creating);
+  }
+
+  // 对下架模型保留关闭入口。清除后必须重新选中支持加速的模型才可开启。
+  private canToggleFast(): boolean {
+    return this.fast() || flag(this.model(), 'supportsFast');
   }
 
   private chooseModel(item: Data): void {
@@ -176,23 +185,22 @@ export struct PreferenceSheet {
         this.w.page = this.creating ? 'new-models' : 'models';
       }).margin({ bottom: 20 })
 
-      this.label('思考强度')
-      // 五个常用档位按内容宽度排一行。窄屏、大字体及主机扩展档位允许自然换行。
-      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-        ForEach(effortOptions(this.model(), str(this.draft, 'effort')), (effort: string) => {
-          Button(effortLabel(effort), { type: ButtonType.Normal })
-            .fontWeight(FontWeight.Medium).fontSize(uiText(14)).padding({ left: 13, right: 13 })
-            .height(44).borderRadius(12)
-            .backgroundColor(str(this.draft, 'effort') === effort ? tint(this.dark) : paper(this.dark))
-            .fontColor(str(this.draft, 'effort') === effort ? accent(this.dark) : ink(this.dark))
-            .border({ width: 1, radius: 12, color: str(this.draft, 'effort') === effort ? tint(this.dark) : line(this.dark) })
-            .onClick(() => { this.draft = patch(this.draft, { 'effort': effort }); })
-        }, (effort: string) => 'effort/' + effort)
-      }.width('100%')
-      if (str(this.draft, 'effort') === 'max') {
-        Text('当前使用旧版“最高”强度，可重新选择。').fontSize(uiText(12)).lineHeight(uiText(12) * 1.33)
-          .letterSpacing(0.25).fontColor(muted(this.dark)).margin({ top: 8 })
+      if (typeof this.model()['supportsFast'] === 'boolean' ||
+        typeof this.draft['fastMode'] === 'boolean') {
+        Row({ space: 12 }) {
+          Column({ space: 4 }) {
+            Text('Fast 模式').fontSize(uiText(16)).fontColor(ink(this.dark)).fontWeight(FontWeight.Medium)
+            Text(this.canToggleFast() ? '加快响应，可能消耗更多额度。' : '当前模型不支持 Fast 模式。')
+              .fontSize(uiText(12)).fontColor(muted(this.dark)).lineHeight(uiText(12) * 1.33)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Toggle({ type: ToggleType.Switch, isOn: this.fast() })
+            .selectedColor(action(this.dark)).enabled(this.canToggleFast()).accessibilityText('Fast 模式')
+            .onChange((on: boolean) => { this.draft = patch(this.draft, { 'fastMode': on }); })
+        }.width('100%').constraintSize({ minHeight: 48 }).margin({ bottom: 20 })
       }
+      EffortSlider({ dark: this.dark, levels: effortOptions(this.model()),
+        current: str(this.draft, 'effort') || str(this.model(), 'defaultEffort'),
+        onSelect: (value: string) => { this.draft = patch(this.draft, { 'effort': value }); } })
       Column() {
         this.label('审核权限')
         this.approval('auto_review', '由自动审核判断，必要时仍会请你确认。')

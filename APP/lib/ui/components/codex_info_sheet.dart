@@ -82,13 +82,13 @@ class CodexQuotaRing extends StatelessWidget {
                       track: scheme.outlineVariant.withValues(alpha: .55),
                     ),
                     child: SizedBox.square(
-                      dimension: 32,
+                      dimension: 44,
                       child: Padding(
                         padding: const EdgeInsets.all(5),
                         child: FittedBox(
                           fit: BoxFit.scaleDown,
                           child: Text(
-                            remaining?.toString() ?? '—',
+                            remaining == null ? '—' : '$remaining%',
                             style: TextStyle(
                               color: scheme.onSurface,
                               fontSize: 13,
