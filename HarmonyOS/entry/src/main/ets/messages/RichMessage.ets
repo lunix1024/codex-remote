@@ -107,8 +107,11 @@ export struct RichMessage {
       ForEach(inlineText(source), (run: TextRun) => {
         if (run.href) {
           Span((run.kind === 'image' ? '▧ ' : '') + run.text)
-            .fontColor(accent(this.dark)).fontWeight(FontWeight.Medium)
-            .decoration({ type: TextDecorationType.Underline, color: accent(this.dark) })
+            .fontColor(accent(this.dark))
+            .fontWeight(strong || run.emphasis === 'bold' ? FontWeight.Bold : FontWeight.Medium)
+            .fontStyle(run.emphasis === 'italic' ? FontStyle.Italic : FontStyle.Normal)
+            .decoration({ type: run.emphasis === 'strike' ? TextDecorationType.LineThrough :
+              TextDecorationType.Underline, color: accent(this.dark) })
             .onClick(() => this.open(run))
         } else if (run.kind === 'code') {
           Span(run.text)

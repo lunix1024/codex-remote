@@ -10,7 +10,7 @@ const sources = ['network/Protocol', 'services/Timeline', 'services/Questions', 
 const body = sources.map(name => readFileSync(new URL('../entry/src/main/ets/' + name + '.ets', import.meta.url), 'utf8')
   .replace(/^import .* from .*$/gm, '')).join('\n')
 const compiled = Buffer.from(stripTypeScriptTypes(body)).toString('base64')
-const { markdown, inlineText, codeRuns, messageParts, patchLines, outputText, failed, toolTitle, toolDetailKey, toolStatus, turnDuration, turnStart,
+const { markdown, inlineText, codeRuns, attachment, downloadPath, messageParts, patchLines, outputText, failed, toolTitle, toolDetailKey, toolStatus, turnDuration, turnStart,
   approvalFor, questionsFor, suggestedQuestions, responseFor, Answer } = await import('data:text/javascript;base64,' + compiled)
 
 test('流式 Markdown 保留未闭合的代码和标记，闭合后恢复后续正文', () => {
@@ -47,6 +47,43 @@ test('链接只开放明确来源，Windows 盘符、圆括号、行号原样交
   }
   const plain = 'max_input_tokens'
   assert.equal(inlineText(plain).map(x => x.text).join(''), plain)
+})
+
+test('加粗的 APK 下载链接从助手回复进入主机附件页，并保留大文件确认参数', () => {
+  const name = 'Codex-Remote-1.0.5-arm64-v8a-release.apk'
+  const path = '/Users/test/APP/build/app/outputs/flutter-apk/' + name
+  const title = '下载安装 Codex Remote 1.0.5 正式版 APK'
+  const text = `正式签名 APK 已打包完成。\n\n**[${title}](<${path}>)**\n\n- 大小约 28.3 MB`
+  const [part] = messageParts({ items: [{ type: 'agentMessage', phase: 'final_answer', text }] }, '/work')
+  const runs = inlineText(markdown(part.text)[1].text)
+  assert.deepEqual(runs.map(r => [r.kind, r.text, r.href]), [['link', title, path]])
+  assert.equal(runs[0].emphasis, 'bold')
+  const file = attachment(runs[0].href, '/work')
+  assert.equal(file.kind, 'local')
+  assert.equal(file.name, name)
+  assert.equal(downloadPath(file.path, false, 28295510),
+    '/api/files?path=' + encodeURIComponent(path) + '&download=1&confirmedSize=28295510')
+})
+
+test('强调内可混排多个链接、图片与普通文字，保留路径转义和点击范围', () => {
+  const runs = inlineText('**下载 [报告](<C:\\work\\报告 (1).pdf>) 或 [网页](./a%20b.html)** 和 *![图](/a.png)*')
+  assert.deepEqual(runs.filter(r => r.href).map(r => [r.text, r.href, r.emphasis]), [
+    ['报告', 'C:\\work\\报告 (1).pdf', 'bold'], ['网页', './a%20b.html', 'bold'], ['图', '/a.png', 'italic']
+  ])
+  assert.deepEqual(runs.filter(r => !r.href).map(r => [r.kind, r.text]),
+    [['bold', '下载 '], ['bold', ' 或 '], ['text', ' 和 ']])
+  assert.equal(attachment(runs[3].href, '/work').path, '/work/a b.html')
+  assert.equal(inlineText('__<https://example.test/>__')[0].href, 'https://example.test/')
+})
+
+test('强调里的代码、未闭合路径和禁用协议不可点击，链接数量仍按整段限制', () => {
+  for (const text of ['**`[示例](/a.apk)`**', '**[下载](</a.apk', '**[命令](javascript:alert(1))**',
+    '**[意图](intent://test)**', '**[页面](data:text/html,Hi)**', '**\\[转义](/a.apk)**']) {
+    assert.ok(inlineText(text).every(r => !r.href), text)
+  }
+  const many = inlineText('**[文件](/a.apk)** '.repeat(200) + '尾部')
+  assert.equal(many.filter(r => r.href).length, 128)
+  assert.ok(many.at(-1).text.endsWith('尾部'))
 })
 
 test('过量布局碎片降级为纯文本，避免吞掉尾部内容', () => {
