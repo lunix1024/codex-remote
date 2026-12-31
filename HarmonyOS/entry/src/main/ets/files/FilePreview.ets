@@ -7,6 +7,7 @@ import { cacheId } from './Attachments'
 import { uiText } from '../components/Typography'
 import { accent, action, fill, Glyph, ink, line, muted, paper, tint } from '../components/Palette'
 import { discard, Transfer } from './Transfer'
+import { ImageZoom } from './ImageZoom'
 
 /**
  * 在前台按需显示一个附件，不在列表滚动时预取外网资源。临时文件由本组件独占，
@@ -40,16 +41,9 @@ export struct FilePreview {
   @State private originalSize: number = -1
   @State private previewSize: number = -1
   @State private waiting: number = -1
-  @State private scaleValue: number = 1
-  @State private x: number = 0
-  @State private y: number = 0
-  private scaleStart: number = 1
-  private xStart: number = 0
-  private yStart: number = 0
+  @State private zoom: ImageZoom = new ImageZoom()
   private previewFile: string = ''
   private originalFile: string = ''
-  private widthVp: number = 0
-  private heightVp: number = 0
   private active?: Transfer
   private disposed: boolean = false
 
@@ -116,18 +110,12 @@ export struct FilePreview {
     discard(this.originalFile)
   }
 
-  private clearZoom(): void {
-    this.scaleValue = 1
-    this.x = 0
-    this.y = 0
-  }
-
-  // 缩放基于可视区中心，平移的最大距离由当前缩放倍数决定，避免放大后把图片完全拖走。
-  private move(x: number, y: number): void {
-    const dx = this.widthVp * (this.scaleValue - 1) / 2
-    const dy = this.heightVp * (this.scaleValue - 1) / 2
-    this.x = Math.min(dx, Math.max(-dx, x))
-    this.y = Math.min(dy, Math.max(-dy, y))
+  private imageTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Cancel) {
+      this.zoom.end()
+      return
+    }
+    this.zoom.update(event.changedTouches, event.type === TouchType.Up)
   }
 
   private displayImage(original: boolean): void {
@@ -137,7 +125,7 @@ export struct FilePreview {
       // URI 转换可能因文件系统异常失败。先获得可展示地址再提交状态，
       // 否则原图无法读取时会把旧预览错标成原图。
       const uri = fileUri.getUriFromPath(path)
-      this.clearZoom()
+      this.zoom.reset()
       this.notice = ''
       this.showingOriginal = original
       this.picture = uri
@@ -353,7 +341,14 @@ export struct FilePreview {
   private imageView(uri: string) {
     Image(uri)
       .width('100%').height('100%').objectFit(ImageFit.Contain)
-      .scale({ x: this.scaleValue, y: this.scaleValue }).translate({ x: this.x, y: this.y })
+      .draggable(false).hitTestBehavior(HitTestMode.None)
+      .scale({ x: this.zoom.scale, y: this.zoom.scale }).translate({ x: this.zoom.x, y: this.zoom.y })
+      .onComplete((event) => {
+        if (event && !this.disposed && uri === this.picture) {
+          // 使用实际绘制比例，不混用原图像素和界面 vp；切图后容器可能不会再次触发布局。
+          this.zoom.image(event.contentWidth || event.width, event.contentHeight || event.height)
+        }
+      })
       .onError(() => {
         // 已切换图片的迟到回调不能清空新的画面。解码失败只回收对应的私有副本。
         if (this.disposed || uri !== this.picture) return
@@ -374,34 +369,6 @@ export struct FilePreview {
         this.failed = !this.picture
         this.notice = '图片格式无法识别，可尝试下载原件。'
       })
-      .gesture(
-        GestureGroup(GestureMode.Parallel,
-          TapGesture({ count: 2 })
-            .onAction(() => {
-              if (this.scaleValue === 1) {
-                this.scaleValue = 2.5
-              } else {
-                this.clearZoom()
-              }
-            }),
-          PinchGesture()
-            .onActionStart(() => { this.scaleStart = this.scaleValue })
-            .onActionUpdate((event: GestureEvent) => {
-              this.scaleValue = Math.max(1, Math.min(6, this.scaleStart * event.scale))
-              this.move(this.x, this.y)
-            }),
-          PanGesture()
-            .onActionStart(() => {
-              this.xStart = this.x
-              this.yStart = this.y
-            })
-            .onActionUpdate((event: GestureEvent) => {
-              if (this.scaleValue > 1) {
-                this.move(this.xStart + event.offsetX, this.yStart + event.offsetY)
-              }
-            })
-        )
-      )
   }
 
   private metadata(): string {
@@ -600,16 +567,20 @@ export struct FilePreview {
         Scroll() { this.confirmLarge() }.layoutWeight(1).width('100%').align(Alignment.Center)
       } else {
         if (this.picture) {
+          // 让固定视口接收全部触点。只变换内部图片，避免缩放和平移两个识别器抢写偏移。
           Stack() {
             ForEach([this.picture], (uri: string) => {
               this.imageView(uri)
             }, (uri: string) => uri)
           }.width('100%').layoutWeight(1).clip(true)
             .onSizeChange((_before: SizeOptions, now: SizeOptions) => {
-              this.widthVp = Number(now.width)
-              this.heightVp = Number(now.height)
-              this.move(this.x, this.y)
+              this.zoom.resize(Number(now.width), Number(now.height))
             })
+            .onTouch((event: TouchEvent) => this.imageTouch(event))
+            .gesture(TapGesture({ count: 2 }).onAction((event: GestureEvent) => {
+              const point = event.fingerList[0]
+              if (point) this.zoom.doubleTap(point.localX, point.localY)
+            }))
         } else if (this.hasText()) {
           Scroll() {
             Text(this.text).width('100%').padding(20).fontFamily('monospace').fontSize(uiText(13))

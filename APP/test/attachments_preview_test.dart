@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -339,6 +340,127 @@ void main() {
     expectImage(tester);
     expect(fileRequests, isEmpty);
   });
+
+  Future<Finder> decodedImage(WidgetTester tester, Finder viewer) async {
+    // HTTP 完成与图像解码是两个异步阶段。等首帧可见后再测量缩放前的绘制位置。
+    final image = find.descendant(of: viewer, matching: find.byType(RawImage));
+    for (
+      var i = 0;
+      i < 20 && tester.widget<RawImage>(image).image == null;
+      i++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
+    expect(tester.widget<RawImage>(image).image, isNotNull);
+    return image;
+  }
+
+  testWidgets('横图允许从留白起手双指缩放，放大不裁在原图框内，捏合后回到适屏', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 720);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final wide = await tester.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawPaint(ui.Paint()..color = Colors.blue);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(720, 180);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      picture.dispose();
+      return data!.buffer.asUint8List();
+    });
+    await mount(
+      tester,
+      AttachmentButton(
+        w: w,
+        source: 'data:image/png;base64,${base64Encode(wide!)}',
+        name: '横图',
+      ),
+    );
+    await open(tester, '横图');
+    final viewer = find.byType(InteractiveViewer);
+    final image = await decodedImage(tester, viewer);
+    final area = tester.getRect(viewer);
+    expect(area.height, greaterThan(500));
+    // 两指从横图上下留白处开始，中心在视口偏左处，放大时应该守住该处的细节。
+    final center = area.center - const Offset(60, 0);
+    final a = await tester.startGesture(center - const Offset(0, 60));
+    final b = await tester.startGesture(center + const Offset(0, 60));
+    Future<void> spread(double distance) async {
+      await a.moveTo(center - Offset(0, distance));
+      await b.moveTo(center + Offset(0, distance));
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+
+    await spread(85);
+    await spread(110);
+    await spread(150);
+    final zoomed = tester.getRect(image);
+    expect(zoomed.width, greaterThan(540));
+    expect(zoomed.center.dy, closeTo(area.center.dy, 1));
+    expect(zoomed.left + zoomed.width / 3, closeTo(center.dx, 1));
+    await spread(60);
+    await spread(25);
+    await a.up();
+    await b.up();
+    await tester.pumpAndSettle();
+    expect(tester.getRect(image).width, closeTo(360, 1));
+    expect(tester.getRect(image).center.dy, closeTo(area.center.dy, 1));
+    // 双击与捏合走同一个控制器。放大后在仍有上下留白的轴拖动，不应把横图拖走。
+    Future<void> doubleTap() async {
+      await tester.tapAt(center);
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tapAt(center);
+      await tester.pumpAndSettle();
+    }
+
+    await doubleTap();
+    expect(tester.getRect(image).width, closeTo(900, 1));
+    expect(tester.getRect(image).left + 300, closeTo(center.dx, 1));
+    await tester.dragFrom(center, const Offset(0, 180));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(image).center.dy, closeTo(area.center.dy, 1));
+    await doubleTap();
+    expect(tester.getRect(image).width, closeTo(360, 1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('桌面宽屏可从留白处用滚轮缩放，鼠标双击恢复适屏', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 720);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await mount(
+      tester,
+      AttachmentButton(w: w, source: r'D:\repo\picture.png', name: '桌面图片'),
+    );
+    await open(tester, '桌面图片');
+    final viewer = find.byType(InteractiveViewer);
+    final image = await decodedImage(tester, viewer);
+    final fit = tester.getRect(image);
+    final point = tester.getCenter(viewer) - const Offset(400, 0);
+    expect(fit.contains(point), isFalse);
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: point,
+        scrollDelta: const Offset(0, -80),
+        kind: PointerDeviceKind.mouse,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getRect(image).width, greaterThan(fit.width));
+    expect(tester.getRect(image).center.dx, closeTo(fit.center.dx, 1));
+    await tester.tapAt(point, kind: PointerDeviceKind.mouse);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tapAt(point, kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(image), fit);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   testWidgets('主机本地图片通过带 Cookie 的文件接口显示', (tester) async {
     await mount(
       tester,

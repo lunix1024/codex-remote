@@ -12,6 +12,7 @@ import 'attachment_download.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'attachment_actions.dart';
+import 'attachment_image.dart';
 import 'outgoing_attachment.dart' show largeAttachmentThreshold;
 import 'workbench.dart';
 import 'ui/motion/remote_motion.dart';
@@ -485,19 +486,8 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
       );
     }
     if (file.mime.startsWith('image/')) {
-      return Center(
-        child: InteractiveViewer(
-          key: ValueKey(_showOriginal),
-          maxScale: 6,
-          child: Image.memory(
-            file.bytes,
-            errorBuilder: (_, _, _) => const AttachmentMessage(
-              title: '图片格式无法识别',
-              message: '可下载原件后查看。',
-            ),
-          ),
-        ),
-      );
+      // 切换原件时重建手势状态；下载进度重绘时仍保留当前图片的位置。
+      return AttachmentImage(key: ObjectKey(file), file: file);
     }
     if (file.mime.startsWith('text/')) {
       if (file.bytes.isEmpty) {
